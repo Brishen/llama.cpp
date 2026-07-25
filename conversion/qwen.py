@@ -152,8 +152,89 @@ class Qwen2MoeModel(TextModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
+class _Qwen3MtpMixin:
+    """P-MTP support for plain (non-3.5) Qwen3 checkpoints carrying a single
+    attention-less multi-token-prediction block appended after the main stack
+    (e.g. HPD-Parsing's P-MTP head, which mirrors the tensor layout of vLLM's
+    Qwen3_5MultiTokenPredictor but drops its self-attention sublayer). Detected
+    from the presence of `mtp.*` tensors -- unlike Qwen3.5, there is no
+    `mtp_num_hidden_layers` config key to read the block count from."""
+
+    supports_mtp_export = True
+    no_mtp: bool
+    mtp_only: bool
+    block_count: int
+    tensor_map: gguf.TensorNameMap
+    model_arch: gguf.MODEL_ARCH
+    gguf_writer: gguf.GGUFWriter
+    hparams: dict[str, Any]
+    dir_model: Any
+    _mtp_block_idx: int | None = None
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        # index_tensors() runs the per-tensor filter_tensors() pass itself, so
+        # _mtp_block_idx must be known *before* calling super() here -- by the
+        # time __init__ below would otherwise detect it, the mtp.* tensors have
+        # already been dropped. Unlike Qwen3.5 there's no mtp_num_hidden_layers
+        # config key to read the block count from, so peek at the raw tensor
+        # names directly instead.
+        if remote_hf_model_id is None and not self.no_mtp:
+            part_names = ModelBase.get_model_part_names(self.dir_model, "model", ".safetensors")
+            has_mtp = False
+            for part_name in part_names:
+                with gguf.utility.SafetensorsLocal(self.dir_model / part_name) as part:
+                    if any(".mtp." in name or name.startswith("mtp.") for name in part.keys()):
+                        has_mtp = True
+                        break
+            if has_mtp:
+                hparams = {**self.hparams, **self.hparams.get("text_config", {})}
+                key = next((k for k in ["n_layers", "num_hidden_layers", "n_layer", "num_layers"] if k in hparams), None)
+                type(self)._mtp_block_idx = hparams.get(key)
+        return super().index_tensors(remote_hf_model_id=remote_hf_model_id)  # ty: ignore[unresolved-attribute]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)  # ty: ignore[unresolved-attribute]
+        if self._mtp_block_idx is not None and not self.no_mtp:
+            self.block_count += 1
+            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    @classmethod
+    def filter_tensors(cls, item):
+        # TODO: change TextModel to super()
+        if (titem := TextModel.filter_tensors(item)) is None:
+            return None
+        name, gen = titem
+        if name.startswith("mtp."):
+            if cls.no_mtp or cls._mtp_block_idx is None:
+                return None
+            remapper = {
+                "fc":                    "eh_proj",
+                "pre_fc_norm_embedding": "enorm",
+                "pre_fc_norm_hidden":    "hnorm",
+                "norm":                  "shared_head.norm",
+            }
+            parts = name.split(".", 3)
+            if len(parts) == 4 and parts[1] == "layers" and parts[2].isdecimal():
+                name = f"model.layers.{cls._mtp_block_idx}.{parts[3]}"
+            elif len(parts) == 3 and parts[1] in remapper:
+                name = f"model.layers.{cls._mtp_block_idx}.{remapper[parts[1]]}.{parts[2]}"
+        elif cls.mtp_only:
+            keep = name in (
+                "model.embed_tokens.weight", "model.norm.weight", "lm_head.weight",
+                "embed_tokens.weight", "norm.weight",
+            )
+            if not keep:
+                return None
+        return name, gen
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()  # ty: ignore[unresolved-attribute]
+        if self._mtp_block_idx is not None and not self.no_mtp:
+            self.gguf_writer.add_nextn_predict_layers(1)
+
+
 @ModelBase.register("Qwen3ForCausalLM", "Qwen3Model")
-class Qwen3Model(Qwen2Model):
+class Qwen3Model(_Qwen3MtpMixin, Qwen2Model):
     model_arch = gguf.MODEL_ARCH.QWEN3
 
     # extra logic for rerank models
