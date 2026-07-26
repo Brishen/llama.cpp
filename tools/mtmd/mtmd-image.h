@@ -158,6 +158,18 @@ struct mtmd_image_preprocessor_idefics3 : mtmd_image_preprocessor_llava_uhd {
 struct mtmd_image_preprocessor_internvl : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_internvl(const clip_ctx * ctx) : mtmd_image_preprocessor_llava_uhd(ctx) {}
     mtmd_image_preproc_out preprocess(const clip_image_u8 & img) override;
+
+    // HPD-Parsing's own tile-grid selection (top_k re-ranking + ar_threshold
+    // prefilter), used instead of the inherited llava-uhd select_best_resolution()
+    // to match this checkpoint's training-time preprocessing
+    slice_instructions get_slice_instructions(const clip_image_size & original_size) override;
+
+private:
+    std::vector<clip_image_size> get_target_ratios(int min_num, int max_num) const;
+    clip_image_size find_closest_aspect_ratio_optim(
+            float aspect_ratio,
+            const std::vector<clip_image_size> & target_ratios,
+            int width, int height) const;
 };
 
 // DeepSeek-OCR (v1/v2) global view + optional local tile grid

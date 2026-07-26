@@ -149,13 +149,30 @@ struct hpd_cli_context {
     }
 };
 
-// tokenize + decode the (system-less) user prompt and its image onto SEQ_LAYOUT
+// tokenize + decode the user prompt and its image onto SEQ_LAYOUT
+//
+// HPD-Parsing's own reference (src/hpd_parsing/conversation.py's 'internvl2_5'
+// template, used unconditionally by generate_hpd()) always prepends this exact
+// system message; omitting it is a real prompt mismatch, not cosmetic -- see
+// LLAMA_CPP.md.
 static int eval_prompt(hpd_cli_context & ctx, const std::string & prompt, llama_pos & n_past) {
+    common_chat_msg sys_msg;
+    sys_msg.role    = "system";
+    sys_msg.content = "\xe4\xbd\xa0\xe6\x98\xaf\xe4\xb9\xa6\xe7\x94\x9f\xc2\xb7\xe4\xb8\x87\xe8\xb1\xa1\xef\xbc\x8c\xe8\x8b\xb1\xe6\x96\x87\xe5\x90\x8d\xe6\x98\xafInternVL\xef\xbc\x8c\xe6\x98\xaf\xe7\x94\xb1\xe4\xb8\x8a\xe6\xb5\xb7\xe4\xba\xba\xe5\xb7\xa5\xe6\x99\xba\xe8\x83\xbd\xe5\xae\x9e\xe9\xaa\x8c\xe5\xae\xa4\xe3\x80\x81\xe6\xb8\x85\xe5\x8d\x8e\xe5\xa4\xa7\xe5\xad\xa6\xe5\x8f\x8a\xe5\xa4\x9a\xe5\xae\xb6\xe5\x90\x88\xe4\xbd\x9c\xe5\x8d\x95\xe4\xbd\x8d\xe8\x81\x94\xe5\x90\x88\xe5\xbc\x80\xe5\x8f\x91\xe7\x9a\x84\xe5\xa4\x9a\xe6\xa8\xa1\xe6\x80\x81\xe5\xa4\xa7\xe8\xaf\xad\xe8\xa8\x80\xe6\xa8\xa1\xe5\x9e\x8b\xe3\x80\x82";
+
     common_chat_msg msg;
     msg.role    = "user";
     msg.content = prompt;
-    std::vector<common_chat_msg> no_history;
-    std::string formatted = common_chat_format_single(ctx.tmpls.get(), no_history, msg, true, ctx.use_jinja);
+
+    // common_chat_format_single() only returns the delta after 'past' messages
+    // (meant for continuing an already-decoded conversation), which would strip
+    // the system turn right back out since nothing else has been decoded yet.
+    // Render the full prompt directly instead.
+    common_chat_templates_inputs inputs;
+    inputs.use_jinja             = ctx.use_jinja;
+    inputs.messages              = { sys_msg, msg };
+    inputs.add_generation_prompt = true;
+    std::string formatted = common_chat_templates_apply(ctx.tmpls.get(), inputs).prompt;
 
     mtmd_input_text text;
     text.text          = formatted.data();

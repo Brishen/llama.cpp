@@ -1103,6 +1103,128 @@ mtmd_image_preproc_out mtmd_image_preprocessor_internvl::preprocess(const clip_i
     return output;
 }
 
+// dedup all (w, h) with min_num <= w*h <= max_num, sorted by area
+std::vector<clip_image_size> mtmd_image_preprocessor_internvl::get_target_ratios(int min_num, int max_num) const {
+    std::vector<clip_image_size> ratios;
+    for (int n = min_num; n <= max_num; n++) {
+        for (int w = 1; w <= n; w++) {
+            for (int h = 1; h <= n; h++) {
+                if (w * h < min_num || w * h > max_num) {
+                    continue;
+                }
+                bool found = false;
+                for (const auto & r : ratios) {
+                    if (r.width == w && r.height == h) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    ratios.push_back({ w, h });
+                }
+            }
+        }
+    }
+    std::sort(ratios.begin(), ratios.end(), [](const clip_image_size & a, const clip_image_size & b) {
+        return a.width * a.height < b.width * b.height;
+    });
+    return ratios;
+}
+
+// pick the ratio with the smallest area difference among the top_k closest
+// aspect ratios within ar_threshold, falling back to all ratios if none qualify
+clip_image_size mtmd_image_preprocessor_internvl::find_closest_aspect_ratio_optim(
+        float aspect_ratio,
+        const std::vector<clip_image_size> & target_ratios,
+        int width, int height) const {
+    const int   image_size   = hparams.image_size;
+    const float area         = static_cast<float>(width) * height;
+    const float ar_threshold = 0.2f;
+    const int   top_k        = 3;
+
+    struct candidate {
+        clip_image_size ratio;
+        float area_diff;
+        float ar_diff;
+    };
+
+    std::vector<candidate> candidates;
+    for (const auto & ratio : target_ratios) {
+        const float ar_diff = std::abs(aspect_ratio - static_cast<float>(ratio.width) / ratio.height);
+        if (ar_diff > ar_threshold) {
+            continue;
+        }
+        const float area_diff = std::abs(area - static_cast<float>(image_size) * image_size * ratio.width * ratio.height);
+        candidates.push_back({ ratio, area_diff, ar_diff });
+    }
+    if (candidates.empty()) {
+        for (const auto & ratio : target_ratios) {
+            const float ar_diff   = std::abs(aspect_ratio - static_cast<float>(ratio.width) / ratio.height);
+            const float area_diff = std::abs(area - static_cast<float>(image_size) * image_size * ratio.width * ratio.height);
+            candidates.push_back({ ratio, area_diff, ar_diff });
+        }
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
+        return a.area_diff < b.area_diff;
+    });
+    if ((int) candidates.size() > top_k) {
+        candidates.resize(top_k);
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
+        return a.ar_diff < b.ar_diff;
+    });
+
+    return candidates[0].ratio;
+}
+
+mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_internvl::get_slice_instructions(const clip_image_size & original_size) {
+    slice_instructions res;
+    const int slice_size = hparams.image_size;
+    const int min_num    = std::max(hparams.preproc_min_tiles, 1);
+    // a thumbnail overview tile is always appended below when tiling at all,
+    // so the grid itself is allowed one more tile than preproc_max_tiles
+    const int max_num    = hparams.preproc_max_tiles + 1;
+
+    const bool has_slices = original_size.width > slice_size || original_size.height > slice_size;
+    if (!has_slices) {
+        res.overview_size = clip_image_size{slice_size, slice_size};
+        res.refined_size  = clip_image_size{0, 0};
+        res.grid_size     = clip_image_size{0, 0};
+        return res;
+    }
+
+    const auto  target_ratios = get_target_ratios(min_num, max_num);
+    const float aspect_ratio  = static_cast<float>(original_size.width) / original_size.height;
+    const clip_image_size grid = find_closest_aspect_ratio_optim(
+            aspect_ratio, target_ratios, original_size.width, original_size.height);
+
+    res.overview_size = clip_image_size{slice_size, slice_size};
+    res.refined_size  = clip_image_size{slice_size * grid.width, slice_size * grid.height};
+    res.grid_size     = grid;
+
+    LOG_DBG("%s: original size: %d x %d, overview size: %d x %d, refined size: %d x %d, grid: %d x %d\n",
+            __func__, original_size.width, original_size.height,
+            res.overview_size.width, res.overview_size.height,
+            res.refined_size.width, res.refined_size.height,
+            grid.width, grid.height);
+
+    for (int y = 0; y < res.refined_size.height; y += slice_size) {
+        for (int x = 0; x < res.refined_size.width; x += slice_size) {
+            slice_coordinates slice;
+            slice.x    = x;
+            slice.y    = y;
+            slice.size = clip_image_size{
+                std::min(slice_size, res.refined_size.width  - x),
+                std::min(slice_size, res.refined_size.height - y),
+            };
+            res.slices.push_back(slice);
+        }
+    }
+
+    return res;
+}
+
 //
 // mtmd_image_preprocessor_deepseekocr
 //
