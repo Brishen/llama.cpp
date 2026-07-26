@@ -1773,6 +1773,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--hpd-fork"},
+        string_format("expand HPD-Parsing <FORK> tokens into content branches for non-streaming responses (default: %s)", params.hpd_fork ? "true" : "false"),
+        [](common_params & params) {
+            params.hpd_fork = true;
+            // content branches seq_cp a large shared prefix from the layout
+            // branch's KV sequence, which llama_memory_seq_cp only supports
+            // on a unified KV buffer (otherwise it hits a hard assert)
+            params.kv_unified = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cnv", "--conversation"},
         {"-no-cnv", "--no-conversation"},
         "whether to run in conversation mode:\n"

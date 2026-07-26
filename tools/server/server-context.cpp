@@ -39,6 +39,13 @@ using json = nlohmann::ordered_json;
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// HPD-Parsing hierarchical parallel decoding: <FORK>/<CHILD> token ids are
+// specific to this checkpoint's tokenizer (config.json: fork_token_id /
+// child_token_id). See tools/mtmd/mtmd-hpd-cli.cpp for the reference
+// implementation this server integration mirrors.
+static const llama_token HPD_FORK_TOKEN  = 151679;
+static const llama_token HPD_CHILD_TOKEN = 151680;
+
 static uint32_t server_n_outputs_max(const common_params & params) {
     const uint32_t n_batch  = params.n_batch;
 
@@ -200,6 +207,13 @@ struct server_slot {
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
 
+    // HPD-Parsing: full generated token sequence (tracked independently of
+    // task->params.return_tokens) and the positions where <FORK> was sampled,
+    // used to expand content branches once generation finishes -- see
+    // server_context_impl::process_hpd_forks()
+    llama_tokens hpd_tokens;
+    std::vector<llama_pos> hpd_fork_positions;
+
     std::vector<completion_token_output> generated_token_probs;
 
     bool has_next_token = true;
@@ -311,6 +325,8 @@ struct server_slot {
         }
         generated_tokens.clear();
         generated_token_probs.clear();
+        hpd_tokens.clear();
+        hpd_fork_positions.clear();
         json_schema = json();
 
         // clear speculative decoding stats
@@ -2071,6 +2087,108 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // Expand HPD-Parsing <FORK> tokens recorded during generation (see the
+    // detection sites in update_slots()) into content branches, splicing each
+    // branch back into slot.generated_text in place of its <FORK> token.
+    // Mirrors tools/mtmd/mtmd-hpd-cli.cpp's decode_branch_greedy()/main(), but
+    // borrows an idle slot's KV sequence for the content branch instead of a
+    // second sequence on a standalone context, since the server has no spare
+    // seq_id beyond the slot pool (n_seq_max == n_parallel).
+    //
+    // Only affects non-streaming responses: send_final_response() carries no
+    // content for streaming requests (already sent via partial chunks using
+    // the raw, un-spliced layout text), so streaming clients currently see
+    // literal <FORK> markers instead of expanded content.
+    //
+    // Not concurrency-friendly: the content-branch decode below is a raw
+    // synchronous llama_decode() loop, bypassing pre_decode/decode/post_decode
+    // entirely, so it blocks the single serving thread (and the borrowed slot)
+    // for its duration. Fine for occasional HPD requests; a production-grade
+    // version would need to fold this into the continuous-batching scheduler
+    // the way `n_cmpl` child tasks do.
+    void process_hpd_forks(server_slot & slot) {
+        if (slot.hpd_fork_positions.empty()) {
+            return;
+        }
+
+        std::vector<server_slot *> free_slots = get_free_slots(1, slot.id);
+        if (free_slots.empty()) {
+            SLT_WRN(slot, "%s", "no free slot available to expand HPD <FORK> branches; returning unexpanded output\n");
+            return;
+        }
+        server_slot & child = *free_slots[0];
+
+        common_params_sampling sparams;
+        sparams.temp     = 0.0f;
+        sparams.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE }; // pure greedy, matching HPD-Parsing's reference decoding
+        common_sampler_ptr smpl_child(common_sampler_init(model_tgt, sparams));
+
+        llama_batch batch = llama_batch_init((int32_t) llama_n_batch(slot.ctx_tgt), 0, 1);
+
+        const int max_new_tokens = slot.task->params.n_predict > 0 ? slot.task->params.n_predict : 2048;
+
+        std::vector<llama_tokens> branches(slot.hpd_fork_positions.size());
+        for (size_t f = 0; f < slot.hpd_fork_positions.size(); ++f) {
+            const llama_pos fork_pos = slot.hpd_fork_positions[f];
+
+            common_context_seq_rm(slot.ctx_tgt, child.id, -1, -1);
+            common_context_seq_cp(slot.ctx_tgt, slot.id, child.id, 0, fork_pos + 1);
+
+            llama_pos pos = fork_pos + 1;
+            common_batch_clear(batch);
+            common_batch_add(batch, HPD_CHILD_TOKEN, pos, { child.id }, true);
+            if (llama_decode(slot.ctx_tgt, batch)) {
+                SLT_ERR(slot, "%s", "failed to decode <CHILD> seed token while expanding HPD fork\n");
+                break;
+            }
+            pos++;
+
+            common_sampler_reset(smpl_child.get());
+
+            for (int i = 0; i < max_new_tokens; i++) {
+                llama_token token = common_sampler_sample(smpl_child.get(), slot.ctx_tgt, -1);
+                common_sampler_accept(smpl_child.get(), token, true);
+
+                if (llama_vocab_is_eog(vocab, token)) {
+                    break;
+                }
+
+                branches[f].push_back(token);
+
+                common_batch_clear(batch);
+                common_batch_add(batch, token, pos++, { child.id }, true);
+                if (llama_decode(slot.ctx_tgt, batch)) {
+                    SLT_ERR(slot, "%s", "failed to decode token while expanding HPD fork\n");
+                    break;
+                }
+            }
+        }
+
+        llama_batch_free(batch);
+        common_context_seq_rm(slot.ctx_tgt, child.id, -1, -1);
+
+        // splice: replace each <FORK> in the layout stream with <CHILD> followed
+        // by that fork's content branch, in fork order
+        llama_tokens final_tokens;
+        size_t branch_idx = 0;
+        for (llama_token token : slot.hpd_tokens) {
+            if (token == HPD_FORK_TOKEN) {
+                final_tokens.push_back(HPD_CHILD_TOKEN);
+                if (branch_idx < branches.size()) {
+                    const auto & branch = branches[branch_idx++];
+                    final_tokens.insert(final_tokens.end(), branch.begin(), branch.end());
+                }
+            } else {
+                final_tokens.push_back(token);
+            }
+        }
+
+        slot.generated_text = common_detokenize(slot.ctx_tgt, final_tokens, false);
+        if (slot.task->params.return_tokens) {
+            slot.generated_tokens = final_tokens;
+        }
+    }
+
     void send_final_response(server_slot & slot) {
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
@@ -3782,9 +3900,20 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
+            if (params_base.hpd_fork && !llama_vocab_is_eog(vocab, result.tok)) {
+                // nothing has been pushed into slot.prompt.tokens for this token
+                // yet (that happens next cycle, in handle_last_sampled_token), so
+                // pos_next() is exactly the position it will occupy
+                slot.hpd_tokens.push_back(result.tok);
+                if (result.tok == HPD_FORK_TOKEN) {
+                    slot.hpd_fork_positions.push_back(slot.prompt.tokens.pos_next());
+                }
+            }
+
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
                 slot.print_timings();
+                process_hpd_forks(slot);
                 send_final_response(slot);
                 metrics.on_prediction(slot);
                 slot.release();
@@ -3894,6 +4023,10 @@ private:
                 common_context_seq_rm(slot.ctx_dft, slot.id, slot.prompt.tokens.pos_next(), -1);
             }
 
+            // all but the last of `ids` were already inserted into slot.prompt.tokens
+            // above, so ids[0]'s position is pos_next() as it stood before that insert
+            const llama_pos hpd_pos_base = slot.prompt.tokens.pos_next() - (llama_pos) (ids.size() - 1);
+
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
@@ -3903,10 +4036,18 @@ private:
 
                 // TODO: set result.probs
 
+                if (params_base.hpd_fork && !llama_vocab_is_eog(vocab, result.tok)) {
+                    slot.hpd_tokens.push_back(result.tok);
+                    if (result.tok == HPD_FORK_TOKEN) {
+                        slot.hpd_fork_positions.push_back(hpd_pos_base + (llama_pos) i);
+                    }
+                }
+
                 slot.n_decoded += 1;
 
                 if (!process_token(result, slot)) {
                     slot.print_timings();
+                    process_hpd_forks(slot);
                     send_final_response(slot);
                     metrics.on_prediction(slot);
                     slot.release();
