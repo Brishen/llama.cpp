@@ -2129,7 +2129,13 @@ private:
         llama_tokens branch;
 
         common_context_seq_rm(slot.ctx_tgt, child.id, -1, -1);
-        common_context_seq_cp(slot.ctx_tgt, slot.id, child.id, 0, fork_pos + 1);
+        // copy everything strictly before <FORK> itself: fork expansion runs
+        // inline, the instant <FORK> is sampled -- before the layout branch's
+        // *own* next decode cycle, which is what actually writes <FORK>'s KV
+        // entry into slot.id's cache (see handle_last_sampled_token()). So
+        // <FORK> doesn't exist in slot.id's cache yet; re-decode it fresh on
+        // the child sequence instead of copying a KV entry that isn't there.
+        common_context_seq_cp(slot.ctx_tgt, slot.id, child.id, 0, fork_pos);
         if (use_mtp) {
             // no seq_cp needed here: a freshly-cleared (empty) sequence can
             // start decoding at any position, and our attention-less P-MTP
@@ -2138,20 +2144,21 @@ private:
             common_context_seq_rm(child.ctx_dft, child.id, -1, -1);
         }
 
-        llama_pos pos = fork_pos + 1;
+        llama_pos pos = fork_pos;
         common_batch_clear(batch);
-        common_batch_add(batch, HPD_CHILD_TOKEN, pos, { child.id }, true);
+        common_batch_add(batch, HPD_FORK_TOKEN,  pos,     { child.id }, false);
+        common_batch_add(batch, HPD_CHILD_TOKEN, pos + 1, { child.id }, true);
         bool ok = llama_decode(slot.ctx_tgt, batch) == 0;
         if (!ok) {
-            SLT_ERR(slot, "%s", "failed to decode <CHILD> seed token while expanding HPD fork\n");
+            SLT_ERR(slot, "%s", "failed to decode <FORK>/<CHILD> seed tokens while expanding HPD fork\n");
         }
         if (ok && use_mtp && !common_speculative_process(spec.get(), batch)) {
-            SLT_ERR(slot, "%s", "failed to process <CHILD> seed token for MTP while expanding HPD fork\n");
+            SLT_ERR(slot, "%s", "failed to process <FORK>/<CHILD> seed tokens for MTP while expanding HPD fork\n");
             ok = false;
         }
 
         if (ok) {
-            pos++;
+            pos += 2; // past both seed tokens (<FORK> and <CHILD>)
             common_sampler_reset(smpl_child.get());
 
             if (!use_mtp) {
