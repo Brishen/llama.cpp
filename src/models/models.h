@@ -2872,6 +2872,8 @@ struct llama_model_qwen35moe : public llama_model_base {
                             int   il);
 
         const llama_model & model;
+
+        llm_graph_input_memt * inp_memt = nullptr;
     };
 
     struct graph_mtp : public llm_graph_context {

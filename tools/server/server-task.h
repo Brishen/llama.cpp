@@ -108,6 +108,13 @@ struct task_params {
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
 
+    // MemT native memory
+    std::string              memory_id;
+    bool                     memory_commit = false;
+    std::vector<std::string> memory_documents;   // imported into the memory before generation
+    std::vector<std::string> memory_turns;       // earlier turns, committed with the current turn
+    std::string              memory_turn_prompt; // prompt of the current turn, empty = whole prompt
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
@@ -714,7 +721,8 @@ struct server_prompt_cache {
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // replaced: set to true when the prompt of the slot was replaced by a cached one
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * replaced = nullptr);
 
     void update();
 };

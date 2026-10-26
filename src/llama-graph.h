@@ -21,6 +21,8 @@ struct llama_cparams;
 struct llama_layer;
 struct llama_prec_policy;
 struct llama_hadamard;
+struct llama_memt;
+struct llama_layer_memt;
 
 class llama_moe_cache;
 
@@ -251,6 +253,20 @@ public:
     const llama_cparams cparams;
 
     const uint32_t n_outputs;
+};
+
+class llm_graph_input_memt : public llm_graph_input_i {
+public:
+    llm_graph_input_memt(const llama_memt * memt) : memt(memt) {}
+    virtual ~llm_graph_input_memt() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * seq_ids = nullptr; // I32 [n_seqs]
+
+    const llama_memt * memt;
 };
 
 class llm_graph_input_mean : public llm_graph_input_i {
@@ -806,6 +822,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_memt             * memt = nullptr;
 
     const llama_prec_policy * prec_policy = nullptr;
 
@@ -902,6 +919,8 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.memt_read               == other.cparams.memt_read               &&
+            cparams.memt_commit             == other.cparams.memt_commit             &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1064,6 +1083,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_memt             * memt;
 
     const llama_prec_policy * prec_policy;
 
@@ -1243,6 +1263,18 @@ struct llm_graph_context {
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+
+    // returns nullptr when the MemT memory is not used by this graph
+    llm_graph_input_memt * build_inp_memt() const;
+
+    // MemT memory attention: read from the snapshot, write the state during a commit
+    // cur: input of the attention layer [n_embd, n_tokens], returns [S*H, n_tokens]
+    ggml_tensor * build_memt(
+            llm_graph_input_memt * inp,
+            const llama_layer_memt & layer,
+                     ggml_tensor * cur,
+                             int   il) const;
+
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
 
