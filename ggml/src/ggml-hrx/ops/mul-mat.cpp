@@ -1,5 +1,7 @@
 #include "ggml-hrx-ops.h"
 
+#include <algorithm>
+
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +23,16 @@ static int ggml_hrx_mul_mat_weight_type(ggml_type type) {
         case GGML_TYPE_Q6_K: return 4;
         case GGML_TYPE_Q4_K: return 5;
         default:             return -1;
+    }
+}
+
+// Weight type config value of the matrix-op kernels (@ggml.weight.wmma16): the quantized types above, 6 for F16 and
+// 7 for F32 (motifs/float.loom).
+static int ggml_hrx_mul_mat_wmma_weight_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16: return 6;
+        case GGML_TYPE_F32: return 7;
+        default:            return ggml_hrx_mul_mat_weight_type(type);
     }
 }
 
@@ -86,12 +98,13 @@ static bool ggml_hrx_src1_allows(const ggml_tensor * node, ggml_prec prec) {
 static bool ggml_hrx_supports_mul_mat_f32(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
-    if (w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || ggml_is_empty(op)) {
+    if ((w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16) || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+        ggml_is_empty(op)) {
         return false;
     }
     int64_t s[GGML_MAX_DIMS];
     if (!ggml_hrx_elem_strides(w, s) || !ggml_hrx_elem_strides(x, s) || !ggml_hrx_elem_strides(op, s) ||
-        w->nb[0] != sizeof(float) || x->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) {
+        w->nb[0] != ggml_type_size(w->type) || x->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) {
         return false;
     }
     const int64_t max_yz = dev->arch->max_workgroups_yz;
@@ -110,12 +123,18 @@ static bool ggml_hrx_op_mul_mat_f32(ggml_backend_hrx_context * ctx, const ggml_t
     desc.file   = "matmul/mul_mat_f32.loom";
     // Few columns: one row per workgroup (ggml_mul_mat_f32_row), else 8 rows (gemma-4-26B-A4B router, 1 column:
     // 16 workgroups for 128 rows with 8 rows each).
-    desc.symbol = x->ne[1] <= 8 ? "ggml_mul_mat_f32_row" : "ggml_mul_mat_f32";
+    // Up to 4 columns with K and the strides multiples of 8: 8 consecutive values per load (ggml_mul_mat_f32_row8).
+    bool vec8 = x->ne[1] <= 4 && w->ne[0] % 8 == 0 && w->view_offs % 32 == 0 && x->view_offs % 32 == 0;
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        vec8 = vec8 && ws[i] % 8 == 0 && xs[i] % 8 == 0;
+    }
+    desc.symbol = vec8 ? "ggml_mul_mat_f32_row8" : x->ne[1] <= 8 ? "ggml_mul_mat_f32_row" : "ggml_mul_mat_f32";
     desc.libs   = { "matmul/lib/mm_core.loom" };
+    desc.config = { { "ggml.mul_mat.f32_w16", w->type == GGML_TYPE_F16 ? "1" : "0" } };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { w->ne[1], x->ne[1], x->ne[2] * x->ne[3] },
         {
             w->ne[0], w->ne[1], x->ne[1], x->ne[2], x->ne[2] / w->ne[2], x->ne[3] / w->ne[3],
-            ws[1], ws[2], ws[3], (int64_t) (ggml_nbytes(w) / sizeof(float)),
+            ws[1], ws[2], ws[3], (int64_t) (ggml_nbytes(w) / ggml_type_size(w->type)),
             xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(float)),
             ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / sizeof(float)),
         },
@@ -132,7 +151,7 @@ bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_t
     if (ggml_hrx_mul_mat_is_fwht(op)) {
         return true;
     }
-    if (w->type == GGML_TYPE_F32) {
+    if (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16) {
         return ggml_hrx_supports_mul_mat_f32(dev, op);
     }
     if (ggml_hrx_mul_mat_weight_type(w->type) < 0 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
@@ -180,9 +199,6 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     if (ggml_hrx_mul_mat_is_fwht(node)) {
         return ggml_hrx_op_fwht(ctx, node);
     }
-    if (node->src[0]->type == GGML_TYPE_F32) {
-        return ggml_hrx_op_mul_mat_f32(ctx, node);
-    }
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * x = node->src[1];
 
@@ -194,6 +210,13 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     ggml_hrx_elem_strides(node, ds);
 
     const ggml_hrx_mul_mat_vec_tune & mv = ctx->device->tune->mul_mat_vec[w->type];
+    // f32 and f16 weights: the matrix-op kernels (motifs/float.loom) for many columns, else matmul/mul_mat_f32.loom.
+    const bool float_w = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16;
+    if (float_w && !(x->ne[1] > std::max<int64_t>(8, mv.max_cols) && w->ne[0] % 32 == 0 &&
+                     ggml_hrx_mul_mat_wmma_arch(ctx->device) && ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
+                     ggml_hrx_mul_mat_use_wmma(node, xs) && ggml_hrx_mul_mat_weight_strides(w, ws))) {
+        return ggml_hrx_op_mul_mat_f32(ctx, node);
+    }
     // The vector kernel reads K in 256-value superblocks with 4-wide activation loads.
     // The choice does not depend on the column count. Thus a column gets the same result for each batch size.
     const bool k_tail = w->ne[0] % 256 != 0;
@@ -202,15 +225,16 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     const bool is_q4_0 = w->type == GGML_TYPE_Q4_0;
     // 2 to 8 columns (speculative decoding verify): q8x reads each weight block once for all columns with 8-bit
     // input codes (mul_mat_vec_q8x.loom). gemma-4-31B, 4 columns: ffn_gate 0.30 ms against 0.53 ms (vec_blocks).
-    const bool q8x     = ggml_hrx_src1_allows(node, GGML_PREC_Q8) && x->ne[1] >= 2 && x->ne[1] <= 8 &&
+    const bool q8x     = !float_w && ggml_hrx_src1_allows(node, GGML_PREC_Q8) && x->ne[1] >= 2 && x->ne[1] <= 8 &&
                          xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
     // 1 column (decode): vec1 for every weight type (faster than vec_xs and vec_blocks at one column).
-    const bool vec1    = !q8x && x->ne[1] == 1 && xs[0] == 1 && w->ne[0] % 32 == 0;
+    const bool vec1    = !float_w && !q8x && x->ne[1] == 1 && xs[0] == 1 && w->ne[0] % 32 == 0;
     const bool vec_xs  = !vec1 && !q8x && is_q4_0 && x->ne[1] <= mv.max_cols && w->ne[0] <= mv.xs_max_k && xs[0] == 1;
-    const bool blocks  = !vec1 && !q8x && !vec_xs && x->ne[1] <= 4 && xs[0] == 1 && w->ne[0] % 32 == 0;
+    const bool blocks  = !float_w && !vec1 && !q8x && !vec_xs && x->ne[1] <= 4 && xs[0] == 1 && w->ne[0] % 32 == 0;
     const bool vec     = vec_xs || blocks || q8x || vec1;
-    // The matrix-op kernels stage weights through @ggml.weight.wmma16, which Q4_0, Q4_K and Q6_K provide.
-    const bool wmma_type = is_q4_0 || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K;
+    // The matrix-op kernels stage weights through @ggml.weight.wmma16 (Q4_0, Q8_0, Q4_K, Q6_K, F16, F32).
+    const bool wmma_type = is_q4_0 || w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K ||
+                           float_w;
     const bool wmma    = !vec && wmma_type && x->ne[1] > mv.max_cols && ggml_hrx_mul_mat_wmma_arch(ctx->device) &&
                          ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
                          ggml_hrx_mul_mat_use_wmma(node, xs);
@@ -231,8 +255,9 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     if (wmma) {
         desc.libs.push_back("matmul/lib/mm_wmma.loom");
         desc.libs.push_back("motifs/wmma.loom");
+        desc.libs.push_back("motifs/float.loom");
     }
-    desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) } };
+    desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_wmma_weight_type(w->type)) } };
     // The 128-row tile kernels read an f16 copy of the input with padded rows (matmul/x_f16.loom): half the bytes,
     // and no row stride that is a multiple of 4096 bytes (gemma-4-31B ffn_down, K = 21504: 10.1 ms -> 7.3 ms with
     // the padding alone).
@@ -436,7 +461,8 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     const int64_t n_slots   = ids->ne[0];
     const int64_t n_tokens  = ids->ne[1];
     const int64_t n_entries = n_slots * n_tokens;
-    const bool    wmma_type = as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q4_K || as->type == GGML_TYPE_Q6_K;
+    const bool    wmma_type = as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q8_0 || as->type == GGML_TYPE_Q4_K ||
+                              as->type == GGML_TYPE_Q6_K;
     static constexpr int64_t grouped_min_tokens = 16;
     if (wmma_type && n_tokens >= grouped_min_tokens && n_entries <= 8192 && as->ne[2] <= 1023 &&
         ggml_hrx_src1_allows(node, GGML_PREC_F16) &&

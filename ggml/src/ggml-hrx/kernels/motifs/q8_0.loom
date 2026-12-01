@@ -33,3 +33,59 @@ template.def<@ggml.weight.values4> device @ggml_q8_0_values4(%wtype: index, %wei
   %result = vector.mulf %q, %d4 : vector<4xf32>
   template.return %result : vector<4xf32>
 }
+
+// Matrix-op kernels (@ggml.weight.wmma16, see motifs/q4_0.loom): 8 values (part p: codes 8 p .. 8 p + 7) of the block
+// at block_base, as f16 (zeros unless valid).
+func.def inline @ggml_q8_0_block8(%weight: buffer, %w_span: index, %block_base0: index, %valid: i1, %part: index) -> (vector<8xf16>) {
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c0_offset = index.constant 0 : offset
+  %c0_i16 = scalar.constant 0 : i16
+  %zero4 = vector.splati 0 : vector<4xi16>
+  %halves = buffer.view %weight[%c0_offset] : buffer -> view<[%w_span]xi16>
+  %block_base = index.assume %block_base0 [range(%block_base0, 0, 2147483600)] : index
+  %q_local0 = index.mul %part, %c4 : index
+  %q_local = index.add %q_local0, %c1 : index
+  %q_index = index.add %block_base, %q_local : index
+  %block_last = index.add %block_base, %c16 : index
+  %q, %d_bits = scf.if %valid -> (vector<4xi16>, i16) {
+    %in_span = index.cmp ult, %block_last, %w_span : index
+    %l_q, %l_d = scf.if %in_span -> (vector<4xi16>, i16) {
+      %v_d = view.load %halves[%block_base] : view<[%w_span]xi16> -> i16
+      %v_q = vector.load %halves[%q_index] : view<[%w_span]xi16> -> vector<4xi16>
+      scf.yield %v_q, %v_d : vector<4xi16>, i16
+    } else {
+      scf.yield %zero4, %c0_i16 : vector<4xi16>, i16
+    }
+    scf.yield %l_q, %l_d : vector<4xi16>, i16
+  } else {
+    scf.yield %zero4, %c0_i16 : vector<4xi16>, i16
+  }
+  %bytes = vector.bitcast %q : vector<4xi16> to vector<8xi8>
+  %q_f32 = vector.sitofp %bytes : vector<8xi8> to vector<8xf32>
+  %d = template.apply<@ggml.f16.bits_f32>(%d_bits) : (i16) -> (f32)
+  %d_splat = vector.splat %d : vector<8xf32>
+  %values = vector.mulf %q_f32, %d_splat : vector<8xf32>
+  %values_f16 = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
+  func.return %values_f16 : vector<8xf16>
+}
+
+template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
+
+// Values k + 8 part .. + 7 (block k / 32) and k + 32 + 8 part .. + 7 (the next block). Values past K are zeros.
+template.def<@ggml.weight.wmma16> device @ggml_q8_0_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 3)] {
+  %c17 = index.constant 17 : index
+  %c32 = index.constant 32 : index
+  %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
+  %block = index.div %k_bounded, %c32 : index
+  %block_offset = index.mul %block, %c17 : index
+  %block_base = index.add %row_base, %block_offset : index
+  %block_base1 = index.add %block_base, %c17 : index
+  %k1 = index.add %k_bounded, %c32 : index
+  %k1_in = index.cmp ult, %k1, %k_size : index
+  %valid1 = scalar.andi %row_valid, %k1_in : i1
+  %low = func.call @ggml_q8_0_block8(%weight, %w_span, %block_base, %row_valid, %part) : (buffer, index, index, i1, index) -> (vector<8xf16>)
+  %high = func.call @ggml_q8_0_block8(%weight, %w_span, %block_base1, %valid1, %part) : (buffer, index, index, i1, index) -> (vector<8xf16>)
+  template.return %low, %high : vector<8xf16>, vector<8xf16>
+}

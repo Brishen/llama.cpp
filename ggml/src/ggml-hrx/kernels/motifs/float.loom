@@ -1,0 +1,83 @@
+// F16 (weight type 6) and F32 (weight type 7) weights for the matrix-op kernels (@ggml.weight.wmma16, see
+// motifs/q4_0.loom): values k + 8 part .. + 7 and k + 32 + 8 part .. + 7 of the row at row_base (in halves), as f16.
+// Values past K are zeros.
+
+template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
+
+// 8 f16 values at element i of the f16 weights (zeros unless use and in range).
+func.def inline @ggml_hrx_f16_load8(%weight: buffer, %w_span: index, %use: i1, %i: index) -> (vector<8xf16>) {
+  %c7 = index.constant 7 : index
+  %b0 = index.constant 0 : offset
+  %zero = vector.splatf 0.0 : vector<8xf16>
+  %ii = index.assume %i [range(%i, 0, 2147483640)] : index
+  %last = index.add %ii, %c7 : index
+  %in = index.cmp ult, %last, %w_span : index
+  %ok = scalar.andi %use, %in : i1
+  %v = scf.if %ok -> (vector<8xf16>) {
+    %view = buffer.view %weight[%b0] : buffer -> view<[%w_span]xf16>
+    %x = vector.load %view[%ii] : view<[%w_span]xf16> -> vector<8xf16>
+    scf.yield %x : vector<8xf16>
+  } else {
+    scf.yield %zero : vector<8xf16>
+  }
+  func.return %v : vector<8xf16>
+}
+
+// 8 f32 values at element i of the f32 weights (w_span in halves), rounded to f16.
+func.def inline @ggml_hrx_f32_load8(%weight: buffer, %w_span: index, %use: i1, %i: index) -> (vector<8xf16>) {
+  %c2 = index.constant 2 : index
+  %c7 = index.constant 7 : index
+  %b0 = index.constant 0 : offset
+  %zero = vector.splatf 0.0 : vector<8xf32>
+  %n = index.div %w_span, %c2 : index
+  %ii = index.assume %i [range(%i, 0, 2147483640)] : index
+  %last = index.add %ii, %c7 : index
+  %in = index.cmp ult, %last, %n : index
+  %ok = scalar.andi %use, %in : i1
+  %v = scf.if %ok -> (vector<8xf32>) {
+    %view = buffer.view %weight[%b0] : buffer -> view<[%n]xf32>
+    %x = vector.load %view[%ii] : view<[%n]xf32> -> vector<8xf32>
+    scf.yield %x : vector<8xf32>
+  } else {
+    scf.yield %zero : vector<8xf32>
+  }
+  %h = vector.fptrunc %v : vector<8xf32> to vector<8xf16>
+  func.return %h : vector<8xf16>
+}
+
+template.def<@ggml.weight.wmma16> device @ggml_f16_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 6)] {
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %p8 = index.mul %part, %c8 : index
+  %k0 = index.add %k, %p8 : index
+  %k1 = index.add %k0, %c32 : index
+  %k0_in = index.cmp ult, %k0, %k_size : index
+  %k1_in = index.cmp ult, %k1, %k_size : index
+  %v0 = scalar.andi %row_valid, %k0_in : i1
+  %v1 = scalar.andi %row_valid, %k1_in : i1
+  %i0 = index.add %row_base, %k0 : index
+  %i1 = index.add %row_base, %k1 : index
+  %low = func.call @ggml_hrx_f16_load8(%weight, %w_span, %v0, %i0) : (buffer, index, i1, index) -> (vector<8xf16>)
+  %high = func.call @ggml_hrx_f16_load8(%weight, %w_span, %v1, %i1) : (buffer, index, i1, index) -> (vector<8xf16>)
+  template.return %low, %high : vector<8xf16>, vector<8xf16>
+}
+
+template.def<@ggml.weight.wmma16> device @ggml_f32_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 7)] {
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %p8 = index.mul %part, %c8 : index
+  %k0 = index.add %k, %p8 : index
+  %k1 = index.add %k0, %c32 : index
+  %k0_in = index.cmp ult, %k0, %k_size : index
+  %k1_in = index.cmp ult, %k1, %k_size : index
+  %v0 = scalar.andi %row_valid, %k0_in : i1
+  %v1 = scalar.andi %row_valid, %k1_in : i1
+  // row_base is in halves: element row_base / 2 of the f32 weights.
+  %row_e = index.div %row_base, %c2 : index
+  %i0 = index.add %row_e, %k0 : index
+  %i1 = index.add %row_e, %k1 : index
+  %low = func.call @ggml_hrx_f32_load8(%weight, %w_span, %v0, %i0) : (buffer, index, i1, index) -> (vector<8xf16>)
+  %high = func.call @ggml_hrx_f32_load8(%weight, %w_span, %v1, %i1) : (buffer, index, i1, index) -> (vector<8xf16>)
+  template.return %low, %high : vector<8xf16>, vector<8xf16>
+}

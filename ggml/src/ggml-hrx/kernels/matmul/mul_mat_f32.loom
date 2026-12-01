@@ -1,9 +1,35 @@
-// f32 weights times f32 input (small matrices such as the mixture-of-experts router). A workgroup takes 8 rows and 8
+// f32 or f16 (ggml.mul_mat.f32_w16 1) weights times f32 input (small matrices such as the mixture-of-experts router,
+// and the few-column products of f16 weights). A workgroup takes 8 rows and 8
 // input columns: each subgroup one row for the 8 columns, its lanes striding over K, so each weight value is read once
 // for 8 columns (gemma-4-26B-A4B router, 512 columns: 1.36 ms -> see ops/mul-mat.cpp). Batches broadcast the weights
 // as ggml (r2, r3). Strides and spans in elements; x_s0 and the weight element stride are 1.
 
+// 1: the weights are f16.
+config.decl @ggml.mul_mat.f32_w16 : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
+
+// Weight element i as f32 (0 unless ok).
+func.def inline @ggml_hrx_mmf_w(%weight: buffer, %w_span: index, %ok: i1, %i: index, %w16: i1) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %r = scf.if %ok -> (f32) {
+    %v = scf.if %w16 -> (f32) {
+      %view16 = buffer.view %weight[%b0] : buffer -> view<[%w_span]xf16>
+      %h = view.load %view16[%i] : view<[%w_span]xf16> -> f16
+      %f = scalar.extf %h : f16 to f32
+      scf.yield %f : f32
+    } else {
+      %view32 = buffer.view %weight[%b0] : buffer -> view<[%w_span]xf32>
+      %f = view.load %view32[%i] : view<[%w_span]xf32> -> f32
+      scf.yield %f : f32
+    }
+    scf.yield %v : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  func.return %r : f32
+}
 
 func.decl @ggml_hrx_mm_store(%dst: buffer, %d_span: index, %index: index, %value: f32)
 
@@ -71,7 +97,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_f32") @ggml_mul_mat_f32(%n_
   %wr = index.mul %row, %w_s1 : index
   %w_row = index.add %w_batch, %wr : index
   %col0 = index.mul %cg, %c8 : index
-  %w_view = buffer.view %weight_noalias[%b0] : buffer -> view<[%w_span]xf32>
+  %w16_i = config.get @ggml.mul_mat.f32_w16 : index
+  %w16 = index.cmp ne, %w16_i, %c0 : index
   %x_view = buffer.view %input_noalias[%b0] : buffer -> view<[%x_span]xf32>
   // Element c of acc: the partial sum of this row and column col0 + c.
   // Every lane runs the same number of steps (k = k0 + lane, checked against K).
@@ -83,12 +110,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_f32") @ggml_mul_mat_f32(%n_
     %w_ok0 = index.cmp ult, %wi, %w_span : index
     %w_ok1 = scf.select %row_in, %w_ok0, %false : i1
     %w_ok = scf.select %k_in, %w_ok1, %false : i1
-    %w = scf.if %w_ok -> (f32) {
-      %wv = view.load %w_view[%wi] : view<[%w_span]xf32> -> f32
-      scf.yield %wv : f32
-    } else {
-      scf.yield %zero : f32
-    }
+    %w = func.call @ggml_hrx_mmf_w(%weight_noalias, %w_span, %w_ok, %wi, %w16) : (buffer, index, i1, index, i1) -> (f32)
     %xs = scf.for %c = [%c0 to %c8 step %c1](%xv = %zero8 : vector<8xf32>) -> (vector<8xf32>) unroll {
       %col = index.add %col0, %c : index
       %col_in = index.cmp ult, %col, %n_cols : index
@@ -190,7 +212,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_f32_row") @ggml_mul_mat_f32
   %wr = index.mul %row, %w_s1 : index
   %w_row = index.add %w_batch, %wr : index
   %col0 = index.mul %cg, %c8 : index
-  %w_view = buffer.view %weight_noalias[%b0] : buffer -> view<[%w_span]xf32>
+  %w16_i = config.get @ggml.mul_mat.f32_w16 : index
+  %w16 = index.cmp ne, %w16_i, %c0 : index
   %x_view = buffer.view %input_noalias[%b0] : buffer -> view<[%x_span]xf32>
   // Every work item runs the same number of steps (k = k0 + t, checked against K).
   %part = scf.for %k0 = [%c0 to %k_size step %c256](%acc = %zero8 : vector<8xf32>) -> (vector<8xf32>) {
@@ -201,12 +224,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_f32_row") @ggml_mul_mat_f32
     %w_ok0 = index.cmp ult, %wi, %w_span : index
     %w_ok1 = scf.select %row_in, %w_ok0, %false : i1
     %w_ok = scf.select %k_in, %w_ok1, %false : i1
-    %w = scf.if %w_ok -> (f32) {
-      %wv = view.load %w_view[%wi] : view<[%w_span]xf32> -> f32
-      scf.yield %wv : f32
-    } else {
-      scf.yield %zero : f32
-    }
+    %w = func.call @ggml_hrx_mmf_w(%weight_noalias, %w_span, %w_ok, %wi, %w16) : (buffer, index, i1, index, i1) -> (f32)
     %xs = scf.for %c = [%c0 to %c8 step %c1](%xv = %zero8 : vector<8xf32>) -> (vector<8xf32>) unroll {
       %col = index.add %col0, %c : index
       %col_in = index.cmp ult, %col, %n_cols : index
@@ -233,6 +251,157 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_f32_row") @ggml_mul_mat_f32
   %lead = index.cmp eq, %t, %c0 : index
   scf.for %c = [%c0 to %c8 step %c1] unroll {
     %v = vector.extract %part[%c] : vector<8xf32> -> f32
+    %sum = kernel.workgroup.reduce<addf> %v : f32
+    %col = index.add %col0, %c : index
+    %col_in = index.cmp ult, %col, %n_cols : index
+    %rc = scf.select %row_in, %col_in, %false : i1
+    %st = scf.select %lead, %rc, %false : i1
+    scf.if %st {
+      %dc = index.mul %col, %d_s1 : index
+      %db = index.add %d_batch, %dc : index
+      %di = index.add %db, %row : index
+      func.call @ggml_hrx_mm_store(%dst_noalias, %d_span, %di, %sum) : (buffer, index, index, f32)
+    }
+  }
+  kernel.return
+}
+
+// 8 weight values (f16 or f32) at element i as f32 (zeros unless ok). i is a multiple of 8.
+func.def inline @ggml_hrx_mmf_w8(%weight: buffer, %w_span: index, %ok: i1, %i: index, %w16: i1) -> (vector<8xf32>) {
+  %c7 = index.constant 7 : index
+  %b0 = index.constant 0 : offset
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %ii = index.assume %i [range(%i, 0, 2147483640)] : index
+  %last = index.add %ii, %c7 : index
+  %in = index.cmp ult, %last, %w_span : index
+  %ok2 = scalar.andi %ok, %in : i1
+  %r = scf.if %ok2 -> (vector<8xf32>) {
+    %v = scf.if %w16 -> (vector<8xf32>) {
+      %view16 = buffer.view %weight[%b0] : buffer -> view<[%w_span]xf16>
+      %h = vector.load %view16[%ii] : view<[%w_span]xf16> -> vector<8xf16>
+      %f = vector.extf %h : vector<8xf16> to vector<8xf32>
+      scf.yield %f : vector<8xf32>
+    } else {
+      %view32 = buffer.view %weight[%b0] : buffer -> view<[%w_span]xf32>
+      %f = vector.load %view32[%ii] : view<[%w_span]xf32> -> vector<8xf32>
+      scf.yield %f : vector<8xf32>
+    }
+    scf.yield %v : vector<8xf32>
+  } else {
+    scf.yield %zero8 : vector<8xf32>
+  }
+  func.return %r : vector<8xf32>
+}
+
+// 8 input values at element i (zeros unless ok). i is a multiple of 8.
+func.def inline @ggml_hrx_mmf_x8(%input: buffer, %x_span: index, %ok: i1, %i: index) -> (vector<8xf32>) {
+  %c7 = index.constant 7 : index
+  %b0 = index.constant 0 : offset
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %ii = index.assume %i [range(%i, 0, 2147483640)] : index
+  %last = index.add %ii, %c7 : index
+  %in = index.cmp ult, %last, %x_span : index
+  %ok2 = scalar.andi %ok, %in : i1
+  %r = scf.if %ok2 -> (vector<8xf32>) {
+    %view = buffer.view %input[%b0] : buffer -> view<[%x_span]xf32>
+    %f = vector.load %view[%ii] : view<[%x_span]xf32> -> vector<8xf32>
+    scf.yield %f : vector<8xf32>
+  } else {
+    scf.yield %zero8 : vector<8xf32>
+  }
+  func.return %r : vector<8xf32>
+}
+
+// ggml_mul_mat_f32_row with 8 consecutive K values per work item and step (vector loads): one row and up to 4 input
+// columns per workgroup. The caller makes sure that K, the row strides and the column strides are multiples of 8.
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_f32_row8") @ggml_mul_mat_f32_row8(%n_rows: index, %n_cols: index, %n_batch: index) {
+  %one = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %wg_size = index.constant 256 : index
+  %cols_round = index.add %n_cols, %c3 : index
+  %n_cg = index.div %cols_round, %c4 : index
+  kernel.launch.config workgroups(%n_rows, %n_cg, %n_batch) workgroup_size(%wg_size, %one, %one) : index
+} launch(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %weight: buffer, %input: buffer, %dst: buffer) {
+  %k_size = index.assume %k_size_in [range(%k_size_in, 1, 2147483647)] : index
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
+  %ne12 = index.assume %ne12_in [range(%ne12_in, 1, 2147483647)] : index
+  %r2 = index.assume %r2_in [range(%r2_in, 1, 2147483647)] : index
+  %r3 = index.assume %r3_in [range(%r3_in, 1, 2147483647)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_s2 = index.assume %w_s2_in [range(%w_s2_in, 0, 2147483647)] : index
+  %w_s3 = index.assume %w_s3_in [range(%w_s3_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483647)] : index
+  %x_s2 = index.assume %x_s2_in [range(%x_s2_in, 0, 2147483647)] : index
+  %x_s3 = index.assume %x_s3_in [range(%x_s3_in, 0, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 1, 2147483647)] : index
+  %d_s1 = index.assume %d_s1_in [range(%d_s1_in, 0, 2147483647)] : index
+  %d_s2 = index.assume %d_s2_in [range(%d_s2_in, 0, 2147483647)] : index
+  %d_s3 = index.assume %d_s3_in [range(%d_s3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c2048 = index.constant 2048 : index
+  %zero = scalar.constant 0.0 : f32
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %false = scalar.constant false : i1
+  %w16_i = config.get @ggml.mul_mat.f32_w16 : index
+  %w16 = index.cmp ne, %w16_i, %c0 : index
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %row = kernel.workgroup.id<x> : index
+  %cg = kernel.workgroup.id<y> : index
+  %batch = kernel.workgroup.id<z> : index
+  %weight_noalias, %input_noalias, %dst_noalias = buffer.assume.noalias %weight, %input, %dst : buffer, buffer, buffer
+  %i12 = index.rem %batch, %ne12 : index
+  %i13 = index.div %batch, %ne12 : index
+  %i02 = index.div %i12, %r2 : index
+  %i03 = index.div %i13, %r3 : index
+  %w2 = index.mul %i02, %w_s2 : index
+  %w3 = index.mul %i03, %w_s3 : index
+  %w_batch = index.add %w2, %w3 : index
+  %x2 = index.mul %i12, %x_s2 : index
+  %x3 = index.mul %i13, %x_s3 : index
+  %x_batch = index.add %x2, %x3 : index
+  %d2 = index.mul %i12, %d_s2 : index
+  %d3 = index.mul %i13, %d_s3 : index
+  %d_batch = index.add %d2, %d3 : index
+  %row_in = index.cmp ult, %row, %n_rows : index
+  %wr = index.mul %row, %w_s1 : index
+  %w_row = index.add %w_batch, %wr : index
+  %col0 = index.mul %cg, %c4 : index
+  %t8 = index.mul %t, %c8 : index
+  // Element c of acc: the partial sum of this row and column col0 + c. Every work item runs the same steps.
+  %part = scf.for %k0 = [%c0 to %k_size step %c2048](%acc = %zero4 : vector<4xf32>) -> (vector<4xf32>) {
+    %k = index.add %k0, %t8 : index
+    %k_in = index.cmp ult, %k, %k_size : index
+    %wi = index.add %w_row, %k : index
+    %w_ok = scalar.andi %row_in, %k_in : i1
+    %w8 = func.call @ggml_hrx_mmf_w8(%weight_noalias, %w_span, %w_ok, %wi, %w16) : (buffer, index, i1, index, i1) -> (vector<8xf32>)
+    %acc_n = scf.for %c = [%c0 to %c4 step %c1](%a = %acc : vector<4xf32>) -> (vector<4xf32>) unroll {
+      %col = index.add %col0, %c : index
+      %col_in = index.cmp ult, %col, %n_cols : index
+      %x_ok = scalar.andi %col_in, %k_in : i1
+      %xc = index.mul %col, %x_s1 : index
+      %xb = index.add %x_batch, %xc : index
+      %xi = index.add %xb, %k : index
+      %x8 = func.call @ggml_hrx_mmf_x8(%input_noalias, %x_span, %x_ok, %xi) : (buffer, index, i1, index) -> (vector<8xf32>)
+      %p = vector.mulf %w8, %x8 : vector<8xf32>
+      %ps = vector.reduce<addf> %p, %zero : vector<8xf32>, f32
+      %old = vector.extract %a[%c] : vector<4xf32> -> f32
+      %new = scalar.addf %old, %ps : f32
+      %a2 = vector.insert %new into %a[%c] : f32, vector<4xf32>
+      scf.yield %a2 : vector<4xf32>
+    }
+    scf.yield %acc_n : vector<4xf32>
+  }
+  %lead = index.cmp eq, %t, %c0 : index
+  scf.for %c = [%c0 to %c4 step %c1] unroll {
+    %v = vector.extract %part[%c] : vector<4xf32> -> f32
     %sum = kernel.workgroup.reduce<addf> %v : f32
     %col = index.add %col0, %c : index
     %col_in = index.cmp ult, %col, %n_cols : index
