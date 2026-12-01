@@ -4,6 +4,8 @@
 // motifs/q4_k.loom
 func.decl @ggml_hrx_q4_k_factors(%weight: buffer, %block_byte: offset, %j: index) -> (f32, f32)
 
+func.decl @ggml_hrx_q5_k_high(%weight: buffer, %block_byte: offset, %s: index, %use: i1) -> (vector<4xi32>, vector<4xi32>)
+
 // Dequantized values of the 32-value slice b of the row at w_row_byte, as d * (lo/hi + bias).
 // Q4_0, Q8_0 (32-value blocks), Q6_K, Q4_K (1/8 of a superblock).
 func.def inline @ggml_hrx_mm_decode32(%b: index, %wtype: index, %weight: buffer, %w_row_byte: offset) -> (f32, f32, vector<16xf32>, vector<16xf32>) {
@@ -18,7 +20,7 @@ func.def inline @ggml_hrx_mm_decode32(%b: index, %wtype: index, %weight: buffer,
   %c17 = index.constant 17 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
-  %c72 = index.constant 72 : index
+  %c72_q4 = index.constant 72 : index
   %c105 = index.constant 105 : index
   %c128 = index.constant 128 : index
   %c192 = index.constant 192 : index
@@ -34,7 +36,12 @@ func.def inline @ggml_hrx_mm_decode32(%b: index, %wtype: index, %weight: buffer,
   %four = vector.splati 4 : vector<4xi32>
   %is_q8 = index.cmp eq, %wtype, %c3 : index
   %is_q6 = index.cmp eq, %wtype, %c4 : index
-  %is_q4k = index.cmp eq, %wtype, %c5 : index
+  %is_q4k_only = index.cmp eq, %wtype, %c5 : index
+  %c6_q5 = index.constant 6 : index
+  %is_q5k = index.cmp eq, %wtype, %c6_q5 : index
+  %is_q4k = scalar.ori %is_q4k_only, %is_q5k : i1
+  %c88_q5 = index.constant 88 : index
+  %c72 = scf.select %is_q5k, %c88_q5, %c72_q4 : index
   %blk_units = scf.select %is_q8, %c17, %c9 : index
   %d, %bias, %lo, %hi = scf.if %is_q6 -> (f32, f32, vector<16xf32>, vector<16xf32>) {
     // Q6_K slice s of superblock sb: n = s / 4, qd = s % 4.
@@ -123,7 +130,9 @@ func.def inline @ggml_hrx_mm_decode32(%b: index, %wtype: index, %weight: buffer,
       %sb4_off = index.scale %sb4_half, %b2 : index, offset -> offset
       %blk4_byte = index.add %w_row_byte, %sb4_off : offset
       %q4_rel0 = index.mul %pair4, %c32 : index
-      %q4_rel = index.add %q4_rel0, %c16i : index
+      %c48_q5 = index.constant 48 : index
+      %q4_qs = scf.select %is_q5k, %c48_q5, %c16i : index
+      %q4_rel = index.add %q4_rel0, %q4_qs : index
       %q4_off = index.scale %q4_rel, %b1 : index, offset -> offset
       %q4_byte = index.add %blk4_byte, %q4_off : offset
       %q4_byte1 = index.add %q4_byte, %b16 : offset
@@ -136,8 +145,12 @@ func.def inline @ggml_hrx_mm_decode32(%b: index, %wtype: index, %weight: buffer,
       %sh4k = vector.splat %sh4k_s : vector<4xi32>
       %q4a_s = vector.shrui %q4a, %sh4k : vector<4xi32>
       %q4b_s = vector.shrui %q4b, %sh4k : vector<4xi32>
-      %q4a_m = vector.andi %q4a_s, %nibbles : vector<4xi32>
-      %q4b_m = vector.andi %q4b_s, %nibbles : vector<4xi32>
+      %q4a_n = vector.andi %q4a_s, %nibbles : vector<4xi32>
+      %q4b_n = vector.andi %q4b_s, %nibbles : vector<4xi32>
+      // Q5_K: plus 16 for bit s4 of qh.
+      %q5ha, %q5hb = func.call @ggml_hrx_q5_k_high(%weight, %blk4_byte, %s4, %is_q5k) : (buffer, offset, index, i1) -> (vector<4xi32>, vector<4xi32>)
+      %q4a_m = vector.ori %q4a_n, %q5ha : vector<4xi32>
+      %q4b_m = vector.ori %q4b_n, %q5hb : vector<4xi32>
       %q4a_b = vector.bitcast %q4a_m : vector<4xi32> to vector<16xi8>
       %q4b_b = vector.bitcast %q4b_m : vector<4xi32> to vector<16xi8>
       %q4a_f = vector.uitofp %q4a_b : vector<16xi8> to vector<16xf32>

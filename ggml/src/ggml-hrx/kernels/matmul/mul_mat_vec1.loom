@@ -6,7 +6,7 @@
 // The launch arguments are the same as in mul_mat.loom. The caller makes sure that x is contiguous along K and that
 // K is a multiple of 32 (256 for Q4_K and Q6_K).
 
-config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 2, 5)]
+config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 2, 6)]
 
 // Rows for each subgroup: 1 (2 and 4 rows were slower, see above).
 config.decl @ggml.mul_mat.vec1_rows : %value: index where [range(%value, 1, 1)]
@@ -95,7 +95,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec1") @ggml_mul_mat_vec1(%
   %c9 = index.constant 9 : index
   %c17 = index.constant 17 : index
   %c32 = index.constant 32 : index
-  %c72 = index.constant 72 : index
+  %c72_q4 = index.constant 72 : index
   %c105 = index.constant 105 : index
   %c256 = index.constant 256 : index
   %b2 = index.constant 2 : offset
@@ -104,7 +104,12 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec1") @ggml_mul_mat_vec1(%
   %false = scalar.constant false : i1
   %is_q8 = index.cmp eq, %wtype, %c3 : index
   %is_q6 = index.cmp eq, %wtype, %c4 : index
-  %is_q4k = index.cmp eq, %wtype, %c5 : index
+  %is_q4k_only = index.cmp eq, %wtype, %c5 : index
+  %c6_q5 = index.constant 6 : index
+  %is_q5k = index.cmp eq, %wtype, %c6_q5 : index
+  %is_q4k = scalar.ori %is_q4k_only, %is_q5k : i1
+  %c88_q5 = index.constant 88 : index
+  %c72 = scf.select %is_q5k, %c88_q5, %c72_q4 : index
   %blk_units = scf.select %is_q8, %c17, %c9 : index
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index
@@ -204,7 +209,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec1_geglu") @ggml_mul_mat_
   %c9 = index.constant 9 : index
   %c17 = index.constant 17 : index
   %c32 = index.constant 32 : index
-  %c72 = index.constant 72 : index
+  %c72_q4 = index.constant 72 : index
   %c105 = index.constant 105 : index
   %c256 = index.constant 256 : index
   %b0 = index.constant 0 : offset
@@ -214,7 +219,12 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec1_geglu") @ggml_mul_mat_
   %false = scalar.constant false : i1
   %is_q8 = index.cmp eq, %wtype, %c3 : index
   %is_q6 = index.cmp eq, %wtype, %c4 : index
-  %is_q4k = index.cmp eq, %wtype, %c5 : index
+  %is_q4k_only = index.cmp eq, %wtype, %c5 : index
+  %c6_q5 = index.constant 6 : index
+  %is_q5k = index.cmp eq, %wtype, %c6_q5 : index
+  %is_q4k = scalar.ori %is_q4k_only, %is_q5k : i1
+  %c88_q5 = index.constant 88 : index
+  %c72 = scf.select %is_q5k, %c88_q5, %c72_q4 : index
   %blk_units = scf.select %is_q8, %c17, %c9 : index
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index
@@ -345,7 +355,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_vec1") @ggml_mul_mat_id_
   %c9 = index.constant 9 : index
   %c17 = index.constant 17 : index
   %c32 = index.constant 32 : index
-  %c72 = index.constant 72 : index
+  %c72_q4 = index.constant 72 : index
   %c105 = index.constant 105 : index
   %c256 = index.constant 256 : index
   %b0 = index.constant 0 : offset
@@ -356,7 +366,12 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_vec1") @ggml_mul_mat_id_
   %false = scalar.constant false : i1
   %is_q8 = index.cmp eq, %wtype, %c3 : index
   %is_q6 = index.cmp eq, %wtype, %c4 : index
-  %is_q4k = index.cmp eq, %wtype, %c5 : index
+  %is_q4k_only = index.cmp eq, %wtype, %c5 : index
+  %c6_q5 = index.constant 6 : index
+  %is_q5k = index.cmp eq, %wtype, %c6_q5 : index
+  %is_q4k = scalar.ori %is_q4k_only, %is_q5k : i1
+  %c88_q5 = index.constant 88 : index
+  %c72 = scf.select %is_q5k, %c88_q5, %c72_q4 : index
   %blk_units = scf.select %is_q8, %c17, %c9 : index
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index

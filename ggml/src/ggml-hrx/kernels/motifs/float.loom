@@ -1,4 +1,4 @@
-// F16 (weight type 6) and F32 (weight type 7) weights for the matrix-op kernels (@ggml.weight.wmma16, see
+// F16 (weight type 7) and F32 (weight type 8) weights for the matrix-op kernels (@ggml.weight.wmma16, see
 // motifs/q4_0.loom): values k + 8 part .. + 7 and k + 32 + 8 part .. + 7 of the row at row_base (in halves), as f16.
 // Values past K are zeros.
 
@@ -45,7 +45,7 @@ func.def inline @ggml_hrx_f32_load8(%weight: buffer, %w_span: index, %use: i1, %
   func.return %h : vector<8xf16>
 }
 
-template.def<@ggml.weight.wmma16> device @ggml_f16_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 6)] {
+template.def<@ggml.weight.wmma16> device @ggml_f16_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 7)] {
   %c8 = index.constant 8 : index
   %c32 = index.constant 32 : index
   %p8 = index.mul %part, %c8 : index
@@ -62,7 +62,7 @@ template.def<@ggml.weight.wmma16> device @ggml_f16_wmma16(%wtype: index, %weight
   template.return %low, %high : vector<8xf16>, vector<8xf16>
 }
 
-template.def<@ggml.weight.wmma16> device @ggml_f32_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 7)] {
+template.def<@ggml.weight.wmma16> device @ggml_f32_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 8)] {
   %c2 = index.constant 2 : index
   %c8 = index.constant 8 : index
   %c32 = index.constant 32 : index

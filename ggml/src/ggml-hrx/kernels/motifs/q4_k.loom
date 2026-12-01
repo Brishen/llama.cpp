@@ -218,3 +218,135 @@ template.def<@ggml.weight.wmma16> device @ggml_q4_k_wmma16(%wtype: index, %weigh
   %high = func.call @ggml_hrx_q4_k_wmma8(%weight, %row_base, %v1, %k1) : (buffer, index, i1, index) -> (vector<8xf16>)
   template.return %low, %high : vector<8xf16>, vector<8xf16>
 }
+
+
+
+// ggml block_q5_K: 256 values in 176 bytes: d, dmin, scales[12] as block_q4_K (bytes 0 .. 15), qh[32] at byte 16,
+// qs[128] at byte 48. Sub-block s: code = nibble (as Q4_K, from qs) + 16 * bit s of qh[l]. Weight type 6 is Q5_K.
+// ggml_hrx_q4_k_factors reads its header.
+
+template.def<@ggml.weight.block> device @ggml_q5_k_block_shape(%wtype: index) -> (index, index) where [eq(%wtype, 6)] {
+  %values = index.constant 256 : index
+  %units = index.constant 88 : index
+  template.return %values, %units : index, index
+}
+
+// 16 * bit s of qh[0 .. 15] and qh[16 .. 31] (bytes of 4 words each) of the Q5_K block at block_byte; zeros unless use.
+func.def inline @ggml_hrx_q5_k_high(%weight: buffer, %block_byte: offset, %s: index, %use: i1) -> (vector<4xi32>, vector<4xi32>) {
+  %c0 = index.constant 0 : index
+  %b16 = index.constant 16 : offset
+  %b32 = index.constant 32 : offset
+  %ones = vector.splati 16843009 : vector<4xi32>
+  %four = vector.splati 4 : vector<4xi32>
+  %zero = vector.splati 0 : vector<4xi32>
+  %ha, %hb = scf.if %use -> (vector<4xi32>, vector<4xi32>) {
+    %a_byte = index.add %block_byte, %b16 : offset
+    %b_byte = index.add %block_byte, %b32 : offset
+    %av = buffer.view %weight[%a_byte] : buffer -> view<4xi32>
+    %bv = buffer.view %weight[%b_byte] : buffer -> view<4xi32>
+    %a = vector.load %av[%c0] : view<4xi32> -> vector<4xi32>
+    %b = vector.load %bv[%c0] : view<4xi32> -> vector<4xi32>
+    %s_i = index.cast %s : index to i32
+    %sv = vector.splat %s_i : vector<4xi32>
+    %as = vector.shrui %a, %sv : vector<4xi32>
+    %bs = vector.shrui %b, %sv : vector<4xi32>
+    %am = vector.andi %as, %ones : vector<4xi32>
+    %bm = vector.andi %bs, %ones : vector<4xi32>
+    %a4 = vector.shli %am, %four : vector<4xi32>
+    %b4 = vector.shli %bm, %four : vector<4xi32>
+    scf.yield %a4, %b4 : vector<4xi32>, vector<4xi32>
+  } else {
+    scf.yield %zero, %zero : vector<4xi32>, vector<4xi32>
+  }
+  func.return %ha, %hb : vector<4xi32>, vector<4xi32>
+}
+
+// The 8 codes w .. w + 7 (w a multiple of 8, below 256) of the Q5_K block at block_byte, as f32.
+func.def inline @ggml_hrx_q5_k_codes8(%weight: buffer, %block_byte: offset, %w: index) -> (vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %b1 = index.constant 1 : offset
+  %nibbles = vector.splati 252645135 : vector<2xi32>
+  %ones = vector.splati 16843009 : vector<2xi32>
+  %four = vector.splati 4 : vector<2xi32>
+  %s = index.div %w, %c32 : index
+  %l = index.rem %w, %c32 : index
+  %pair = index.div %s, %c2 : index
+  %odd = index.rem %s, %c2 : index
+  %q0 = index.mul %pair, %c32 : index
+  %q1 = index.add %q0, %c48 : index
+  %q2 = index.add %q1, %l : index
+  %q_rel = index.scale %q2, %b1 : index, offset -> offset
+  %q_byte = index.add %block_byte, %q_rel : offset
+  %q_view = buffer.view %weight[%q_byte] : buffer -> view<4xi16>
+  %q16 = vector.load %q_view[%c0] : view<4xi16> -> vector<4xi16>
+  %words = vector.bitcast %q16 : vector<4xi16> to vector<2xi32>
+  %sh_i = index.mul %odd, %c4 : index
+  %sh_s = index.cast %sh_i : index to i32
+  %sh = vector.splat %sh_s : vector<2xi32>
+  %shifted = vector.shrui %words, %sh : vector<2xi32>
+  %codes = vector.andi %shifted, %nibbles : vector<2xi32>
+  %h0 = index.add %l, %c16 : index
+  %h_rel = index.scale %h0, %b1 : index, offset -> offset
+  %h_byte = index.add %block_byte, %h_rel : offset
+  %h_view = buffer.view %weight[%h_byte] : buffer -> view<4xi16>
+  %h16 = vector.load %h_view[%c0] : view<4xi16> -> vector<4xi16>
+  %hw = vector.bitcast %h16 : vector<4xi16> to vector<2xi32>
+  %s_i = index.cast %s : index to i32
+  %sv = vector.splat %s_i : vector<2xi32>
+  %hs = vector.shrui %hw, %sv : vector<2xi32>
+  %hm = vector.andi %hs, %ones : vector<2xi32>
+  %h4 = vector.shli %hm, %four : vector<2xi32>
+  %all = vector.ori %codes, %h4 : vector<2xi32>
+  %bytes = vector.bitcast %all : vector<2xi32> to vector<8xi8>
+  %f = vector.uitofp %bytes : vector<8xi8> to vector<8xf32>
+  func.return %f : vector<8xf32>
+}
+
+// 8 dequantized Q5_K values at value k of the row at row_base (halves), or zeros.
+func.def inline @ggml_hrx_q5_k_wmma8(%weight: buffer, %row_base: index, %valid: i1, %k: index) -> (vector<8xf16>) {
+  %c88 = index.constant 88 : index
+  %c256 = index.constant 256 : index
+  %c32 = index.constant 32 : index
+  %b2 = index.constant 2 : offset
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %v = scf.if %valid -> (vector<8xf32>) {
+    %sb = index.div %k, %c256 : index
+    %w = index.rem %k, %c256 : index
+    %s = index.div %w, %c32 : index
+    %sb_units = index.mul %sb, %c88 : index
+    %base = index.add %row_base, %sb_units : index
+    %block_byte = index.scale %base, %b2 : index, offset -> offset
+    %a, %bm = func.call @ggml_hrx_q4_k_factors(%weight, %block_byte, %s) : (buffer, offset, index) -> (f32, f32)
+    %q8 = func.call @ggml_hrx_q5_k_codes8(%weight, %block_byte, %w) : (buffer, offset, index) -> (vector<8xf32>)
+    %a8 = vector.splat %a : vector<8xf32>
+    %nbm = scalar.negf %bm : f32
+    %b8 = vector.splat %nbm : vector<8xf32>
+    %r = vector.fmaf %q8, %a8, %b8 : vector<8xf32>
+    scf.yield %r : vector<8xf32>
+  } else {
+    scf.yield %zero8 : vector<8xf32>
+  }
+  %h = vector.fptrunc %v : vector<8xf32> to vector<8xf16>
+  func.return %h : vector<8xf16>
+}
+
+template.def<@ggml.weight.wmma16> device @ggml_q5_k_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 6)] {
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %false = scalar.constant false : i1
+  %p8 = index.mul %part, %c8 : index
+  %k0 = index.add %k, %p8 : index
+  %k1 = index.add %k0, %c32 : index
+  %in0 = index.cmp ult, %k0, %k_size : index
+  %in1 = index.cmp ult, %k1, %k_size : index
+  %v0 = scf.select %row_valid, %in0, %false : i1
+  %v1 = scf.select %row_valid, %in1, %false : i1
+  %low = func.call @ggml_hrx_q5_k_wmma8(%weight, %row_base, %v0, %k0) : (buffer, index, i1, index) -> (vector<8xf16>)
+  %high = func.call @ggml_hrx_q5_k_wmma8(%weight, %row_base, %v1, %k1) : (buffer, index, i1, index) -> (vector<8xf16>)
+  template.return %low, %high : vector<8xf16>, vector<8xf16>
+}

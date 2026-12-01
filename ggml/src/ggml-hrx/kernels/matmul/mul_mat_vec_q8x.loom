@@ -19,7 +19,7 @@
 // Q6_K), x_s0 is 1 and n_cols is at most 8.
 
 // 2: Q4_0, 3: Q8_0, 4: Q6_K, 5: Q4_K.
-config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 2, 5)]
+config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 2, 6)]
 
 config.decl @ggml.mul_mat.q8x_cols : %value: index where [range(%value, 1, 8)]
 
@@ -32,6 +32,8 @@ func.decl @ggml_hrx_mm_store(%dst: buffer, %d_span: index, %index: index, %value
 
 // motifs/q4_k.loom
 func.decl @ggml_hrx_q4_k_factors(%weight: buffer, %block_byte: offset, %j: index) -> (f32, f32)
+
+func.decl @ggml_hrx_q5_k_high(%weight: buffer, %block_byte: offset, %s: index, %use: i1) -> (vector<4xi32>, vector<4xi32>)
 
 func.def inline @ggml_hrx_q8x_batch(%batch: index, %ne12: index, %r2: index, %r3: index, %w_s2: index, %w_s3: index, %x_s2: index, %x_s3: index, %d_s2: index, %d_s3: index) -> (index, index, index) {
   %i12 = index.rem %batch, %ne12 : index
@@ -98,7 +100,7 @@ func.def inline @ggml_hrx_q8x_wcodes(%use: i1, %wtype: index, %weight: buffer, %
   %c17 = index.constant 17 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
-  %c72 = index.constant 72 : index
+  %c72_q4 = index.constant 72 : index
   %c105 = index.constant 105 : index
   %c128 = index.constant 128 : index
   %c192 = index.constant 192 : index
@@ -117,7 +119,12 @@ func.def inline @ggml_hrx_q8x_wcodes(%use: i1, %wtype: index, %weight: buffer, %
   %flip = vector.splati -2139062144 : vector<4xi32>
   %is_q8 = index.cmp eq, %wtype, %c3 : index
   %is_q6 = index.cmp eq, %wtype, %c4 : index
-  %is_q4k = index.cmp eq, %wtype, %c5 : index
+  %is_q4k_only = index.cmp eq, %wtype, %c5 : index
+  %c6_q5 = index.constant 6 : index
+  %is_q5k = index.cmp eq, %wtype, %c6_q5 : index
+  %is_q4k = scalar.ori %is_q4k_only, %is_q5k : i1
+  %c88_q5 = index.constant 88 : index
+  %c72 = scf.select %is_q5k, %c88_q5, %c72_q4 : index
   %ql, %qh, %a_lo, %a_hi, %bm = scf.if %use -> (vector<16xi8>, vector<16xi8>, f32, f32, f32) {
     %sb = index.div %g, %c8 : index
     %sl = index.rem %g, %c8 : index
@@ -198,7 +205,9 @@ func.def inline @ggml_hrx_q8x_wcodes(%use: i1, %wtype: index, %weight: buffer, %
         %sb_off = index.scale %sb_half, %b2 : index, offset -> offset
         %blk = index.add %row_byte, %sb_off : offset
         %q_rel0 = index.mul %pair, %c32 : index
-        %q_rel = index.add %q_rel0, %c16 : index
+        %c48_q5 = index.constant 48 : index
+        %q_qs = scf.select %is_q5k, %c48_q5, %c16 : index
+        %q_rel = index.add %q_rel0, %q_qs : index
         %q_off = index.scale %q_rel, %b1 : index, offset -> offset
         %q_b0 = index.add %blk, %q_off : offset
         %q_b1 = index.add %q_b0, %b16 : offset
@@ -211,8 +220,12 @@ func.def inline @ggml_hrx_q8x_wcodes(%use: i1, %wtype: index, %weight: buffer, %
         %sh = vector.splat %sh_s : vector<4xi32>
         %l0s = vector.shrui %l0, %sh : vector<4xi32>
         %l1s = vector.shrui %l1, %sh : vector<4xi32>
-        %l0m = vector.andi %l0s, %nibbles : vector<4xi32>
-        %l1m = vector.andi %l1s, %nibbles : vector<4xi32>
+        %l0n = vector.andi %l0s, %nibbles : vector<4xi32>
+        %l1n = vector.andi %l1s, %nibbles : vector<4xi32>
+        // Q5_K: plus 16 for bit sl of qh (codes 0 to 31).
+        %q5h0, %q5h1 = func.call @ggml_hrx_q5_k_high(%weight, %blk, %sl, %is_q5k) : (buffer, offset, index, i1) -> (vector<4xi32>, vector<4xi32>)
+        %l0m = vector.ori %l0n, %q5h0 : vector<4xi32>
+        %l1m = vector.ori %l1n, %q5h1 : vector<4xi32>
         %c0b = vector.bitcast %l0m : vector<4xi32> to vector<16xi8>
         %c1b = vector.bitcast %l1m : vector<4xi32> to vector<16xi8>
         %a, %b = func.call @ggml_hrx_q4_k_factors(%weight, %blk, %sl) : (buffer, offset, index) -> (f32, f32)
@@ -524,7 +537,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec_q8r") @ggml_mul_mat_vec
   %c9 = index.constant 9 : index
   %c17 = index.constant 17 : index
   %c32 = index.constant 32 : index
-  %c72 = index.constant 72 : index
+  %c72_q4 = index.constant 72 : index
   %c105 = index.constant 105 : index
   %b0 = index.constant 0 : offset
   %b2 = index.constant 2 : offset
@@ -534,7 +547,12 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec_q8r") @ggml_mul_mat_vec
   %rows_per = index.div %c32, %slots : index
   %is_q8 = index.cmp eq, %wtype, %c3 : index
   %is_q6k = index.cmp eq, %wtype, %c4 : index
-  %is_q4k = index.cmp eq, %wtype, %c5 : index
+  %is_q4k_only = index.cmp eq, %wtype, %c5 : index
+  %c6_q5 = index.constant 6 : index
+  %is_q5k = index.cmp eq, %wtype, %c6_q5 : index
+  %is_q4k = scalar.ori %is_q4k_only, %is_q5k : i1
+  %c88_q5 = index.constant 88 : index
+  %c72 = scf.select %is_q5k, %c88_q5, %c72_q4 : index
   %blk_units = scf.select %is_q8, %c17, %c9 : index
   // Halves of the 32-value block, or of the superblock that holds the group (Q4_K, Q6_K).
   %sb_units = scf.select %is_q6k, %c105, %c72 : index

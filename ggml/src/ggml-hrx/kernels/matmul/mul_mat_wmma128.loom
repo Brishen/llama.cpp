@@ -7,8 +7,8 @@
 // product.
 // Accumulator layout: element e of lane l is input column col + l / 16 + 2 e and weight row row + l % 16.
 
-// 2: Q4_0, 4: Q6_K, 5: Q4_K, 6: F16, 7: F32 (weight types with an @ggml.weight.wmma16 provider).
-config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 2, 7)]
+// 2: Q4_0, 3: Q8_0, 4: Q6_K, 5: Q4_K, 6: Q5_K, 7: F16, 8: F32 (weight types with an @ggml.weight.wmma16 provider).
+config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 2, 8)]
 
 // 1: the input is the f16 copy of matmul/x_f16.loom, with rows of x_s1 values (lib/mm_wmma.loom @ggml.mm.input8).
 config.decl @ggml.mul_mat.x_f16 : %value: index where [range(%value, 0, 1)]
