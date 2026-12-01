@@ -144,7 +144,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // inputs those do not take (K not a multiple of 32, x not contiguous, K above 32768).
     const bool is_q4_0 = w->type == GGML_TYPE_Q4_0;
     // 2 to 8 columns (speculative decoding verify): q8x reads each weight block once for all columns with 8-bit
-    // input codes. gemma-4-31B, 4 columns: ffn_gate 0.43 ms against 0.53 ms (vec_blocks); 8 columns 3-5x faster.
+    // input codes (mul_mat_vec_q8x.loom). gemma-4-31B, 4 columns: ffn_gate 0.30 ms against 0.53 ms (vec_blocks).
     const bool q8x     = x->ne[1] >= 2 && x->ne[1] <= 8 &&
                          xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
     // 1 column (decode): vec1 for every weight type (faster than vec_xs and vec_blocks at one column).
@@ -168,7 +168,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // (gemma-4-31B, 512 columns: Q4_K/Q6_K ffn_gate 1.3-2.1x faster, Q4_0 K = 5376 1.0-1.25x, Q4_0 K >= 8192 0.86-0.95x).
     const bool wmma256 = wmma128 && x->ne[1] > 128 && (!is_q4_0 || w->ne[0] < 8192);
     desc.file   = vec1 ? "matmul/mul_mat_vec1.loom" : q8x ? "matmul/mul_mat_vec_q8x.loom" : wmma256 ? "matmul/mul_mat_wmma256.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
-    desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8x ? "ggml_mul_mat_vec_q8x" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
+    desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8x ? "ggml_mul_mat_vec_q8r" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
     desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_decode.loom" };
     if (wmma) {
         desc.libs.push_back("matmul/lib/mm_wmma.loom");
@@ -185,14 +185,41 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
         desc.config.push_back({ "ggml.mul_mat.vec1_rows", "1" });
     } else if (q8x) {
         desc.config.push_back({ "ggml.mul_mat.q8x_cols", std::to_string(x->ne[1]) });
-        // 16 and 64 rows were each slower on some gemma-4-31B shapes.
-        desc.config.push_back({ "ggml.mul_mat.q8x_rows", "32" });
-        desc.config.push_back({ "ggml.mul_mat.q8x_waves", std::to_string((w->ne[0] / 32 + 31) / 32) });
+        desc.config.push_back({ "ggml.mul_mat.q8r_slots", x->ne[1] <= 2 ? "2" : x->ne[1] <= 4 ? "4" : "8" });
     } else if (vec) {
         desc.config.push_back({ "ggml.mul_mat.vec_cols", std::to_string(x->ne[1]) });
         desc.config.push_back({ "ggml.mul_mat.vec_xs_workgroups", std::to_string(mv.xs_wg_per_cu * ctx->device->n_cu) });
         desc.config.push_back({ "ggml.mul_mat.vec_xs_depth", std::to_string(mv.xs_depth) });
         desc.config.push_back({ "ggml.mul_mat.vec_k_tail", k_tail ? "1" : "0" });
+    }
+    if (q8x) {
+        // The input is quantized once (ggml_mul_mat_x_q8) into the scratch buffer; ggml_mul_mat_vec_q8r reads the
+        // codes (see mul_mat_vec_q8x.loom).
+        const int64_t n_groups = w->ne[0] / 32;
+        const int64_t n_rec    = n_batch * x->ne[1] * n_groups;
+        const size_t  bytes    = (size_t) n_rec * 40;
+        hrx_buffer_t  scratch  = ggml_hrx_scratch(ctx, bytes);
+        hrx_buffer_ref_t w_ref, x_ref, d_ref;
+        if (scratch == nullptr || !ggml_hrx_tensor_ref(w, &w_ref) || !ggml_hrx_tensor_ref(x, &x_ref) ||
+            !ggml_hrx_tensor_ref(node, &d_ref)) {
+            return false;
+        }
+        const hrx_buffer_ref_t q_ref = { scratch, 0, bytes };
+        ggml_hrx_kernel_desc qdesc = desc;
+        qdesc.symbol = "ggml_mul_mat_x_q8";
+        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { n_groups, x->ne[1], n_batch },
+                { w->ne[0], x->ne[1], x->ne[2], xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(float)), n_rec,
+                  (int64_t) bytes },
+                { x_ref, q_ref })) {
+            return false;
+        }
+        return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc), { w->ne[1], w->ne[0], n_batch },
+            {
+                w->ne[0], w->ne[1], x->ne[1], x->ne[2], x->ne[2] / w->ne[2], x->ne[3] / w->ne[3],
+                ws[1], ws[2], ws[3], (int64_t) (ggml_nbytes(w) / 2),
+                n_rec, ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / sizeof(float)),
+            },
+            { w_ref, q_ref, d_ref });
     }
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
 
