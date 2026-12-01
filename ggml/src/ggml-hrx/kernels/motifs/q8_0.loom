@@ -74,18 +74,56 @@ func.def inline @ggml_q8_0_block8(%weight: buffer, %w_span: index, %block_base0:
 template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
 
 // Values k + 8 part .. + 7 (block k / 32) and k + 32 + 8 part .. + 7 (the next block). Values past K are zeros.
+// The 8 f16 values of part (halves 4 part + 1 ..) of a Q8_0 block from its quant halves q and scale bits d_bits.
+func.def inline @ggml_q8_0_decode8(%q: vector<4xi16>, %d_bits: i16) -> (vector<8xf16>) {
+  %bytes = vector.bitcast %q : vector<4xi16> to vector<8xi8>
+  %q_f32 = vector.sitofp %bytes : vector<8xi8> to vector<8xf32>
+  %d = template.apply<@ggml.f16.bits_f32>(%d_bits) : (i16) -> (f32)
+  %d_splat = vector.splat %d : vector<8xf32>
+  %values = vector.mulf %q_f32, %d_splat : vector<8xf32>
+  %values_f16 = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
+  func.return %values_f16 : vector<8xf16>
+}
+
+// Both blocks under one bounds check, so their 4 loads are in flight together (motifs/q4_0.loom).
 template.def<@ggml.weight.wmma16> device @ggml_q8_0_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 3)] {
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
   %c17 = index.constant 17 : index
+  %c33 = index.constant 33 : index
   %c32 = index.constant 32 : index
+  %c0_offset = index.constant 0 : offset
+  %c0_i16 = scalar.constant 0 : i16
   %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
   %block = index.div %k_bounded, %c32 : index
   %block_offset = index.mul %block, %c17 : index
-  %block_base = index.add %row_base, %block_offset : index
+  %block_base0 = index.add %row_base, %block_offset : index
+  %block_base = index.assume %block_base0 [range(%block_base0, 0, 2147483600)] : index
   %block_base1 = index.add %block_base, %c17 : index
   %k1 = index.add %k_bounded, %c32 : index
   %k1_in = index.cmp ult, %k1, %k_size : index
   %valid1 = scalar.andi %row_valid, %k1_in : i1
-  %low = func.call @ggml_q8_0_block8(%weight, %w_span, %block_base, %row_valid, %part) : (buffer, index, index, i1, index) -> (vector<8xf16>)
-  %high = func.call @ggml_q8_0_block8(%weight, %w_span, %block_base1, %valid1, %part) : (buffer, index, index, i1, index) -> (vector<8xf16>)
+  %last1 = index.add %block_base, %c33 : index
+  %pair_in = index.cmp ult, %last1, %w_span : index
+  %fast = scalar.andi %row_valid, %pair_in : i1
+  %low, %high = scf.if %fast -> (vector<8xf16>, vector<8xf16>) {
+    %halves = buffer.view %weight[%c0_offset] : buffer -> view<[%w_span]xi16>
+    %q_local0 = index.mul %part, %c4 : index
+    %q_local = index.add %q_local0, %c1 : index
+    %q0_index = index.add %block_base, %q_local : index
+    %q1_index = index.add %block_base1, %q_local : index
+    %d0 = view.load %halves[%block_base] : view<[%w_span]xi16> -> i16
+    %q0 = vector.load %halves[%q0_index] : view<[%w_span]xi16> -> vector<4xi16>
+    %d1 = view.load %halves[%block_base1] : view<[%w_span]xi16> -> i16
+    %q1 = vector.load %halves[%q1_index] : view<[%w_span]xi16> -> vector<4xi16>
+    %d1s = scf.select %k1_in, %d1, %c0_i16 : i16
+    %v0 = func.call @ggml_q8_0_decode8(%q0, %d0) : (vector<4xi16>, i16) -> (vector<8xf16>)
+    %v1 = func.call @ggml_q8_0_decode8(%q1, %d1s) : (vector<4xi16>, i16) -> (vector<8xf16>)
+    scf.yield %v0, %v1 : vector<8xf16>, vector<8xf16>
+  } else {
+    %s0 = func.call @ggml_q8_0_block8(%weight, %w_span, %block_base, %row_valid, %part) : (buffer, index, index, i1, index) -> (vector<8xf16>)
+    %s1 = func.call @ggml_q8_0_block8(%weight, %w_span, %block_base1, %valid1, %part) : (buffer, index, index, i1, index) -> (vector<8xf16>)
+    scf.yield %s0, %s1 : vector<8xf16>, vector<8xf16>
+  }
   template.return %low, %high : vector<8xf16>, vector<8xf16>
 }

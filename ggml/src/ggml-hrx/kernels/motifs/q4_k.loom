@@ -363,17 +363,22 @@ func.def inline @ggml_hrx_q5_k_wmma8(%weight: buffer, %row_base: index, %valid: 
 }
 
 template.def<@ggml.weight.wmma16> device @ggml_q5_k_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 6)] {
+  // K is a multiple of 256 and k of 64, so both halves are below K when k is: one check, both loads in flight.
   %c8 = index.constant 8 : index
   %c32 = index.constant 32 : index
-  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
   %p8 = index.mul %part, %c8 : index
   %k0 = index.add %k, %p8 : index
   %k1 = index.add %k0, %c32 : index
-  %in0 = index.cmp ult, %k0, %k_size : index
   %in1 = index.cmp ult, %k1, %k_size : index
-  %v0 = scf.select %row_valid, %in0, %false : i1
-  %v1 = scf.select %row_valid, %in1, %false : i1
-  %low = func.call @ggml_hrx_q5_k_wmma8(%weight, %row_base, %v0, %k0) : (buffer, index, i1, index) -> (vector<8xf16>)
-  %high = func.call @ggml_hrx_q5_k_wmma8(%weight, %row_base, %v1, %k1) : (buffer, index, i1, index) -> (vector<8xf16>)
+  %v = scalar.andi %row_valid, %in1 : i1
+  %zero8 = vector.splatf 0.0 : vector<8xf16>
+  %low, %high = scf.if %v -> (vector<8xf16>, vector<8xf16>) {
+    %l = func.call @ggml_hrx_q5_k_wmma8(%weight, %row_base, %true, %k0) : (buffer, index, i1, index) -> (vector<8xf16>)
+    %h = func.call @ggml_hrx_q5_k_wmma8(%weight, %row_base, %true, %k1) : (buffer, index, i1, index) -> (vector<8xf16>)
+    scf.yield %l, %h : vector<8xf16>, vector<8xf16>
+  } else {
+    scf.yield %zero8, %zero8 : vector<8xf16>, vector<8xf16>
+  }
   template.return %low, %high : vector<8xf16>, vector<8xf16>
 }
