@@ -3,11 +3,14 @@
 
 config.decl @ggml.norm.fuse_mul : %value: index where [range(%value, 0, 1)]
 
+// Work items of the workgroup of a row: 256, or 1024 for wide rows with few rows (decode).
+config.decl @ggml.norm.wg_size : %value: index where [range(%value, 256, 1024), multiple_of(%value, 256)]
+
 target.decl @ggml_wave64
 
 kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%n_rows: index) {
   %one = index.constant 1 : index
-  %wg_size = index.constant 256 : index
+  %wg_size = config.get @ggml.norm.wg_size : index
   kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
 } launch(%ne0_in: index, %ne1_in: index, %ne2_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %wne1_in: index, %wne2_in: index, %wne3_in: index, %w1_in: index, %w2_in: index, %w3_in: index, %w_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %eps_bits: index, %src0: buffer, %weight: buffer, %dst: buffer) {
   %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
@@ -31,12 +34,12 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %fuse = config.get @ggml.norm.fuse_mul : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %c256 = index.constant 256 : index
+  %c256 = config.get @ggml.norm.wg_size : index
   %zero_off = index.constant 0 : offset
   %zero = scalar.constant 0.0 : f32
   %one_f = scalar.constant 1.0 : f32
   %t0 = kernel.workitem.id<x> : index
-  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %t = index.assume %t0 [range(%t0, 0, 1023)] : index
   %row = kernel.workgroup.id<x> : index
   %i1 = index.rem %row, %ne1 : index
   %q1 = index.div %row, %ne1 : index

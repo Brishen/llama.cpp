@@ -61,18 +61,55 @@ func.def inline @ggml_hrx_q4_k_scale_min(%weight: buffer, %block_byte: offset, %
   func.return %sc, %m : f32, f32
 }
 
-// d * sc and dmin * m of sub-block j.
+// d * sc and dmin * m of sub-block j. One 16-byte load reads the block header: d and dmin (word 0) and the
+// 12 scale bytes (words 1 to 3). Blocks are 144 bytes and tensors are 16-byte aligned, so the load is aligned.
 func.def inline @ggml_hrx_q4_k_factors(%weight: buffer, %block_byte: offset, %j: index) -> (f32, f32) {
   %c0 = index.constant 0 : index
-  %b2 = index.constant 2 : offset
-  %d_view = buffer.view %weight[%block_byte] : buffer -> view<1xf16>
-  %dm_byte = index.add %block_byte, %b2 : offset
-  %dm_view = buffer.view %weight[%dm_byte] : buffer -> view<1xf16>
-  %dh = view.load %d_view[%c0] : view<1xf16> -> f16
-  %dmh = view.load %dm_view[%c0] : view<1xf16> -> f16
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %i255 = scalar.constant 255 : i32
+  %i63 = scalar.constant 63 : i32
+  %i15 = scalar.constant 15 : i32
+  %i4 = scalar.constant 4 : i32
+  %i6 = scalar.constant 6 : i32
+  %h_view = buffer.view %weight[%block_byte] : buffer -> view<4xi32>
+  %h = vector.load %h_view[%c0] : view<4xi32> -> vector<4xi32>
+  %hh = vector.bitcast %h : vector<4xi32> to vector<8xf16>
+  %dh = vector.extract %hh[0] : vector<8xf16> -> f16
+  %dmh = vector.extract %hh[1] : vector<8xf16> -> f16
   %d = scalar.extf %dh : f16 to f32
   %dmin = scalar.extf %dmh : f16 to f32
-  %sc, %m = func.call @ggml_hrx_q4_k_scale_min(%weight, %block_byte, %j) : (buffer, offset, index) -> (f32, f32)
+  %w1 = vector.extract %h[1] : vector<4xi32> -> i32
+  %w2 = vector.extract %h[2] : vector<4xi32> -> i32
+  %w3 = vector.extract %h[3] : vector<4xi32> -> i32
+  // Byte j % 4 of scales words 1, 2 and 3: scales[j % 4], scales[4 + j % 4], scales[8 + j % 4].
+  %jl = index.rem %j, %c4 : index
+  %sh_i = index.mul %jl, %c8 : index
+  %sh = index.cast %sh_i : index to i32
+  %a1s = scalar.shrui %w1, %sh : i32
+  %a2s = scalar.shrui %w2, %sh : i32
+  %a3s = scalar.shrui %w3, %sh : i32
+  %a1 = scalar.andi %a1s, %i255 : i32
+  %a2 = scalar.andi %a2s, %i255 : i32
+  %a3 = scalar.andi %a3s, %i255 : i32
+  // get_scale_min_k4: j < 4: sc = q[j] & 63, m = q[j + 4] & 63;
+  // else sc = (q[j + 4] & 15) | ((q[j - 4] >> 6) << 4), m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4).
+  %low = index.cmp ult, %j, %c4 : index
+  %sc_lo = scalar.andi %a1, %i63 : i32
+  %m_lo = scalar.andi %a2, %i63 : i32
+  %a3l = scalar.andi %a3, %i15 : i32
+  %a1h = scalar.shrui %a1, %i6 : i32
+  %a1h4 = scalar.shli %a1h, %i4 : i32
+  %sc_hi = scalar.ori %a3l, %a1h4 : i32
+  %a3h = scalar.shrui %a3, %i4 : i32
+  %a2h = scalar.shrui %a2, %i6 : i32
+  %a2h4 = scalar.shli %a2h, %i4 : i32
+  %m_hi = scalar.ori %a3h, %a2h4 : i32
+  %sc_i = scf.select %low, %sc_lo, %sc_hi : i32
+  %m_i = scf.select %low, %m_lo, %m_hi : i32
+  %sc = scalar.sitofp %sc_i : i32 to f32
+  %m = scalar.sitofp %m_i : i32 to f32
   %a = scalar.mulf %d, %sc : f32
   %bm = scalar.mulf %dmin, %m : f32
   func.return %a, %bm : f32, f32

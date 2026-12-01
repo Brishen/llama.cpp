@@ -220,7 +220,11 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     ggml_hrx_kernel_desc desc;
     desc.file   = "elementwise/norm.loom";
     desc.symbol = "ggml_rms_norm_f32";
-    desc.config = { { "ggml.norm.fuse_mul", mul != nullptr ? "1" : "0" } };
+    // A wide row in a small batch (decode) is one workgroup. 1024 work items cut its serial loop:
+    // gemma-4-31B, 5376 values: 7.5 us -> 3.1 us.
+    const bool wide = node->ne[0] >= 2048 && ggml_nrows(node) <= 64;
+    desc.config = { { "ggml.norm.fuse_mul", mul != nullptr ? "1" : "0" },
+                    { "ggml.norm.wg_size", wide ? "1024" : "256" } };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(node) },
         {
             node->ne[0], node->ne[1], node->ne[2],
