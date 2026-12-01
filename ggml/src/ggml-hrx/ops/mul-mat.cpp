@@ -256,7 +256,11 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     ggml_hrx_kernel_desc desc;
     // gfx11: 128 x 128 workgroup tiles (matmul/mul_mat_wmma128.loom). With fewer than 4096 rows they give too few
     // workgroups (gemma-4-31B: 2048 rows x 512 columns 0.60 ms against 0.56 ms with 128 x 64 tiles).
-    const bool wmma128 = wmma && w->ne[1] >= 4096 && ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11;
+    // Fewer rows also take them with many columns: at least 128 tiles (gemma-4-26B-A4B, 2048 columns: attn_output,
+    // 2816 rows, 2.59 -> 1.84 ms).
+    const int64_t tiles128 = ((w->ne[1] + 127) / 128) * ((x->ne[1] + 127) / 128) * x->ne[2] * x->ne[3];
+    const bool wmma128 = wmma && (w->ne[1] >= 4096 || tiles128 >= 128) &&
+                         ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11;
     // 128 x 256 tiles (matmul/mul_mat_wmma256.loom) halve the dequantization per product, which pays off for the K
     // quants. Q4_0 dequantization is cheap: with K >= 8192 the extra workgroups of 128 x 128 tiles are faster
     // (gemma-4-31B, 512 columns: Q4_K/Q6_K ffn_gate 1.3-2.1x faster, Q4_0 K = 5376 1.0-1.25x, Q4_0 K >= 8192 0.86-0.95x).
@@ -476,7 +480,10 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     const bool    wmma_type = as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q8_0 || as->type == GGML_TYPE_Q4_K ||
                               as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K;
     static constexpr int64_t grouped_min_tokens = 16;
-    if (wmma_type && n_tokens >= grouped_min_tokens && n_entries <= 8192 && as->ne[2] <= 1023 &&
+    // The list kernel counts with workgroup-memory atomics (any number of entries); the tiles are workgroups in y.
+    const int64_t t_max_64 = (n_entries + 63) / 64 + as->ne[2] + 1;
+    if (wmma_type && n_tokens >= grouped_min_tokens && n_tokens <= 65535 && n_slots <= 65535 && as->ne[2] <= 1023 &&
+        t_max_64 <= ctx->device->arch->max_workgroups_yz &&
         ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
         ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && ctx->device->arch->wave32) {
         const int64_t k_size     = as->ne[0];
@@ -484,8 +491,8 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         const int64_t x16_stride = (k_size + 63) / 64 * 64 + 64;
         const int64_t x16_n      = n_tokens * ne11 * x16_stride;
         const size_t  x16_bytes  = ((size_t) x16_n * sizeof(ggml_fp16_t) + 255) / 256 * 256;
-        // Tiles of 64 entries when an expert has fewer than 96 on average (gemma-4-26B-A4B, 512 tokens: 32), else 128.
-        const int64_t tile_w     = n_entries < 96 * as->ne[2] ? 64 : 128;
+        // Tiles of 64 entries when an expert has fewer than 192 on average (gemma-4-26B-A4B, 512 / 2048 tokens: 32 / 128), else 128.
+        const int64_t tile_w     = n_entries < 192 * as->ne[2] ? 64 : 128;
         const int64_t t_max      = (n_entries + tile_w - 1) / tile_w + as->ne[2] + 1;
         const int64_t list_n     = 1 + 3 * t_max + n_entries;
         const size_t  list_bytes = (size_t) list_n * sizeof(int32_t);

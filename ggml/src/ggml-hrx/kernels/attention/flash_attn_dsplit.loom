@@ -27,6 +27,11 @@ config.decl @ggml.fa.k_type : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.fa.v_type : %value: index where [range(%value, 0, 1)]
 
+// 1: flags (attention/fa_mask_tiles.loom) mark the live key tiles of each 16-row tile. The workgroup loops only over
+// the key tiles from the first to the last that is live for one of its rows (sliding-window layers: about a third
+// of the KV cache; causal layers: the keys up to the last row).
+config.decl @ggml.fa.has_flags : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
 
 // motifs/kv.loom
@@ -116,7 +121,10 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %waves = index.mul %w0, %parts : index
   %lanes = index.mul %waves, %c32 : index
   kernel.launch.config workgroups(%row_groups, %n_groups, %ne3) workgroup_size(%lanes, %one, %one) : index
-} launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %n_q_in: index, %n_head_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %softcap_bits: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %dst: buffer) {
+} launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %n_q_in: index, %n_head_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %softcap_bits: index, %f_kt_in: index, %f_span_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %flags: buffer, %dst: buffer) {
+  %f_kt = index.assume %f_kt_in [range(%f_kt_in, 1, 2147483647)] : index
+  %f_span = index.assume %f_span_in [range(%f_span_in, 1, 2147483647)] : index
+  %has_flags_i = config.get @ggml.fa.has_flags : index
   %d_size = index.assume %d_size_in [range(%d_size_in, 256, 512)] : index
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483647)] : index
   %gqa = index.assume %gqa_in [range(%gqa_in, 1, 8)] : index
@@ -258,8 +266,52 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %st_chunks = index.mul %d_chunks, %c16 : index
   %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
 
+  // Key tiles kt_lo .. kt_hi - 1: the range of the tiles that are live for a row tile of this workgroup.
+  %has_flags = index.cmp ne, %has_flags_i, %c0 : index
+  %n_flags = index.mul %tiles, %f_kt : index
+  %big_f = scalar.constant 1.0e9 : f32
+  %lo_p, %hi_p = scf.for %j = [%t to %n_flags step %lanes](%lo_a = %big_f : f32, %hi_a = %zero : f32) -> (f32, f32) {
+    %ti = index.div %j, %f_kt : index
+    %ktj = index.rem %j, %f_kt : index
+    %qt = index.add %tile_g0, %ti : index
+    %fi0 = index.mul %qt, %f_kt : index
+    %fi_raw = index.add %fi0, %ktj : index
+    %fi = index.assume %fi_raw [range(%fi_raw, 0, 2147483646)] : index
+    %f_in = index.cmp ult, %fi, %f_span : index
+    %fv = scf.if %f_in -> (i32) {
+      %fview = buffer.view %flags[%b0] : buffer -> view<[%f_span]xi32>
+      %x = view.load %fview[%fi] : view<[%f_span]xi32> -> i32
+      scf.yield %x : i32
+    } else {
+      %z = scalar.constant 0 : i32
+      scf.yield %z : i32
+    }
+    %zero_i = scalar.constant 0 : i32
+    %on = scalar.cmpi ne, %fv, %zero_i : i32
+    %ktj_i = index.cast %ktj : index to i32
+    %ktj_f = scalar.sitofp %ktj_i : i32 to f32
+    %ktj1_f = scalar.addf %ktj_f, %one_f : f32
+    %lo_c = scalar.minnumf %lo_a, %ktj_f : f32
+    %hi_c = scalar.maxnumf %hi_a, %ktj1_f : f32
+    %lo_n = scf.select %on, %lo_c, %lo_a : f32
+    %hi_n = scf.select %on, %hi_c, %hi_a : f32
+    scf.yield %lo_n, %hi_n : f32, f32
+  }
+  %neg_lo_p = scalar.negf %lo_p : f32
+  %neg_lo = kernel.workgroup.reduce<maxnumf> %neg_lo_p : f32
+  %hi_r = kernel.workgroup.reduce<maxnumf> %hi_p : f32
+  %lo_r = scalar.negf %neg_lo : f32
+  %lo_cl = scalar.minnumf %lo_r, %hi_r : f32
+  %lo_i = scalar.fptosi %lo_cl : f32 to i32
+  %hi_i = scalar.fptosi %hi_r : f32 to i32
+  %lo_x = index.cast %lo_i : i32 to index
+  %hi_x = index.cast %hi_i : i32 to index
+  %kt_lo0 = scf.select %has_flags, %lo_x, %c0 : index
+  %kt_hi0 = scf.select %has_flags, %hi_x, %n_kt : index
+  %kt_hi = index.min %kt_hi0, %n_kt : index
+  %kt_lo = index.min %kt_lo0, %kt_hi : index
   %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
-  %m_f, %l_f, %of0, %of1, %of2, %of3, %of4, %of5, %of6, %of7 = scf.for %kt = [%c0 to %n_kt step %c1](%m = %neg_big : f32, %ls = %zero : f32, %a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>, %a4 = %init : vector<8xf32>, %a5 = %init : vector<8xf32>, %a6 = %init : vector<8xf32>, %a7 = %init : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+  %m_f, %l_f, %of0, %of1, %of2, %of3, %of4, %of5, %of6, %of7 = scf.for %kt = [%kt_lo to %kt_hi step %c1](%m = %neg_big : f32, %ls = %zero : f32, %a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>, %a4 = %init : vector<8xf32>, %a5 = %init : vector<8xf32>, %a6 = %init : vector<8xf32>, %a7 = %init : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
     %key0 = index.mul %kt, %c16 : index
     // Stage K and V^T: chunk c is key c / (D / 8), dims (c % (D / 8)) * 8.
     scf.for %ck = [%t to %st_chunks step %lanes] {

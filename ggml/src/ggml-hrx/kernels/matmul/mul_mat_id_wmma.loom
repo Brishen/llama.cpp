@@ -1,10 +1,11 @@
 // MUL_MAT_ID (mixture-of-experts) for many tokens with the gfx11 wave32 matrix ops: the products of each expert are
 // grouped so that a staged weight tile serves up to 128 (token, slot) pairs of that expert.
-// ggml_mul_mat_id_list builds the groups in one workgroup. Entry i = token * n_slots + slot of the ids; its bucket is
-// its expert, or n_as for an id outside 0 .. n_as - 1 (those rows are zeros). The list (i32) holds:
+// ggml_mul_mat_id_list builds the groups in one workgroup (workgroup-memory atomic counters, so any number of
+// entries). Entry i = token * n_slots + slot of the ids; its bucket is its expert, or n_as for an id outside
+// 0 .. n_as - 1 (those rows are zeros). The list (i32) holds:
 //   [0]                       the number of tiles
 //   [1 + 3 t .. 1 + 3 t + 2]  tile t: bucket, first position, count (at most tile_w: 128 or 64)
-//   [1 + 3 t_max + p]         the entries sorted by bucket (in entry order within a bucket)
+//   [1 + 3 t_max + p]         the entries sorted by bucket (any order within a bucket)
 // ggml_mul_mat_id_wmma: workgroup (row tile, t) computes 128 rows of the tile's expert for its entries, as
 // mul_mat_wmma128.loom. The input is the f16 copy of matmul/x_f16.loom with column token * ne11 + slot % ne11.
 // dst[row, slot, token] = product (times scale[expert] with a scale vector).
@@ -84,6 +85,33 @@ func.def inline @ggml_hrx_mmid_store(%dst: buffer, %d_span: index, %list: buffer
   func.return
 }
 
+// Bucket of entry i = token * n_slots + slot: the expert ids[slot, token], or n_as outside 0 .. n_as - 1.
+func.def inline @ggml_hrx_mmid_bucket(%ids: buffer, %ids_span: index, %ids_s0: index, %ids_s1: index, %n_slots: index, %n_as_i: i32, %i: index) -> (index) {
+  %b0 = index.constant 0 : offset
+  %zero_i = scalar.constant 0 : i32
+  %slot = index.rem %i, %n_slots : index
+  %token = index.div %i, %n_slots : index
+  %is0 = index.mul %slot, %ids_s0 : index
+  %is1 = index.mul %token, %ids_s1 : index
+  %ii_raw = index.add %is0, %is1 : index
+  %ii = index.assume %ii_raw [range(%ii_raw, 0, 2147483646)] : index
+  %ii_ok = index.cmp ult, %ii, %ids_span : index
+  %id = scf.if %ii_ok -> (i32) {
+    %view = buffer.view %ids[%b0] : buffer -> view<[%ids_span]xi32>
+    %x = view.load %view[%ii] : view<[%ids_span]xi32> -> i32
+    scf.yield %x : i32
+  } else {
+    %m1 = scalar.constant -1 : i32
+    scf.yield %m1 : i32
+  }
+  %neg = scalar.cmpi slt, %id, %zero_i : i32
+  %big = scalar.cmpi sge, %id, %n_as_i : i32
+  %bad = scalar.ori %neg, %big : i1
+  %b = scf.select %bad, %n_as_i, %id : i32
+  %r = index.cast %b : i32 to index
+  func.return %r : index
+}
+
 kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_list") @ggml_mul_mat_id_list(%one_in: index) {
   %one = index.constant 1 : index
   %wg = index.constant 256 : index
@@ -91,8 +119,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_list") @ggml_mul_mat_id_
 } launch(%n_as_in: index, %n_slots_in: index, %n_tokens_in: index, %ids_s0_in: index, %ids_s1_in: index, %ids_span_in: index, %t_max_in: index, %list_span_in: index, %tile_w_in: index, %ids: buffer, %list: buffer) {
   %tile_w = index.assume %tile_w_in [range(%tile_w_in, 16, 128)] : index
   %n_as = index.assume %n_as_in [range(%n_as_in, 1, 1023)] : index
-  %n_slots = index.assume %n_slots_in [range(%n_slots_in, 1, 8192)] : index
-  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 8192)] : index
+  %n_slots = index.assume %n_slots_in [range(%n_slots_in, 1, 65535)] : index
+  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 65535)] : index
   %ids_s0 = index.assume %ids_s0_in [range(%ids_s0_in, 0, 2147483647)] : index
   %ids_s1 = index.assume %ids_s1_in [range(%ids_s1_in, 0, 2147483647)] : index
   %ids_span = index.assume %ids_span_in [range(%ids_span_in, 1, 2147483647)] : index
@@ -102,72 +130,44 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_list") @ggml_mul_mat_id_
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
-  %c128 = index.constant 128 : index
   %c256 = index.constant 256 : index
   %b0 = index.constant 0 : offset
   %b4096 = index.constant 4096 : offset
-  %b8192 = index.constant 8192 : offset
   %zero_i = scalar.constant 0 : i32
+  %one_i = scalar.constant 1 : i32
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index
   %ids_noalias, %list_noalias = buffer.assume.noalias %ids, %list : buffer, buffer
-  // Workgroup memory: counts [1024], offsets [1024], buckets of the entries [8192] (i32).
-  %stage_bytes = index.constant 40960 : offset
+  // Workgroup memory: counts [1024], then the next position of each bucket [1024] (i32).
+  %stage_bytes = index.constant 8192 : offset
   %stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
   %cnt = buffer.view %stage[%b0] : buffer -> view<1024xi32>
-  %off = buffer.view %stage[%b4096] : buffer -> view<1024xi32>
-  %bkt = buffer.view %stage[%b8192] : buffer -> view<8192xi32>
+  %cur = buffer.view %stage[%b4096] : buffer -> view<1024xi32>
   %n_entries = index.mul %n_slots, %n_tokens : index
   %n_bkt = index.add %n_as, %c1 : index
   %n_as_i = index.cast %n_as : index to i32
   %ids_view = buffer.view %ids_noalias[%b0] : buffer -> view<[%ids_span]xi32>
-  scf.for %i = [%t to %n_entries step %c256] {
-    %slot = index.rem %i, %n_slots : index
-    %token = index.div %i, %n_slots : index
-    %is0 = index.mul %slot, %ids_s0 : index
-    %is1 = index.mul %token, %ids_s1 : index
-    %ii_raw = index.add %is0, %is1 : index
-    %ii = index.assume %ii_raw [range(%ii_raw, 0, 2147483646)] : index
-    %ii_ok = index.cmp ult, %ii, %ids_span : index
-    %id = scf.if %ii_ok -> (i32) {
-      %x = view.load %ids_view[%ii] : view<[%ids_span]xi32> -> i32
-      scf.yield %x : i32
-    } else {
-      %m1 = scalar.constant -1 : i32
-      scf.yield %m1 : i32
-    }
-    %neg = scalar.cmpi slt, %id, %zero_i : i32
-    %big = scalar.cmpi sge, %id, %n_as_i : i32
-    %bad = scalar.ori %neg, %big : i1
-    %b = scf.select %bad, %n_as_i, %id : i32
-    %iw = index.assume %i [range(%i, 0, 8191)] : index
-    view.store %b, %bkt[%iw] : i32, view<8192xi32>
+  %list_view = buffer.view %list_noalias[%b0] : buffer -> view<[%list_span]xi32>
+  scf.for %e = [%t to %n_bkt step %c256] {
+    %ew = index.assume %e [range(%e, 0, 1023)] : index
+    view.store %zero_i, %cnt[%ew] : i32, view<1024xi32>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  scf.for %e = [%t to %n_bkt step %c256] {
-    %e32 = index.cast %e : index to i32
-    %n = scf.for %i = [%c0 to %n_entries step %c1](%acc = %zero_i : i32) -> (i32) {
-      %iw = index.assume %i [range(%i, 0, 8191)] : index
-      %b = view.load %bkt[%iw] : view<8192xi32> -> i32
-      %hit = scalar.cmpi eq, %b, %e32 : i32
-      %one_i = scalar.constant 1 : i32
-      %a1 = scalar.addi %acc, %one_i : i32
-      %a2 = scf.select %hit, %a1, %acc : i32
-      scf.yield %a2 : i32
-    }
-    %ew = index.assume %e [range(%e, 0, 1023)] : index
-    view.store %n, %cnt[%ew] : i32, view<1024xi32>
+  // Bucket of entry i: its expert, or n_as for an id outside the experts.
+  scf.for %i = [%t to %n_entries step %c256] {
+    %b = func.call @ggml_hrx_mmid_bucket(%ids_noalias, %ids_span, %ids_s0, %ids_s1, %n_slots, %n_as_i, %i) : (buffer, index, index, index, index, i32, index) -> (index)
+    %bw = index.assume %b [range(%b, 0, 1023)] : index
+    %old = view.atomic.rmw<addi> %one_i, %cnt[%bw] {ordering = relaxed, scope = workgroup} : i32, view<1024xi32> -> i32
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %e_base = index.mul %t_max, %c3 : index
   %e_base1 = index.add %e_base, %c1 : index
   %lead = index.cmp eq, %t, %c0 : index
   scf.if %lead {
-    %list_view = buffer.view %list_noalias[%b0] : buffer -> view<[%list_span]xi32>
     %end_pos, %n_tiles = scf.for %e = [%c0 to %n_bkt step %c1](%pos = %c0 : index, %nt = %c0 : index) -> (index, index) {
       %ew = index.assume %e [range(%e, 0, 1023)] : index
       %pos32 = index.cast %pos : index to i32
-      view.store %pos32, %off[%ew] : i32, view<1024xi32>
+      view.store %pos32, %cur[%ew] : i32, view<1024xi32>
       %n32 = view.load %cnt[%ew] : view<1024xi32> -> i32
       %n = index.cast %n32 : i32 to index
       %e32 = index.cast %e : index to i32
@@ -204,30 +204,18 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_list") @ggml_mul_mat_id_
     view.store %nt32, %list_view[%c0] : i32, view<[%list_span]xi32>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %list_view2 = buffer.view %list_noalias[%b0] : buffer -> view<[%list_span]xi32>
-  scf.for %e = [%t to %n_bkt step %c256] {
-    %ew = index.assume %e [range(%e, 0, 1023)] : index
-    %p32 = view.load %off[%ew] : view<1024xi32> -> i32
-    %p0 = index.cast %p32 : i32 to index
-    %e32 = index.cast %e : index to i32
-    %p_end = scf.for %i = [%c0 to %n_entries step %c1](%p = %p0 : index) -> (index) {
-      %iw = index.assume %i [range(%i, 0, 8191)] : index
-      %b = view.load %bkt[%iw] : view<8192xi32> -> i32
-      %hit = scalar.cmpi eq, %b, %e32 : i32
-      %p2 = scf.if %hit -> (index) {
-        %li_raw = index.add %e_base1, %p : index
-        %li = index.assume %li_raw [range(%li_raw, 0, 2147483646)] : index
-        %li_ok = index.cmp ult, %li, %list_span : index
-        scf.if %li_ok {
-          %i32 = index.cast %i : index to i32
-          view.store %i32, %list_view2[%li] : i32, view<[%list_span]xi32>
-        }
-        %pn = index.add %p, %c1 : index
-        scf.yield %pn : index
-      } else {
-        scf.yield %p : index
-      }
-      scf.yield %p2 : index
+  // Entries: each takes the next position of its bucket (the order within a bucket does not change the results).
+  scf.for %i = [%t to %n_entries step %c256] {
+    %b = func.call @ggml_hrx_mmid_bucket(%ids_noalias, %ids_span, %ids_s0, %ids_s1, %n_slots, %n_as_i, %i) : (buffer, index, index, index, index, i32, index) -> (index)
+    %bw = index.assume %b [range(%b, 0, 1023)] : index
+    %p32 = view.atomic.rmw<addi> %one_i, %cur[%bw] {ordering = relaxed, scope = workgroup} : i32, view<1024xi32> -> i32
+    %p = index.cast %p32 : i32 to index
+    %li_raw = index.add %e_base1, %p : index
+    %li = index.assume %li_raw [range(%li_raw, 0, 2147483646)] : index
+    %li_ok = index.cmp ult, %li, %list_span : index
+    scf.if %li_ok {
+      %i32 = index.cast %i : index to i32
+      view.store %i32, %list_view[%li] : i32, view<[%list_span]xi32>
     }
   }
   kernel.return
