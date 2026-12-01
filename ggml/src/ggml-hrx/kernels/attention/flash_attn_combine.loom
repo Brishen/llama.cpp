@@ -1,0 +1,129 @@
+// Merges the KV-chunk records of attention/flash_attn.loom (ggml.fa.split 1) into the FLASH_ATTN_EXT output.
+// Record ((i3 * n_head + h) * n_q + iq) * n_chunks + c: m, l, 0, 0, acc[D] (acc not divided by l).
+// One workgroup per row iq, head h and i3. Work item t writes the output values d = t and d = t + 256.
+
+target.decl @ggml_wave32
+
+// motifs/math.loom
+func.decl @ggml_hrx_exp(%x: f32) -> (f32)
+
+kernel.def target(@ggml_wave32) export("ggml_flash_attn_combine") @ggml_flash_attn_combine(%n_q: index, %n_head: index, %ne3: index) {
+  %wg_size = index.constant 256 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%n_q, %n_head, %ne3) workgroup_size(%wg_size, %one, %one) : index
+} launch(%d_size_in: index, %n_chunks_in: index, %n_q_in: index, %n_head_in: index, %p_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %part: buffer, %dst: buffer) {
+  %d_size = index.assume %d_size_in [range(%d_size_in, 1, 512)] : index
+  %n_chunks = index.assume %n_chunks_in [range(%n_chunks_in, 1, 65535)] : index
+  %n_q = index.assume %n_q_in [range(%n_q_in, 1, 2147483647)] : index
+  %n_head = index.assume %n_head_in [range(%n_head_in, 1, 65535)] : index
+  %p_span = index.assume %p_span_in [range(%p_span_in, 1, 2147483647)] : index
+  %o1 = index.assume %o1_in [range(%o1_in, 0, 2147483647)] : index
+  %o2 = index.assume %o2_in [range(%o2_in, 0, 2147483647)] : index
+  %o3 = index.assume %o3_in [range(%o3_in, 0, 2147483647)] : index
+  %o_span = index.assume %o_span_in [range(%o_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %ninf_bits = scalar.constant -8388608 : i32
+  %ninf = scalar.bitcast %ninf_bits : i32 to f32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %iq = kernel.workgroup.id<x> : index
+  %h = kernel.workgroup.id<y> : index
+  %i3 = kernel.workgroup.id<z> : index
+  %part_noalias, %dst_noalias = buffer.assume.noalias %part, %dst : buffer, buffer
+  %p_view = buffer.view %part_noalias[%b0] : buffer -> view<[%p_span]xf32>
+  %rec_len = index.add %d_size, %c4 : index
+  %rh0 = index.mul %i3, %n_head : index
+  %rh = index.add %rh0, %h : index
+  %rq0 = index.mul %rh, %n_q : index
+  %rq = index.add %rq0, %iq : index
+  %rc0 = index.mul %rq, %n_chunks : index
+  %first = index.mul %rc0, %rec_len : index
+
+  // Maximum and sum over the chunks.
+  %m_all = scf.for %c = [%c0 to %n_chunks step %c1](%mx = %ninf : f32) -> (f32) {
+    %cb = index.mul %c, %rec_len : index
+    %mi_raw = index.add %first, %cb : index
+    %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483646)] : index
+    %ok = index.cmp ult, %mi, %p_span : index
+    %mc = scf.if %ok -> (f32) {
+      %v = view.load %p_view[%mi] : view<[%p_span]xf32> -> f32
+      scf.yield %v : f32
+    } else {
+      scf.yield %ninf : f32
+    }
+    %mx2 = scalar.maxnumf %mx, %mc : f32
+    scf.yield %mx2 : f32
+  }
+  %all_masked = scalar.cmpf oeq, %m_all, %ninf : f32
+  %l_all = scf.for %c = [%c0 to %n_chunks step %c1](%ls = %zero : f32) -> (f32) {
+    %cb = index.mul %c, %rec_len : index
+    %mi_raw = index.add %first, %cb : index
+    %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483640)] : index
+    %li_raw = index.add %mi, %c1 : index
+    %li = index.assume %li_raw [range(%li_raw, 0, 2147483646)] : index
+    %ok = index.cmp ult, %li, %p_span : index
+    %term = scf.if %ok -> (f32) {
+      %mc = view.load %p_view[%mi] : view<[%p_span]xf32> -> f32
+      %lc = view.load %p_view[%li] : view<[%p_span]xf32> -> f32
+      %dm = scalar.subf %mc, %m_all : f32
+      %e = func.call @ggml_hrx_exp(%dm) : (f32) -> (f32)
+      %tl = scalar.mulf %lc, %e : f32
+      scf.yield %tl : f32
+    } else {
+      scf.yield %zero : f32
+    }
+    %ls2 = scalar.addf %ls, %term : f32
+    scf.yield %ls2 : f32
+  }
+  %l_zero = scalar.cmpf oeq, %l_all, %zero : f32
+  %l_safe = scf.select %l_zero, %one_f, %l_all : f32
+  %inv_l = scalar.divf %one_f, %l_safe : f32
+
+  %oo1 = index.mul %h, %o1 : index
+  %oo2 = index.mul %iq, %o2 : index
+  %oo3 = index.mul %i3, %o3 : index
+  %oo12 = index.add %oo1, %oo2 : index
+  %o_row = index.add %oo12, %oo3 : index
+  %o_view = buffer.view %dst_noalias[%b0] : buffer -> view<[%o_span]xf32>
+  scf.for %d = [%t to %d_size step %c256] {
+    %di = index.assume %d [range(%d, 0, 511)] : index
+    %sum = scf.for %c = [%c0 to %n_chunks step %c1](%acc = %zero : f32) -> (f32) {
+      %cb = index.mul %c, %rec_len : index
+      %mi_raw = index.add %first, %cb : index
+      %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483000)] : index
+      %ai0 = index.add %mi, %c4 : index
+      %ai_raw = index.add %ai0, %di : index
+      %ai = index.assume %ai_raw [range(%ai_raw, 0, 2147483646)] : index
+      %a_ok = index.cmp ult, %ai, %p_span : index
+      %m_ok = index.cmp ult, %mi, %p_span : index
+      %ok = scf.select %a_ok, %m_ok, %a_ok : i1
+      %term = scf.if %ok -> (f32) {
+        %mc = view.load %p_view[%mi] : view<[%p_span]xf32> -> f32
+        %ac = view.load %p_view[%ai] : view<[%p_span]xf32> -> f32
+        %dm = scalar.subf %mc, %m_all : f32
+        %e = func.call @ggml_hrx_exp(%dm) : (f32) -> (f32)
+        %ta = scalar.mulf %ac, %e : f32
+        scf.yield %ta : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      %acc2 = scalar.addf %acc, %term : f32
+      scf.yield %acc2 : f32
+    }
+    %o_raw = scalar.mulf %sum, %inv_l : f32
+    %o = scf.select %all_masked, %zero, %o_raw : f32
+    %oi_raw = index.add %o_row, %di : index
+    %oi = index.assume %oi_raw [range(%oi_raw, 0, 2147483646)] : index
+    %o_ok = index.cmp ult, %oi, %o_span : index
+    scf.if %o_ok {
+      view.store %o, %o_view[%oi] : f32, view<[%o_span]xf32>
+    }
+  }
+  kernel.return
+}

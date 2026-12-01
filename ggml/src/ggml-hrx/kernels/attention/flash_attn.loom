@@ -2,11 +2,16 @@
 // One workgroup computes one query row of one head. Each of the 8 subgroups takes every 8th KV position and
 // keeps an online softmax (max m, sum l, output acc). A lane holds 8 consecutive head values for each
 // 256-value pass. The subgroups combine their states through workgroup memory at the end.
+// Split (ggml.fa.split 1): workgroup z is (i3, chunk); a workgroup takes the kv_chunk KV positions of its chunk and
+// writes the record m, l, 0, 0, acc[D] (acc not divided by l) of row iq, head h and its chunk to dst
+// (index ((i3 * n_head + h) * n_q + iq) * n_chunks + chunk, D + 4 floats each). ggml_flash_attn_combine merges them.
 // Strides are in elements. Float parameters arrive as their bit patterns.
 
 config.decl @ggml.fa.n_pass : %value: index where [range(%value, 1, 2)]
 
 config.decl @ggml.fa.has_mask : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.fa.split : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.fa.softcap : %value: index where [range(%value, 0, 1)]
 
@@ -36,8 +41,12 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
   %wg_size = index.constant 256 : index
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%n_q, %n_head, %ne3) workgroup_size(%wg_size, %one, %one) : index
-} launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %scale_bits: index, %softcap_bits: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %dst: buffer) {
+} launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %scale_bits: index, %softcap_bits: index, %kv_chunk_in: index, %n_chunks_in: index, %n_q_in: index, %n_head_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %dst: buffer) {
   %d_size = index.assume %d_size_in [range(%d_size_in, 1, 512)] : index
+  %kv_chunk = index.assume %kv_chunk_in [range(%kv_chunk_in, 8, 2147483647)] : index
+  %n_chunks = index.assume %n_chunks_in [range(%n_chunks_in, 1, 65535)] : index
+  %n_q = index.assume %n_q_in [range(%n_q_in, 1, 2147483647)] : index
+  %n_head = index.assume %n_head_in [range(%n_head_in, 1, 65535)] : index
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483647)] : index
   %gqa = index.assume %gqa_in [range(%gqa_in, 1, 2147483647)] : index
   %q1 = index.assume %q1_in [range(%q1_in, 0, 2147483647)] : index
@@ -59,6 +68,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
   %o3 = index.assume %o3_in [range(%o3_in, 0, 2147483647)] : index
   %o_span = index.assume %o_span_in [range(%o_span_in, 1, 2147483647)] : index
   %n_pass = config.get @ggml.fa.n_pass : index
+  %split_i = config.get @ggml.fa.split : index
   %has_mask_i = config.get @ggml.fa.has_mask : index
   %softcap_i = config.get @ggml.fa.softcap : index
   %k_type = config.get @ggml.fa.k_type : index
@@ -91,7 +101,13 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
   %lane = index.rem %t, %c32 : index
   %iq = kernel.workgroup.id<x> : index
   %h = kernel.workgroup.id<y> : index
-  %i3 = kernel.workgroup.id<z> : index
+  %z = kernel.workgroup.id<z> : index
+  %i3 = index.div %z, %n_chunks : index
+  %chunk = index.rem %z, %n_chunks : index
+  %kv_begin = index.mul %chunk, %kv_chunk : index
+  %kv_end = index.add %kv_begin, %kv_chunk : index
+  %j_begin = index.add %kv_begin, %sg : index
+  %split = index.cmp ne, %split_i, %c0 : index
   %h_kv = index.div %h, %gqa : index
   %q_noalias, %k_noalias, %v_noalias, %dst_noalias = buffer.assume.noalias %q, %k, %v, %dst : buffer, buffer, buffer, buffer
   // Workgroup memory: 8 maxima, 8 sums, then 8 rows of 512 output values.
@@ -151,7 +167,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
   %v_head = index.add %vo2, %vo3 : index
   %m_row = index.mul %iq, %m1 : index
 
-  %m_f, %l_f, %acc0, %acc1 = scf.for %j = [%sg to %n_kv step %c8](%m = %ninf : f32, %l = %zero : f32, %a0 = %zero8 : vector<8xf32>, %a1 = %zero8 : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>) {
+  %m_f, %l_f, %acc0, %acc1 = scf.for %j = [%j_begin to %kv_end step %c8](%m = %ninf : f32, %l = %zero : f32, %a0 = %zero8 : vector<8xf32>, %a1 = %zero8 : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>) {
     %mv = scf.if %has_mask -> (f32) {
       %mi_raw = index.add %m_row, %j : index
       %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483646)] : index
@@ -168,7 +184,9 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
     } else {
       scf.yield %zero : f32
     }
-    %masked = scalar.cmpf oeq, %mv, %ninf : f32
+    %masked_m = scalar.cmpf oeq, %mv, %ninf : f32
+    %in_kv = index.cmp ult, %j, %n_kv : index
+    %masked = scf.select %in_kv, %masked_m, %true : i1
     %m_n, %l_n, %a0_n, %a1_n = scf.if %masked -> (f32, f32, vector<8xf32>, vector<8xf32>) {
       scf.yield %m, %l, %a0, %a1 : f32, f32, vector<8xf32>, vector<8xf32>
     } else {
@@ -250,6 +268,54 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
     %ls2 = scalar.fmaf %lw, %ew, %ls : f32
     scf.yield %ls2 : f32
   }
+  // Split: the record of this chunk.
+  scf.if %split {
+    %rh0 = index.mul %i3, %n_head : index
+    %rh = index.add %rh0, %h : index
+    %rq0 = index.mul %rh, %n_q : index
+    %rq = index.add %rq0, %iq : index
+    %rc0 = index.mul %rq, %n_chunks : index
+    %rec = index.add %rc0, %chunk : index
+    %c4 = index.constant 4 : index
+    %rec_len = index.add %d_size, %c4 : index
+    %rec_base = index.mul %rec, %rec_len : index
+    %p_view = buffer.view %dst_noalias[%b0] : buffer -> view<[%o_span]xf32>
+    %t_lead = index.cmp eq, %t, %c0 : index
+    scf.if %t_lead {
+      %ri0 = index.assume %rec_base [range(%rec_base, 0, 2147483640)] : index
+      %ri1_raw = index.add %ri0, %c1 : index
+      %ri1 = index.assume %ri1_raw [range(%ri1_raw, 0, 2147483640)] : index
+      %r0_ok = index.cmp ult, %ri1, %o_span : index
+      scf.if %r0_ok {
+        view.store %m_all, %p_view[%ri0] : f32, view<[%o_span]xf32>
+        view.store %l_all, %p_view[%ri1] : f32, view<[%o_span]xf32>
+      }
+    }
+    %acc_base = index.add %rec_base, %c4 : index
+    scf.for %d = [%t to %d_size step %c256] {
+      %di = index.assume %d [range(%d, 0, 511)] : index
+      %sum = scf.for %w = [%c0 to %c8 step %c1](%acc = %zero : f32) -> (f32) {
+        %wi = index.assume %w [range(%w, 0, 7)] : index
+        %mw = view.load %ml_view[%wi] : view<16xf32> -> f32
+        %dw = scalar.subf %mw, %m_all : f32
+        %ew = func.call @ggml_hrx_exp(%dw) : (f32) -> (f32)
+        %wrow = index.mul %wi, %c512 : index
+        %idx_raw = index.add %wrow, %di : index
+        %idx = index.assume %idx_raw [range(%idx_raw, 0, 4095)] : index
+        %aw = view.load %acc_view[%idx] : view<4096xf32> -> f32
+        %acc2 = scalar.fmaf %aw, %ew, %acc : f32
+        scf.yield %acc2 : f32
+      }
+      %o = scf.select %all_masked, %zero, %sum : f32
+      %pi_raw = index.add %acc_base, %di : index
+      %pi = index.assume %pi_raw [range(%pi_raw, 0, 2147483646)] : index
+      %p_ok = index.cmp ult, %pi, %o_span : index
+      scf.if %p_ok {
+        view.store %o, %p_view[%pi] : f32, view<[%o_span]xf32>
+      }
+    }
+  }
+  %not_split = index.cmp eq, %split_i, %c0 : index
   %l_zero = scalar.cmpf oeq, %l_all, %zero : f32
   %l_safe = scf.select %l_zero, %one_f, %l_all : f32
   %inv_l = scalar.divf %one_f, %l_safe : f32
@@ -258,7 +324,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
   %oo3 = index.mul %i3, %o3 : index
   %oo12 = index.add %oo1, %oo2 : index
   %o_row = index.add %oo12, %oo3 : index
-  scf.for %d = [%t to %d_size step %c256] {
+  %d_end = scf.select %not_split, %d_size, %c0 : index
+  scf.for %d = [%t to %d_end step %c256] {
     %di = index.assume %d [range(%d, 0, 511)] : index
     %sum = scf.for %w = [%c0 to %c8 step %c1](%acc = %zero : f32) -> (f32) {
       %wi = index.assume %w [range(%w, 0, 7)] : index

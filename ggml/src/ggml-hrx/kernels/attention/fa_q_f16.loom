@@ -1,0 +1,72 @@
+// Scaled f16 copy of the FLASH_ATTN_EXT query for attention/flash_attn_dsplit.loom:
+// out[((i3 * n_head + h) * n_q + row) * D + d] = f16(scale * q[row, h, i3][d]). The caller makes sure that D is a
+// multiple of 8 and at most 512.
+// The kernel holds Q in registers as f16; the copy scales and converts it once for all of its subgroups.
+
+target.decl @ggml_wave32
+
+kernel.def target(@ggml_wave32) export("ggml_fa_q_f16") @ggml_fa_q_f16(%n_q: index, %n_head: index, %ne3: index) {
+  %wg_size = index.constant 64 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%n_q, %n_head, %ne3) workgroup_size(%wg_size, %one, %one) : index
+} launch(%d_size_in: index, %n_q_in: index, %n_head_in: index, %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index, %o_span_in: index, %scale_bits: index, %q: buffer, %out: buffer) {
+  %d_size = index.assume %d_size_in [range(%d_size_in, 8, 512)] : index
+  %n_q = index.assume %n_q_in [range(%n_q_in, 1, 2147483647)] : index
+  %n_head = index.assume %n_head_in [range(%n_head_in, 1, 65535)] : index
+  %q1 = index.assume %q1_in [range(%q1_in, 0, 2147483647)] : index
+  %q2 = index.assume %q2_in [range(%q2_in, 0, 2147483647)] : index
+  %q3 = index.assume %q3_in [range(%q3_in, 0, 2147483647)] : index
+  %q_span = index.assume %q_span_in [range(%q_span_in, 1, 2147483647)] : index
+  %o_span = index.assume %o_span_in [range(%o_span_in, 1, 2147483647)] : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %b0 = index.constant 0 : offset
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %sb = index.cast %scale_bits : index to i32
+  %scale = scalar.bitcast %sb : i32 to f32
+  %scale8 = vector.splat %scale : vector<8xf32>
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 63)] : index
+  %row = kernel.workgroup.id<x> : index
+  %h = kernel.workgroup.id<y> : index
+  %i3 = kernel.workgroup.id<z> : index
+  %q_noalias, %out_noalias = buffer.assume.noalias %q, %out : buffer, buffer
+  %d = index.mul %t, %c8 : index
+  %d_ok = index.cmp ult, %d, %d_size : index
+  scf.if %d_ok {
+    %qo1 = index.mul %row, %q1 : index
+    %qo2 = index.mul %h, %q2 : index
+    %qo3 = index.mul %i3, %q3 : index
+    %qo12 = index.add %qo1, %qo2 : index
+    %qo = index.add %qo12, %qo3 : index
+    %qi_raw = index.add %qo, %d : index
+    %qi = index.assume %qi_raw [range(%qi_raw, 0, 2147483600)] : index
+    %q_last_raw = index.add %qi, %c7 : index
+    %q_last = index.assume %q_last_raw [range(%q_last_raw, 0, 2147483646)] : index
+    %q_ok = index.cmp ult, %q_last, %q_span : index
+    %q_view = buffer.view %q_noalias[%b0] : buffer -> view<[%q_span]xf32>
+    %qv = scf.if %q_ok -> (vector<8xf32>) {
+      %l = vector.load %q_view[%qi] : view<[%q_span]xf32> -> vector<8xf32>
+      %s = vector.mulf %l, %scale8 : vector<8xf32>
+      scf.yield %s : vector<8xf32>
+    } else {
+      scf.yield %zero8 : vector<8xf32>
+    }
+    %qh = vector.fptrunc %qv : vector<8xf32> to vector<8xf16>
+    %r0 = index.mul %i3, %n_head : index
+    %r1 = index.add %r0, %h : index
+    %r2 = index.mul %r1, %n_q : index
+    %r = index.add %r2, %row : index
+    %ob = index.mul %r, %d_size : index
+    %oi_raw = index.add %ob, %d : index
+    %oi = index.assume %oi_raw [range(%oi_raw, 0, 2147483600)] : index
+    %o_last_raw = index.add %oi, %c7 : index
+    %o_last = index.assume %o_last_raw [range(%o_last_raw, 0, 2147483646)] : index
+    %o_ok = index.cmp ult, %o_last, %o_span : index
+    scf.if %o_ok {
+      %o_view = buffer.view %out_noalias[%b0] : buffer -> view<[%o_span]xf16>
+      vector.store %qh, %o_view[%oi] : vector<8xf16>, view<[%o_span]xf16>
+    }
+  }
+  kernel.return
+}

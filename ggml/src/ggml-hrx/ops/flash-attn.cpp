@@ -106,37 +106,94 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     // ggml applies the soft cap as softcap * tanh(scale * qk / softcap). The kernel takes scale * qk as input.
     const float kernel_scale = scale;
 
-    // Few query rows: the subgroups of a workgroup split the KV positions of one row.
-    // Many query rows: each subgroup takes one row, and the 8 rows of a workgroup share the K and V reads.
-    // With gfx11 matrix ops, a workgroup takes 16 rows of the query heads of one KV head (one subgroup each).
+    // Few query rows (attention/flash_attn.loom): the subgroups of a workgroup split the KV positions of one row.
+    // Many query rows: each subgroup takes one row, and the 8 rows of a workgroup share the K and V reads
+    // (attention/flash_attn_rows.loom). With gfx11 matrix ops: attention/flash_attn_dsplit.loom.
     static constexpr int64_t rows_min = 8;
-    const bool           rows     = q->ne[1] >= rows_min;
-    const int64_t        gqa      = q->ne[2] / k->ne[2];
-    const int64_t        n_pass   = q->ne[0] / 128;
-    const bool           wmma     = rows && ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 &&
-                                    ctx->device->arch->wave32 && gqa <= 8 &&
-                                    n_pass * q->ne[3] <= ctx->device->arch->max_workgroups_yz;
+    const bool    rows = q->ne[1] >= rows_min;
+    const int64_t gqa  = q->ne[2] / k->ne[2];
+    const bool    wmma = rows && ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 &&
+                         ctx->device->arch->wave32 && gqa <= 8;
+
+    if (wmma) {
+        // The kernel reads a scaled f16 copy of Q (attention/fa_q_f16.loom): rows of D halves.
+        const int64_t d     = q->ne[0];
+        const int64_t q16_n = d * q->ne[1] * q->ne[2] * q->ne[3];
+        hrx_buffer_t  scratch = ggml_hrx_scratch(ctx, (size_t) q16_n * sizeof(ggml_fp16_t));
+        hrx_buffer_ref_t q_ref, k_ref, v_ref, m_ref, o_ref;
+        if (scratch == nullptr || !ggml_hrx_tensor_ref(q, &q_ref) || !ggml_hrx_tensor_ref(k, &k_ref) ||
+            !ggml_hrx_tensor_ref(v, &v_ref) || !ggml_hrx_tensor_ref(mask != nullptr ? mask : k, &m_ref) ||
+            !ggml_hrx_tensor_ref(node, &o_ref)) {
+            return false;
+        }
+        const hrx_buffer_ref_t q16_ref = { scratch, 0, (size_t) q16_n * sizeof(ggml_fp16_t) };
+        ggml_hrx_kernel_desc qdesc;
+        qdesc.file   = "attention/fa_q_f16.loom";
+        qdesc.symbol = "ggml_fa_q_f16";
+        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { q->ne[1], q->ne[2], q->ne[3] },
+                { d, q->ne[1], q->ne[2], qs[1], qs[2], qs[3], ggml_hrx_fa_span(q), q16_n, ggml_hrx_fa_bits(kernel_scale) },
+                { q_ref, q16_ref })) {
+            return false;
+        }
+        // 16 subgroups: row tiles x heads x parts. Part p owns head dims 128 p .. 128 p + 127, so S is computed once
+        // for all dims. The heads of a workgroup share a KV head (heads divides gqa).
+        const int64_t parts = d / 128;
+        int64_t       heads = 1;
+        for (int64_t hc : { 4, 2 }) {
+            if (gqa % hc == 0 && hc * parts <= 16) {
+                heads = hc;
+                break;
+            }
+        }
+        ggml_hrx_kernel_desc desc;
+        desc.file   = "attention/flash_attn_dsplit.loom";
+        desc.symbol = "ggml_flash_attn_dsplit";
+        desc.libs   = { "motifs/math.loom", "motifs/kv.loom" };
+        desc.config = {
+            { "ggml.fa.parts", std::to_string(parts) },
+            { "ggml.fa.heads", std::to_string(heads) },
+            { "ggml.fa.tiles", std::to_string(16 / (parts * heads)) },
+            { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
+            { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
+            { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },
+            { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
+        };
+        return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc),
+            { q->ne[1], k->ne[2] * (gqa / heads), q->ne[3] },
+            {
+                d, k->ne[1], gqa, q->ne[1], q->ne[2], q16_n,
+                ks[1], ks[2], ks[3], (int64_t) (ggml_nbytes(k) / 2),
+                vs[1], vs[2], vs[3], (int64_t) (ggml_nbytes(v) / 2),
+                ms[1], mask != nullptr ? ggml_hrx_fa_span(mask) : 1,
+                os[1], os[2], os[3], ggml_hrx_fa_span(node),
+                ggml_hrx_fa_bits(softcap != 0.0f ? softcap : 1.0f),
+            },
+            { q16_ref, k_ref, v_ref, m_ref, o_ref });
+    }
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = wmma ? "attention/flash_attn_wmma.loom" : rows ? "attention/flash_attn_rows.loom" : "attention/flash_attn.loom";
-    desc.symbol = wmma ? "ggml_flash_attn_wmma_f16" : rows ? "ggml_flash_attn_rows_f16" : "ggml_flash_attn_f16";
+    desc.file   = rows ? "attention/flash_attn_rows.loom" : "attention/flash_attn.loom";
+    desc.symbol = rows ? "ggml_flash_attn_rows_f16" : "ggml_flash_attn_f16";
     desc.libs   = { "motifs/math.loom", "motifs/kv.loom" };
     desc.config = {
         { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
         { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
         { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },
         { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
+        { "ggml.fa.n_pass", q->ne[0] == 512 ? "2" : "1" },
     };
-    if (wmma) {
-        desc.config.push_back({ "ggml.fa.n_frag", std::to_string(q->ne[0] / 16) });
-        desc.config.push_back({ "ggml.fa.gqa", std::to_string(gqa) });
-        // Row tiles per workgroup: 8 subgroups share each staged K and V tile when gqa divides 8.
-        desc.config.push_back({ "ggml.fa.tpw", std::to_string(8 % gqa == 0 ? 8 / gqa : 1) });
-    } else {
-        desc.config.push_back({ "ggml.fa.n_pass", q->ne[0] == 512 ? "2" : "1" });
+    // Few query rows: with at least 2 chunks of kv_chunk KV positions, the workgroups of each row and head split the
+    // KV positions (attention/flash_attn.loom ggml.fa.split) and attention/flash_attn_combine.loom merges them.
+    // Without the split, gemma-4-31B decode ran one workgroup for each head, far below memory bandwidth.
+    // 512: 64 .. 1024 measured on gemma-4-31B decode (4096 positions: 538, 475, 458, 454, 518 us).
+    static constexpr int64_t kv_chunk = 512;
+    const int64_t n_chunks = rows ? 1 : (k->ne[1] + kv_chunk - 1) / kv_chunk;
+    const bool    split    = n_chunks >= 2 && n_chunks * q->ne[3] <= ctx->device->arch->max_workgroups_yz;
+    if (!rows) {
+        desc.config.push_back({ "ggml.fa.split", split ? "1" : "0" });
     }
     std::vector<int64_t> scalars = {
-        q->ne[0], k->ne[1], q->ne[2] / k->ne[2],
+        q->ne[0], k->ne[1], gqa,
         qs[1], qs[2], qs[3], ggml_hrx_fa_span(q),
         ks[1], ks[2], ks[3], (int64_t) (ggml_nbytes(k) / 2),
         vs[1], vs[2], vs[3], (int64_t) (ggml_nbytes(v) / 2),
@@ -146,9 +203,38 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     };
     if (rows) {
         scalars.push_back(q->ne[1]);
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { q->ne[1], q->ne[2], q->ne[3] }, scalars,
+                                 { q, k, v, mask != nullptr ? mask : k, node });
     }
-    const std::vector<int64_t> workload = wmma ? std::vector<int64_t>{ q->ne[1], k->ne[2], n_pass * q->ne[3] }
-                                               : std::vector<int64_t>{ q->ne[1], q->ne[2], q->ne[3] };
-    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), workload, scalars,
-                             { q, k, v, mask != nullptr ? mask : k, node });
+    scalars.push_back(kv_chunk);
+    scalars.push_back(split ? n_chunks : 1);
+    scalars.push_back(q->ne[1]);
+    scalars.push_back(q->ne[2]);
+    if (!split) {
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { q->ne[1], q->ne[2], q->ne[3] }, scalars,
+                                 { q, k, v, mask != nullptr ? mask : k, node });
+    }
+    const int64_t rec_len = q->ne[0] + 4;
+    const int64_t p_n     = q->ne[1] * q->ne[2] * q->ne[3] * n_chunks * rec_len;
+    hrx_buffer_t  scratch = ggml_hrx_scratch(ctx, (size_t) p_n * sizeof(float));
+    hrx_buffer_ref_t q_ref, k_ref, v_ref, m_ref, o_ref;
+    if (scratch == nullptr || !ggml_hrx_tensor_ref(q, &q_ref) || !ggml_hrx_tensor_ref(k, &k_ref) ||
+        !ggml_hrx_tensor_ref(v, &v_ref) || !ggml_hrx_tensor_ref(mask != nullptr ? mask : k, &m_ref) ||
+        !ggml_hrx_tensor_ref(node, &o_ref)) {
+        return false;
+    }
+    const hrx_buffer_ref_t p_ref = { scratch, 0, (size_t) p_n * sizeof(float) };
+    // The kernel writes the chunk records instead of the output: the output span becomes the records' span.
+    scalars[scalars.size() - 7] = p_n;
+    if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc), { q->ne[1], q->ne[2], q->ne[3] * n_chunks },
+                                scalars, { q_ref, k_ref, v_ref, m_ref, p_ref })) {
+        return false;
+    }
+    ggml_hrx_kernel_desc cdesc;
+    cdesc.file   = "attention/flash_attn_combine.loom";
+    cdesc.symbol = "ggml_flash_attn_combine";
+    cdesc.libs   = { "motifs/math.loom" };
+    return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, cdesc), { q->ne[1], q->ne[2], q->ne[3] },
+        { q->ne[0], n_chunks, q->ne[1], q->ne[2], p_n, os[1], os[2], os[3], ggml_hrx_fa_span(node) },
+        { p_ref, o_ref });
 }
