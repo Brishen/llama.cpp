@@ -148,7 +148,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         ggml_hrx_kernel_desc desc;
         desc.file   = "attention/flash_attn_dsplit.loom";
         desc.symbol = "ggml_flash_attn_dsplit";
-        desc.libs   = { "motifs/math.loom", "motifs/kv.loom" };
+        desc.libs   = { "motifs/kv.loom" };
         desc.config = {
             { "ggml.fa.parts", std::to_string(parts) },
             { "ggml.fa.heads", std::to_string(heads) },

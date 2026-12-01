@@ -30,6 +30,9 @@ func.decl @ggml_hrx_mm_tile(%wtype: index, %k_size: index, %w_base0: index, %w_v
 func.decl @ggml_hrx_mm_store(%dst: buffer, %d_span: index, %index: index, %value: f32)
 
 // motifs/q4_k.loom
+// lib/mm_decode.loom
+func.decl @ggml_hrx_mm_decode32(%b: index, %wtype: index, %weight: buffer, %w_row_byte: offset) -> (f32, f32, vector<16xf32>, vector<16xf32>)
+
 func.decl @ggml_hrx_q4_k_factors(%weight: buffer, %block_byte: offset, %j: index) -> (f32, f32)
 
 func.decl @ggml_hrx_mv_col_base(%i: index, %n_tile: index, %n_cols: index, %x_batch: index, %x_s1: index, %k_size: index, %x_span: index, %ok_in: i1) -> (index, i1, i1, i1)
@@ -580,157 +583,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec_blocks") @ggml_mul_mat_
   scf.if %ok {
     %w_row_byte = index.scale %w_row, %b2 : index, offset -> offset
     %acc0, %acc1, %acc2, %acc3 = scf.for %b = [%lane to %n_blocks step %c32](%a0 = %zero16 : vector<16xf32>, %a1 = %zero16 : vector<16xf32>, %a2 = %zero16 : vector<16xf32>, %a3 = %zero16 : vector<16xf32>) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>) pipeline(%c_depth) {
-      %d, %bias, %lo, %hi = scf.if %is_q6 -> (f32, f32, vector<16xf32>, vector<16xf32>) {
-        // Q6_K slice s of superblock sb: n = s / 4, qd = s % 4.
-        %sb = index.div %b, %c8 : index
-        %sl = index.rem %b, %c8 : index
-        %n6 = index.div %sl, %c4 : index
-        %qd = index.rem %sl, %c4 : index
-        %qd_odd = index.rem %qd, %c2 : index
-        %qd_high = index.div %qd, %c2 : index
-        %sb_half = index.mul %sb, %c105 : index
-        %sb_off = index.scale %sb_half, %b2 : index, offset -> offset
-        %sb_byte = index.add %w_row_byte, %sb_off : offset
-        %ql_n = index.mul %n6, %c64 : index
-        %ql_q = index.mul %qd_odd, %c32 : index
-        %ql_rel = index.add %ql_n, %ql_q : index
-        %ql_off = index.scale %ql_rel, %b1 : index, offset -> offset
-        %ql_byte = index.add %sb_byte, %ql_off : offset
-        %ql_byte1 = index.add %ql_byte, %b16 : offset
-        %qh_n = index.mul %n6, %c32 : index
-        %qh_rel = index.add %qh_n, %c128 : index
-        %qh_off = index.scale %qh_rel, %b1 : index, offset -> offset
-        %qh_byte = index.add %sb_byte, %qh_off : offset
-        %qh_byte1 = index.add %qh_byte, %b16 : offset
-        // Scales 8 n + 2 qd and 8 n + 2 qd + 1 are one half.
-        %sc_n = index.mul %n6, %c8 : index
-        %sc_q = index.mul %qd, %c2 : index
-        %sc_nq = index.add %sc_n, %sc_q : index
-        %sc_rel = index.add %sc_nq, %c192 : index
-        %sc_off = index.scale %sc_rel, %b1 : index, offset -> offset
-        %sc_byte = index.add %sb_byte, %sc_off : offset
-        %d_byte = index.add %sb_byte, %b208 : offset
-        %ql0_view = buffer.view %weight_noalias[%ql_byte] : buffer -> view<4xi32>
-        %ql1_view = buffer.view %weight_noalias[%ql_byte1] : buffer -> view<4xi32>
-        %qh0_view = buffer.view %weight_noalias[%qh_byte] : buffer -> view<4xi32>
-        %qh1_view = buffer.view %weight_noalias[%qh_byte1] : buffer -> view<4xi32>
-        %sc_view = buffer.view %weight_noalias[%sc_byte] : buffer -> view<2xi8>
-        %d6_view = buffer.view %weight_noalias[%d_byte] : buffer -> view<1xf16>
-        %ql0 = vector.load %ql0_view[%c0] : view<4xi32> -> vector<4xi32>
-        %ql1 = vector.load %ql1_view[%c0] : view<4xi32> -> vector<4xi32>
-        %qh0 = vector.load %qh0_view[%c0] : view<4xi32> -> vector<4xi32>
-        %qh1 = vector.load %qh1_view[%c0] : view<4xi32> -> vector<4xi32>
-        %scs = vector.load %sc_view[%c0] : view<2xi8> -> vector<2xi8>
-        %d6_half = view.load %d6_view[%c0] : view<1xf16> -> f16
-        %d6 = scalar.extf %d6_half : f16 to f32
-        %sh4_i = index.mul %qd_high, %c4 : index
-        %sh4_s = index.cast %sh4_i : index to i32
-        %sh4 = vector.splat %sh4_s : vector<4xi32>
-        %sh2_i = index.mul %qd, %c2 : index
-        %sh2_s = index.cast %sh2_i : index to i32
-        %sh2 = vector.splat %sh2_s : vector<4xi32>
-        %ql0_s = vector.shrui %ql0, %sh4 : vector<4xi32>
-        %ql1_s = vector.shrui %ql1, %sh4 : vector<4xi32>
-        %ql0_m = vector.andi %ql0_s, %nibbles : vector<4xi32>
-        %ql1_m = vector.andi %ql1_s, %nibbles : vector<4xi32>
-        %qh0_s = vector.shrui %qh0, %sh2 : vector<4xi32>
-        %qh1_s = vector.shrui %qh1, %sh2 : vector<4xi32>
-        %qh0_m = vector.andi %qh0_s, %low2 : vector<4xi32>
-        %qh1_m = vector.andi %qh1_s, %low2 : vector<4xi32>
-        %qh0_u = vector.shli %qh0_m, %four : vector<4xi32>
-        %qh1_u = vector.shli %qh1_m, %four : vector<4xi32>
-        %q0 = vector.ori %ql0_m, %qh0_u : vector<4xi32>
-        %q1 = vector.ori %ql1_m, %qh1_u : vector<4xi32>
-        %q0_b = vector.bitcast %q0 : vector<4xi32> to vector<16xi8>
-        %q1_b = vector.bitcast %q1 : vector<4xi32> to vector<16xi8>
-        %q0_f = vector.uitofp %q0_b : vector<16xi8> to vector<16xf32>
-        %q1_f = vector.uitofp %q1_b : vector<16xi8> to vector<16xf32>
-        %scs_f = vector.sitofp %scs : vector<2xi8> to vector<2xf32>
-        %sc0 = vector.extract %scs_f[0] : vector<2xf32> -> f32
-        %sc1 = vector.extract %scs_f[1] : vector<2xf32> -> f32
-        %sc0_v = vector.splat %sc0 : vector<16xf32>
-        %sc1_v = vector.splat %sc1 : vector<16xf32>
-        // (q - 32) * scale
-        %q0_c = vector.addf %q0_f, %minus_32 : vector<16xf32>
-        %q1_c = vector.addf %q1_f, %minus_32 : vector<16xf32>
-        %l6 = vector.mulf %q0_c, %sc0_v : vector<16xf32>
-        %h6 = vector.mulf %q1_c, %sc1_v : vector<16xf32>
-        scf.yield %d6, %zero, %l6, %h6 : f32, f32, vector<16xf32>, vector<16xf32>
-      } else {
-        %d_o, %bias_o, %lo_o, %hi_o = scf.if %is_q4k -> (f32, f32, vector<16xf32>, vector<16xf32>) {
-          // Q4_K sub-block s of superblock sb: nibbles of qs[32 (s / 2) .. + 32], value = A q - B.
-          %sb4 = index.div %b, %c8 : index
-          %s4 = index.rem %b, %c8 : index
-          %pair4 = index.div %s4, %c2 : index
-          %odd4 = index.rem %s4, %c2 : index
-          %sb4_half = index.mul %sb4, %c72 : index
-          %sb4_off = index.scale %sb4_half, %b2 : index, offset -> offset
-          %blk4_byte = index.add %w_row_byte, %sb4_off : offset
-          %q4_rel0 = index.mul %pair4, %c32 : index
-          %q4_rel = index.add %q4_rel0, %c16i : index
-          %q4_off = index.scale %q4_rel, %b1 : index, offset -> offset
-          %q4_byte = index.add %blk4_byte, %q4_off : offset
-          %q4_byte1 = index.add %q4_byte, %b16 : offset
-          %q4a_view = buffer.view %weight_noalias[%q4_byte] : buffer -> view<4xi32>
-          %q4b_view = buffer.view %weight_noalias[%q4_byte1] : buffer -> view<4xi32>
-          %q4a = vector.load %q4a_view[%c0] : view<4xi32> -> vector<4xi32>
-          %q4b = vector.load %q4b_view[%c0] : view<4xi32> -> vector<4xi32>
-          %sh4k_i = index.mul %odd4, %c4 : index
-          %sh4k_s = index.cast %sh4k_i : index to i32
-          %sh4k = vector.splat %sh4k_s : vector<4xi32>
-          %q4a_s = vector.shrui %q4a, %sh4k : vector<4xi32>
-          %q4b_s = vector.shrui %q4b, %sh4k : vector<4xi32>
-          %q4a_m = vector.andi %q4a_s, %nibbles : vector<4xi32>
-          %q4b_m = vector.andi %q4b_s, %nibbles : vector<4xi32>
-          %q4a_b = vector.bitcast %q4a_m : vector<4xi32> to vector<16xi8>
-          %q4b_b = vector.bitcast %q4b_m : vector<4xi32> to vector<16xi8>
-          %q4a_f = vector.uitofp %q4a_b : vector<16xi8> to vector<16xf32>
-          %q4b_f = vector.uitofp %q4b_b : vector<16xi8> to vector<16xf32>
-          %a4k, %bm4k = func.call @ggml_hrx_q4_k_factors(%weight_noalias, %blk4_byte, %s4) : (buffer, offset, index) -> (f32, f32)
-          %a4k_v = vector.splat %a4k : vector<16xf32>
-          %nbm4k = scalar.negf %bm4k : f32
-          %b4k_v = vector.splat %nbm4k : vector<16xf32>
-          %l4k = vector.fmaf %q4a_f, %a4k_v, %b4k_v : vector<16xf32>
-          %h4k = vector.fmaf %q4b_f, %a4k_v, %b4k_v : vector<16xf32>
-          %one4k = scalar.constant 1.0 : f32
-          scf.yield %one4k, %zero, %l4k, %h4k : f32, f32, vector<16xf32>, vector<16xf32>
-        } else {
-          %blk_half = index.mul %b, %blk_units : index
-          %blk_off = index.scale %blk_half, %b2 : index, offset -> offset
-          %blk_byte = index.add %w_row_byte, %blk_off : offset
-          %qs_byte = index.add %blk_byte, %b2 : offset
-          %d_view = buffer.view %weight_noalias[%blk_byte] : buffer -> view<1xf16>
-          %d_half = view.load %d_view[%c0] : view<1xf16> -> f16
-          %d_b = scalar.extf %d_half : f16 to f32
-          %bias_b, %lo_b4, %hi_b4 = scf.if %is_q8 -> (f32, vector<16xf32>, vector<16xf32>) {
-            // Q8_0: 32 signed codes.
-            %qs_hi_byte = index.add %qs_byte, %b16 : offset
-            %ql_view = buffer.view %weight_noalias[%qs_byte] : buffer -> view<4xi32>
-            %qh_view = buffer.view %weight_noalias[%qs_hi_byte] : buffer -> view<4xi32>
-            %ql = vector.load %ql_view[%c0] : view<4xi32> -> vector<4xi32>
-            %qh = vector.load %qh_view[%c0] : view<4xi32> -> vector<4xi32>
-            %ql_b = vector.bitcast %ql : vector<4xi32> to vector<16xi8>
-            %qh_b = vector.bitcast %qh : vector<4xi32> to vector<16xi8>
-            %l8 = vector.sitofp %ql_b : vector<16xi8> to vector<16xf32>
-            %h8 = vector.sitofp %qh_b : vector<16xi8> to vector<16xf32>
-            scf.yield %zero, %l8, %h8 : f32, vector<16xf32>, vector<16xf32>
-          } else {
-            // Q4_0: low nibbles are values 0 to 15, high nibbles are values 16 to 31.
-            %qs_view = buffer.view %weight_noalias[%qs_byte] : buffer -> view<4xi32>
-            %qs = vector.load %qs_view[%c0] : view<4xi32> -> vector<4xi32>
-            %lo_w = vector.andi %qs, %nibbles : vector<4xi32>
-            %hi_s = vector.shrui %qs, %four : vector<4xi32>
-            %hi_w = vector.andi %hi_s, %nibbles : vector<4xi32>
-            %lo_b = vector.bitcast %lo_w : vector<4xi32> to vector<16xi8>
-            %hi_b = vector.bitcast %hi_w : vector<4xi32> to vector<16xi8>
-            %l4 = vector.uitofp %lo_b : vector<16xi8> to vector<16xf32>
-            %h4 = vector.uitofp %hi_b : vector<16xi8> to vector<16xf32>
-            scf.yield %minus_8, %l4, %h4 : f32, vector<16xf32>, vector<16xf32>
-          }
-          scf.yield %d_b, %bias_b, %lo_b4, %hi_b4 : f32, f32, vector<16xf32>, vector<16xf32>
-        }
-        scf.yield %d_o, %bias_o, %lo_o, %hi_o : f32, f32, vector<16xf32>, vector<16xf32>
-      }
+      %d, %bias, %lo, %hi = func.call @ggml_hrx_mm_decode32(%b, %wtype, %weight_noalias, %w_row_byte) : (index, index, buffer, offset) -> (f32, f32, vector<16xf32>, vector<16xf32>)
       // Dequantize once for all columns: w = d * (q + bias).
       %bias16 = vector.splat %bias : vector<16xf32>
       %d16 = vector.splat %d : vector<16xf32>

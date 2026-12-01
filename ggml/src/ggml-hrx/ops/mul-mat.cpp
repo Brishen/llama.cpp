@@ -169,7 +169,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     const bool wmma256 = wmma128 && x->ne[1] > 128 && (!is_q4_0 || w->ne[0] < 8192);
     desc.file   = vec1 ? "matmul/mul_mat_vec1.loom" : q8x ? "matmul/mul_mat_vec_q8x.loom" : wmma256 ? "matmul/mul_mat_wmma256.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
     desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8x ? "ggml_mul_mat_vec_q8x" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
-    desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom" };
+    desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_decode.loom" };
     if (wmma) {
         desc.libs.push_back("matmul/lib/mm_wmma.loom");
         desc.libs.push_back("motifs/wmma.loom");
@@ -282,7 +282,7 @@ bool ggml_hrx_op_mul_mat_geglu(ggml_backend_hrx_context * ctx, const ggml_tensor
     ggml_hrx_kernel_desc desc;
     desc.file   = "matmul/mul_mat_vec1.loom";
     desc.symbol = "ggml_mul_mat_vec1_geglu";
-    desc.libs   = { "motifs/q4_k.loom", "motifs/math.loom", "matmul/lib/mm_core.loom" };
+    desc.libs   = { "motifs/q4_k.loom", "motifs/math.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_decode.loom" };
     desc.config = {
         { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(wg->type)) },
         { "ggml.mul_mat.vec1_rows", "1" },
