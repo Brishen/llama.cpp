@@ -138,24 +138,36 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // vec_xs and the matrix-op kernel decode only Q4_0. vec_blocks reads whole blocks for any K. It is faster than
     // vec_xs only past the vec_xs K limit, so Q4_0 keeps vec_xs where vec_xs can run.
     const bool is_q4_0 = w->type == GGML_TYPE_Q4_0;
-    const bool vec_xs  = is_q4_0 && x->ne[1] <= mv.max_cols && w->ne[0] <= mv.xs_max_k && xs[0] == 1;
-    const bool blocks  = !vec_xs && x->ne[1] <= 4 && xs[0] == 1 && w->ne[0] % 32 == 0;
-    const bool vec     = vec_xs || blocks;
+    // 2 to 8 columns (speculative decoding verify): q8x reads each weight block once for all columns with 8-bit
+    // input codes. gemma-4-31B, 4 columns: ffn_gate 0.43 ms against 0.53 ms (vec_blocks); 8 columns 3-5x faster.
+    const bool q8x     = (is_q4_0 || w->type == GGML_TYPE_Q8_0) && x->ne[1] >= 2 && x->ne[1] <= 8 &&
+                         xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
+    const bool vec_xs  = !q8x && is_q4_0 && x->ne[1] <= mv.max_cols && w->ne[0] <= mv.xs_max_k && xs[0] == 1;
+    const bool blocks  = !q8x && !vec_xs && x->ne[1] <= 4 && xs[0] == 1 && w->ne[0] % 32 == 0;
+    const bool vec     = vec_xs || blocks || q8x;
     const bool wmma    = !vec && is_q4_0 && x->ne[1] > mv.max_cols && ggml_hrx_mul_mat_wmma_arch(ctx->device) &&
                          ggml_hrx_mul_mat_use_wmma(node, xs);
 
     const int64_t n_batch = x->ne[2] * x->ne[3];
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
-    desc.symbol = wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
+    // gfx11: 128 x 128 workgroup tiles (matmul/mul_mat_wmma128.loom). With fewer than 4096 rows they give too few
+    // workgroups (gemma-4-31B: 2048 rows x 512 columns 0.60 ms against 0.56 ms with 128 x 64 tiles).
+    const bool wmma128 = wmma && w->ne[1] >= 4096 && ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11;
+    desc.file   = q8x ? "matmul/mul_mat_vec_q8x.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
+    desc.symbol = q8x ? "ggml_mul_mat_vec_q8x" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
     desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom" };
     if (wmma) {
         desc.libs.push_back("matmul/lib/mm_wmma.loom");
         desc.libs.push_back("motifs/wmma.loom");
     }
     desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) } };
-    if (vec) {
+    if (q8x) {
+        desc.config.push_back({ "ggml.mul_mat.q8x_cols", std::to_string(x->ne[1]) });
+        // 16 and 64 rows were each slower on some gemma-4-31B shapes.
+        desc.config.push_back({ "ggml.mul_mat.q8x_rows", "32" });
+        desc.config.push_back({ "ggml.mul_mat.q8x_waves", std::to_string((w->ne[0] / 32 + 31) / 32) });
+    } else if (vec) {
         desc.config.push_back({ "ggml.mul_mat.vec_cols", std::to_string(x->ne[1]) });
         desc.config.push_back({ "ggml.mul_mat.vec_xs_workgroups", std::to_string(mv.xs_wg_per_cu * ctx->device->n_cu) });
         desc.config.push_back({ "ggml.mul_mat.vec_xs_depth", std::to_string(mv.xs_depth) });
