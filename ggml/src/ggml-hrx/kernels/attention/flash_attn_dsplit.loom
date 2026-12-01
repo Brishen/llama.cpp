@@ -127,7 +127,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %has_flags_i = config.get @ggml.fa.has_flags : index
   %d_size = index.assume %d_size_in [range(%d_size_in, 256, 512)] : index
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483647)] : index
-  %gqa = index.assume %gqa_in [range(%gqa_in, 1, 8)] : index
+  %gqa = index.assume %gqa_in [range(%gqa_in, 1, 64)] : index
   %n_q = index.assume %n_q_in [range(%n_q_in, 1, 2147483647)] : index
   %n_head = index.assume %n_head_in [range(%n_head_in, 1, 65535)] : index
   %q_span = index.assume %q_span_in [range(%q_span_in, 1, 2147483647)] : index

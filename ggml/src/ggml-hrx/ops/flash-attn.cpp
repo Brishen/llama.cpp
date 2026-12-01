@@ -113,7 +113,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     const bool    rows = q->ne[1] >= rows_min;
     const int64_t gqa  = q->ne[2] / k->ne[2];
     const bool    wmma = rows && ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 &&
-                         ctx->device->arch->wave32 && gqa <= 8;
+                         ctx->device->arch->wave32 && gqa <= 64;
 
     if (wmma) {
         // The kernel reads a scaled f16 copy of Q (attention/fa_q_f16.loom): rows of D halves.
