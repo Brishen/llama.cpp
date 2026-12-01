@@ -87,10 +87,69 @@ bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
         { src, dst });
 }
 
+// Q8_0 dst: rows are whole 34-byte blocks. dst strides are in halves. src dim 0 is contiguous.
+static bool ggml_hrx_set_rows_q8_0_strides(const ggml_tensor * op, int64_t ds[GGML_MAX_DIMS]) {
+    if (op->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) != 0 || op->nb[0] != ggml_type_size(op->type) || op->view_offs % 2 != 0) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (op->nb[i] % 2 != 0 || op->nb[i] / 2 >= INT_MAX) {
+            return false;
+        }
+        ds[i] = (int64_t) (op->nb[i] / 2);
+    }
+    return ggml_nbytes(op) / 2 < INT_MAX;
+}
+
+static bool ggml_hrx_supports_set_rows_q8_0(const ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const ggml_tensor * ids = op->src[1];
+    int64_t s[GGML_MAX_DIMS];
+    if (src->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I64 || !ggml_hrx_set_rows_q8_0_strides(op, s)) {
+        return false;
+    }
+    if (!ggml_hrx_elem_strides(src, s) || s[0] != 1 || !ggml_hrx_elem_strides(ids, s)) {
+        return false;
+    }
+    return ggml_hrx_fits_i32(src) && ggml_hrx_fits_i32(ids) && op->ne[1] < INT_MAX;
+}
+
+static bool ggml_hrx_op_set_rows_q8_0(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * src = node->src[0];
+    const ggml_tensor * ids = node->src[1];
+    const int64_t       nbr = src->ne[0] / ggml_blck_size(GGML_TYPE_Q8_0);
+    const int64_t       n   = nbr * src->ne[1] * src->ne[2] * src->ne[3];
+    if (n == 0) {
+        return true;
+    }
+    int64_t ss[GGML_MAX_DIMS];
+    int64_t is[GGML_MAX_DIMS];
+    int64_t ds[GGML_MAX_DIMS];
+    ggml_hrx_elem_strides(src, ss);
+    ggml_hrx_elem_strides(ids, is);
+    ggml_hrx_set_rows_q8_0_strides(node, ds);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "rows/set_rows_q8_0.loom";
+    desc.symbol = "ggml_set_rows_q8_0";
+    desc.config = { ggml_hrx_elementwise_wg_config(ctx->device) };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, nbr, src->ne[1], src->ne[2],
+            ss[1], ss[2], ss[3], ggml_hrx_span(src),
+            ids->ne[1], ids->ne[2], is[0], is[1], is[2], ggml_hrx_span(ids),
+            node->ne[1], ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / 2),
+        },
+        { src, ids, node });
+}
+
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
     const ggml_tensor * src = op->src[0];
     const ggml_tensor * ids = op->src[1];
+    if (op->type == GGML_TYPE_Q8_0) {
+        return ggml_hrx_supports_set_rows_q8_0(op);
+    }
     if (src->type != GGML_TYPE_F32 || ggml_hrx_cpy_dst_code(op->type) < 0 || ids->type != GGML_TYPE_I64) {
         return false;
     }
@@ -102,6 +161,9 @@ bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_
 }
 
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    if (node->type == GGML_TYPE_Q8_0) {
+        return ggml_hrx_op_set_rows_q8_0(ctx, node);
+    }
     const ggml_tensor * src = node->src[0];
     const ggml_tensor * ids = node->src[1];
 

@@ -1,4 +1,4 @@
-// FLASH_ATTN_EXT with f32 Q, f16 K and V, and an optional f16 mask. Head size is 256 or 512 (n_pass 1 or 2).
+// FLASH_ATTN_EXT with f32 Q, f16 or Q8_0 K and V, and an optional f16 mask. Head size is 256 or 512 (n_pass 1 or 2).
 // One workgroup computes one query row of one head. Each of the 8 subgroups takes every 8th KV position and
 // keeps an online softmax (max m, sum l, output acc). A lane holds 8 consecutive head values for each
 // 256-value pass. The subgroups combine their states through workgroup memory at the end.
@@ -10,6 +10,11 @@ config.decl @ggml.fa.has_mask : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.fa.softcap : %value: index where [range(%value, 0, 1)]
 
+// K and V types. 0: f16, 1: Q8_0. K and V strides and spans are in halves.
+config.decl @ggml.fa.k_type : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.fa.v_type : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
 
 // motifs/math.loom
@@ -17,33 +22,15 @@ func.decl @ggml_hrx_exp(%x: f32) -> (f32)
 
 func.decl @ggml_hrx_tanh(%x: f32) -> (f32)
 
+// motifs/kv.loom
+func.decl @ggml_hrx_kv_load8(%kv_type: index, %use: i1, %buf: buffer, %span: index, %row: index, %d: index) -> (vector<8xf32>)
+
 func.def inline @ggml_hrx_fa_bits_f32(%bits: index) -> (f32) {
   %b = index.cast %bits : index to i32
   %f = scalar.bitcast %b : i32 to f32
   func.return %f : f32
 }
 
-// Loads 8 f16 values at index (in halves) and widens them. A load past span gives zeros.
-func.def inline @ggml_hrx_fa_load8(%use: i1, %buf: buffer, %span: index, %index: index) -> (vector<8xf32>) {
-  %c0 = index.constant 0 : index
-  %c8 = index.constant 8 : index
-  %b2 = index.constant 2 : offset
-  %zero8 = vector.splatf 0.0 : vector<8xf32>
-  %idx = index.assume %index [range(%index, 0, 2147483640)] : index
-  %end = index.add %idx, %c8 : index
-  %in = index.cmp ule, %end, %span : index
-  %ok = scf.select %use, %in, %use : i1
-  %r = scf.if %ok -> (vector<8xf32>) {
-    %byte = index.scale %idx, %b2 : index, offset -> offset
-    %view = buffer.view %buf[%byte] : buffer -> view<8xf16>
-    %h = vector.load %view[%c0] : view<8xf16> -> vector<8xf16>
-    %f = vector.extf %h : vector<8xf16> to vector<8xf32>
-    scf.yield %f : vector<8xf32>
-  } else {
-    scf.yield %zero8 : vector<8xf32>
-  }
-  func.return %r : vector<8xf32>
-}
 
 kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f16(%n_q: index, %n_head: index, %ne3: index) {
   %wg_size = index.constant 256 : index
@@ -74,6 +61,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
   %n_pass = config.get @ggml.fa.n_pass : index
   %has_mask_i = config.get @ggml.fa.has_mask : index
   %softcap_i = config.get @ggml.fa.softcap : index
+  %k_type = config.get @ggml.fa.k_type : index
+  %v_type = config.get @ggml.fa.v_type : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
@@ -185,10 +174,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
     } else {
       %kj = index.mul %j, %k1 : index
       %k_row = index.add %k_head, %kj : index
-      %ki0 = index.add %k_row, %d_lane : index
-      %ki1 = index.add %k_row, %d_lane1 : index
-      %kv0 = func.call @ggml_hrx_fa_load8(%true, %k_noalias, %k_span, %ki0) : (i1, buffer, index, index) -> (vector<8xf32>)
-      %kv1 = func.call @ggml_hrx_fa_load8(%use1, %k_noalias, %k_span, %ki1) : (i1, buffer, index, index) -> (vector<8xf32>)
+      %kv0 = func.call @ggml_hrx_kv_load8(%k_type, %true, %k_noalias, %k_span, %k_row, %d_lane) : (index, i1, buffer, index, index, index) -> (vector<8xf32>)
+      %kv1 = func.call @ggml_hrx_kv_load8(%k_type, %use1, %k_noalias, %k_span, %k_row, %d_lane1) : (index, i1, buffer, index, index, index) -> (vector<8xf32>)
       %p0 = vector.mulf %qv0, %kv0 : vector<8xf32>
       %p1 = vector.fmaf %qv1, %kv1, %p0 : vector<8xf32>
       %lane_dot = vector.reduce<addf> %p1, %zero : vector<8xf32>, f32
@@ -211,10 +198,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
       %l2 = scalar.addf %l_c, %p : f32
       %vj = index.mul %j, %v1 : index
       %v_row = index.add %v_head, %vj : index
-      %vi0 = index.add %v_row, %d_lane : index
-      %vi1 = index.add %v_row, %d_lane1 : index
-      %vv0 = func.call @ggml_hrx_fa_load8(%true, %v_noalias, %v_span, %vi0) : (i1, buffer, index, index) -> (vector<8xf32>)
-      %vv1 = func.call @ggml_hrx_fa_load8(%use1, %v_noalias, %v_span, %vi1) : (i1, buffer, index, index) -> (vector<8xf32>)
+      %vv0 = func.call @ggml_hrx_kv_load8(%v_type, %true, %v_noalias, %v_span, %v_row, %d_lane) : (index, i1, buffer, index, index, index) -> (vector<8xf32>)
+      %vv1 = func.call @ggml_hrx_kv_load8(%v_type, %use1, %v_noalias, %v_span, %v_row, %d_lane1) : (index, i1, buffer, index, index, index) -> (vector<8xf32>)
       %corr8 = vector.splat %corr : vector<8xf32>
       %p8 = vector.splat %p : vector<8xf32>
       %a0_c = vector.mulf %a0, %corr8 : vector<8xf32>

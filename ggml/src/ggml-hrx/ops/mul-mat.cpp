@@ -1,6 +1,9 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <string>
 
 // The matrix-op kernel (kernels/matmul/mul_mat_wmma.loom) gets wave32 providers for gfx11 and gfx12 from motifs/wmma.loom.
@@ -34,9 +37,45 @@ static bool ggml_hrx_mul_mat_weight_strides(const ggml_tensor * w, int64_t s[GGM
     return true;
 }
 
+// llama.cpp rotates Q, K and V for quantized KV caches with a Walsh-Hadamard matrix and marks the MUL_MAT with
+// GGML_HINT_SRC0_IS_HADAMARD. kernels/matmul/fwht.loom computes it as a fast transform and does not read src0.
+static bool ggml_hrx_mul_mat_is_fwht(const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    const int64_t       n = x->ne[0];
+    return ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD && w->type == GGML_TYPE_F32 &&
+           x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && w->ne[0] == n && w->ne[1] == n &&
+           n >= 2 && n <= 4096 && (n & (n - 1)) == 0 && ggml_is_contiguous(x) && ggml_is_contiguous(op) &&
+           ggml_are_same_shape(x, op) && ggml_nrows(x) <= UINT32_MAX && ggml_nelements(x) < INT_MAX;
+}
+
+static bool ggml_hrx_op_fwht(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * x = node->src[1];
+    const int64_t       n = x->ne[0];
+    if (ggml_is_empty(node)) {
+        return true;
+    }
+    int64_t log2_n = 0;
+    while ((int64_t(1) << log2_n) < n) {
+        log2_n++;
+    }
+    const float scale = 1.0f / std::sqrt((float) n);
+    uint32_t    scale_bits;
+    std::memcpy(&scale_bits, &scale, sizeof(scale_bits));
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "matmul/fwht.loom";
+    desc.symbol = "ggml_fwht_f32";
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(x) },
+                             { n, log2_n, ggml_nelements(x), ggml_nelements(node), (int64_t) scale_bits }, { x, node });
+}
+
 bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
+    if (ggml_hrx_mul_mat_is_fwht(op)) {
+        return true;
+    }
     if (ggml_hrx_mul_mat_weight_type(w->type) < 0 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return false;
     }
@@ -79,6 +118,9 @@ static bool ggml_hrx_mul_mat_use_wmma(const ggml_tensor * node, const int64_t xs
 }
 
 bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    if (ggml_hrx_mul_mat_is_fwht(node)) {
+        return ggml_hrx_op_fwht(ctx, node);
+    }
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * x = node->src[1];
 

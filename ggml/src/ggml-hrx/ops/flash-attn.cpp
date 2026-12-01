@@ -26,6 +26,29 @@ static int64_t ggml_hrx_fa_span(const ggml_tensor * t) {
     return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
 }
 
+// kv_type config value of kernels/motifs/kv.loom. The value is -1 if the type is not supported.
+static int ggml_hrx_fa_kv_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16:  return 0;
+        case GGML_TYPE_Q8_0: return 1;
+        default:             return -1;
+    }
+}
+
+// K and V strides and spans are in halves. A Q8_0 row is a whole number of 34-byte blocks.
+static bool ggml_hrx_fa_kv_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
+    if (t->nb[0] != ggml_type_size(t->type) || t->view_offs % 2 != 0) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (t->nb[i] % 2 != 0 || t->nb[i] / 2 >= INT_MAX) {
+            return false;
+        }
+        s[i] = (int64_t) (t->nb[i] / 2);
+    }
+    return ggml_nbytes(t) / 2 < INT_MAX;
+}
+
 bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * q    = op->src[0];
     const ggml_tensor * k    = op->src[1];
@@ -34,7 +57,8 @@ bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggm
     if (op->src[4] != nullptr) {
         return false; // sinks
     }
-    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || op->type != GGML_TYPE_F32) {
+    if (q->type != GGML_TYPE_F32 || ggml_hrx_fa_kv_type(k->type) < 0 || ggml_hrx_fa_kv_type(v->type) < 0 ||
+        op->type != GGML_TYPE_F32) {
         return false;
     }
     const int64_t d = q->ne[0];
@@ -53,7 +77,7 @@ bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggm
         return false;
     }
     int64_t s[GGML_MAX_DIMS];
-    if (!ggml_hrx_fa_strides(q, s) || !ggml_hrx_fa_strides(k, s) || !ggml_hrx_fa_strides(v, s) ||
+    if (!ggml_hrx_fa_strides(q, s) || !ggml_hrx_fa_kv_strides(k, s) || !ggml_hrx_fa_kv_strides(v, s) ||
         !ggml_hrx_fa_strides(op, s) || (mask != nullptr && !ggml_hrx_fa_strides(mask, s))) {
         return false;
     }
@@ -71,8 +95,8 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     }
     int64_t qs[GGML_MAX_DIMS], ks[GGML_MAX_DIMS], vs[GGML_MAX_DIMS], ms[GGML_MAX_DIMS] = { 0 }, os[GGML_MAX_DIMS];
     ggml_hrx_fa_strides(q, qs);
-    ggml_hrx_fa_strides(k, ks);
-    ggml_hrx_fa_strides(v, vs);
+    ggml_hrx_fa_kv_strides(k, ks);
+    ggml_hrx_fa_kv_strides(v, vs);
     ggml_hrx_fa_strides(node, os);
     if (mask != nullptr) {
         ggml_hrx_fa_strides(mask, ms);
@@ -90,17 +114,19 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     ggml_hrx_kernel_desc desc;
     desc.file   = rows ? "attention/flash_attn_rows.loom" : "attention/flash_attn.loom";
     desc.symbol = rows ? "ggml_flash_attn_rows_f16" : "ggml_flash_attn_f16";
-    desc.libs   = { "motifs/math.loom" };
+    desc.libs   = { "motifs/math.loom", "motifs/kv.loom" };
     desc.config = {
         { "ggml.fa.n_pass", q->ne[0] == 512 ? "2" : "1" },
         { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
         { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
+        { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },
+        { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
     };
     std::vector<int64_t> scalars = {
         q->ne[0], k->ne[1], q->ne[2] / k->ne[2],
         qs[1], qs[2], qs[3], ggml_hrx_fa_span(q),
-        ks[1], ks[2], ks[3], ggml_hrx_fa_span(k),
-        vs[1], vs[2], vs[3], ggml_hrx_fa_span(v),
+        ks[1], ks[2], ks[3], (int64_t) (ggml_nbytes(k) / 2),
+        vs[1], vs[2], vs[3], (int64_t) (ggml_nbytes(v) / 2),
         ms[1], mask != nullptr ? ggml_hrx_fa_span(mask) : 1,
         os[1], os[2], os[3], ggml_hrx_fa_span(node),
         ggml_hrx_fa_bits(kernel_scale), ggml_hrx_fa_bits(softcap != 0.0f ? softcap : 1.0f),

@@ -1,0 +1,93 @@
+// MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD: src0 is the orthonormal Sylvester Walsh-Hadamard matrix of size n.
+// This computes the same product with a fast Walsh-Hadamard transform: butterflies (a, b) -> (a + b, a - b)
+// with strides 1, 2, ..., n / 2, then the 1 / sqrt(n) scale (applied on load).
+// One workgroup transforms one contiguous f32 row of src1 in workgroup memory. n is a power of 2, at most 4096.
+
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_fwht_f32") @ggml_fwht_f32(%n_rows: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %log2_n_in: index, %x_span_in: index, %d_span_in: index, %scale_bits: index, %src1: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 2, 4096)] : index
+  %log2_n = index.assume %log2_n_in [range(%log2_n_in, 1, 12)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 1, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c256 = index.constant 256 : index
+  %c4095 = index.constant 4095 : index
+  %b0 = index.constant 0 : offset
+  %stage_bytes = index.constant 16384 : offset
+  %scale_i = index.cast %scale_bits : index to i32
+  %scale = scalar.bitcast %scale_i : i32 to f32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %row = kernel.workgroup.id<x> : index
+  %src_noalias, %dst_noalias = buffer.assume.noalias %src1, %dst : buffer, buffer
+  %stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %lds = buffer.view %stage[%b0] : buffer -> view<4096xf32>
+  %x_view = buffer.view %src_noalias[%b0] : buffer -> view<[%x_span]xf32>
+  %d_view = buffer.view %dst_noalias[%b0] : buffer -> view<[%d_span]xf32>
+  %row_base = index.mul %row, %n : index
+  %row_end = index.add %row_base, %n : index
+  %x_ok = index.cmp ule, %row_end, %x_span : index
+  %d_ok = index.cmp ule, %row_end, %d_span : index
+  %ok = scf.select %x_ok, %d_ok, %x_ok : i1
+  scf.for %j = [%t to %n step %c256] {
+    %jl = index.min %j, %c4095 : index
+    %jj = index.assume %jl [range(%jl, 0, 4095)] : index
+    %xi_raw = index.add %row_base, %j : index
+    %xi = index.assume %xi_raw [range(%xi_raw, 0, 2147483646)] : index
+    %in = index.cmp ult, %xi, %x_span : index
+    %v = scf.if %in -> (f32) {
+      %x = view.load %x_view[%xi] : view<[%x_span]xf32> -> f32
+      %xs = scalar.mulf %x, %scale : f32
+      scf.yield %xs : f32
+    } else {
+      %z = scalar.constant 0.0 : f32
+      scf.yield %z : f32
+    }
+    view.store %v, %lds[%jj] : f32, view<4096xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %half_n = index.div %n, %c2 : index
+  scf.for %s = [%c0 to %log2_n step %c1] {
+    %h = index.shli %c1, %s : index
+    %h2 = index.mul %h, %c2 : index
+    scf.for %p = [%t to %half_n step %c256] {
+      %grp = index.div %p, %h : index
+      %pos = index.rem %p, %h : index
+      %grp_base = index.mul %grp, %h2 : index
+      %i_raw = index.add %grp_base, %pos : index
+      %k_raw = index.add %i_raw, %h : index
+      %il = index.min %i_raw, %c4095 : index
+      %kl = index.min %k_raw, %c4095 : index
+      %i = index.assume %il [range(%il, 0, 4095)] : index
+      %k = index.assume %kl [range(%kl, 0, 4095)] : index
+      %a = view.load %lds[%i] : view<4096xf32> -> f32
+      %b = view.load %lds[%k] : view<4096xf32> -> f32
+      %sum = scalar.addf %a, %b : f32
+      %diff = scalar.subf %a, %b : f32
+      view.store %sum, %lds[%i] : f32, view<4096xf32>
+      view.store %diff, %lds[%k] : f32, view<4096xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  scf.if %ok {
+    scf.for %j = [%t to %n step %c256] {
+      %jl = index.min %j, %c4095 : index
+      %jj = index.assume %jl [range(%jl, 0, 4095)] : index
+      %di_raw = index.add %row_base, %j : index
+      %di = index.assume %di_raw [range(%di_raw, 0, 2147483646)] : index
+      %in = index.cmp ult, %di, %d_span : index
+      scf.if %in {
+        %v = view.load %lds[%jj] : view<4096xf32> -> f32
+        view.store %v, %d_view[%di] : f32, view<[%d_span]xf32>
+      }
+    }
+  }
+  kernel.return
+}
