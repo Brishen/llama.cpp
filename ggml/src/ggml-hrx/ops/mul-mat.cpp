@@ -202,3 +202,54 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
         },
         { w, x, node });
 }
+
+// MUL_MAT(gate, x), MUL_MAT(up, x), GEGLU(gate . x, up . x) with one input column: one dispatch.
+bool ggml_hrx_can_fuse_mul_mat_geglu(const ggml_tensor * gate_mm, const ggml_tensor * up_mm, const ggml_tensor * glu) {
+    const ggml_tensor * wg = gate_mm->src[0];
+    const ggml_tensor * wu = up_mm->src[0];
+    const ggml_tensor * x  = gate_mm->src[1];
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_GEGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+        glu->src[0] != gate_mm || glu->src[1] != up_mm || up_mm->src[1] != x) {
+        return false;
+    }
+    for (const ggml_tensor * mm : { gate_mm, up_mm }) {
+        if (mm->src[2] != nullptr || mm->src[3] != nullptr || mm->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    if (ggml_hrx_mul_mat_weight_type(wg->type) < 0 || wg->type != wu->type || !ggml_are_same_shape(wg, wu) ||
+        !ggml_are_same_stride(wg, wu) || wg->ne[0] % 32 != 0 || wg->ne[0] % ggml_blck_size(wg->type) != 0 ||
+        ggml_nrows(wg) != wg->ne[1]) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || ggml_nelements(x) != wg->ne[0] ||
+        glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || ggml_nelements(glu) != wg->ne[1]) {
+        return false;
+    }
+    int64_t s[GGML_MAX_DIMS];
+    return ggml_hrx_mul_mat_weight_strides(wg, s) && ggml_nbytes(wg) <= INT_MAX;
+}
+
+bool ggml_hrx_op_mul_mat_geglu(ggml_backend_hrx_context * ctx, const ggml_tensor * gate_mm, const ggml_tensor * up_mm,
+                               const ggml_tensor * glu) {
+    const ggml_tensor * wg = gate_mm->src[0];
+    const ggml_tensor * wu = up_mm->src[0];
+    const ggml_tensor * x  = gate_mm->src[1];
+    int64_t ws[GGML_MAX_DIMS];
+    ggml_hrx_mul_mat_weight_strides(wg, ws);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "matmul/mul_mat_vec1.loom";
+    desc.symbol = "ggml_mul_mat_vec1_geglu";
+    desc.libs   = { "motifs/q4_k.loom", "motifs/math.loom", "matmul/lib/mm_core.loom" };
+    desc.config = {
+        { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(wg->type)) },
+        { "ggml.mul_mat.vec1_rows", "1" },
+    };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { wg->ne[1], wg->ne[0], 1 },
+        {
+            wg->ne[0], wg->ne[1], ws[1], (int64_t) (ggml_nbytes(wg) / 2),
+            ggml_nelements(x), ggml_nelements(glu),
+        },
+        { wg, wu, x, glu });
+}

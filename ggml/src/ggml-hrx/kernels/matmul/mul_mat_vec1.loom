@@ -18,6 +18,9 @@ func.decl @ggml_hrx_mm_store(%dst: buffer, %d_span: index, %index: index, %value
 // motifs/q4_k.loom
 func.decl @ggml_hrx_q4_k_factors(%weight: buffer, %block_byte: offset, %j: index) -> (f32, f32)
 
+// motifs/math.loom
+func.decl @ggml_hrx_tanh(%x: f32) -> (f32)
+
 // Dequantized values of the 32-value slice b of the row at w_row_byte, as d * (lo/hi + bias).
 // Lifted from ggml_mul_mat_vec_blocks (mul_mat.loom): Q4_0, Q8_0 (32-value blocks), Q6_K, Q4_K (1/8 of a superblock).
 func.def inline @ggml_hrx_mv1_decode(%b: index, %wtype: index, %weight: buffer, %w_row_byte: offset) -> (f32, f32, vector<16xf32>, vector<16xf32>) {
@@ -332,7 +335,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec1") @ggml_mul_mat_vec1(%
   %on0b = scf.select %on0a, %rw0, %false : i1
   %use0 = scf.select %x_ok, %on0b, %false : i1
   %w_row_byte0 = index.scale %w_row0, %b2 : index, offset -> offset
-  %c_depth = index.constant 2 : index
+  // No software pipelining: gemma-4-31B Q4_K_M decode 10.54 (depth 2) -> 10.69 t/s.
+  %c_depth = index.constant 1 : index
   %acc0 = scf.for %b = [%lane to %n_blocks step %c32](%a0 = %zero16 : vector<16xf32>) -> (vector<16xf32>) pipeline(%c_depth) {
     %xl, %xh = func.call @ggml_hrx_mv1_x(%input_noalias, %x_base, %b) : (buffer, index, index) -> (vector<16xf32>, vector<16xf32>)
     %d0, %bias0, %lo0, %hi0 = scf.if %use0 -> (f32, f32, vector<16xf32>, vector<16xf32>) {
@@ -351,6 +355,132 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec1") @ggml_mul_mat_vec1(%
   scf.if %st0 {
     %di0 = index.add %d_batch, %row0 : index
     func.call @ggml_hrx_mm_store(%dst_noalias, %d_span, %di0, %s0) : (buffer, index, index, f32)
+  }
+  kernel.return
+}
+
+// GEGLU of two one-column matrix products: dst[row] = gelu(gate[row] . x) * (up[row] . x), for the decode FFN.
+// gate and up have the same type, shape and strides. A workgroup takes 4 rows: subgroups 0-3 compute the gate rows
+// and subgroups 4-7 the up rows (each one row, as ggml_mul_mat_vec1), then combine through workgroup memory.
+// This replaces 2 matrix dispatches and the GEGLU dispatch with one: gemma-4-31B Q4_K_M decode 10.69 -> 10.76 t/s.
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_vec1_geglu") @ggml_mul_mat_vec1_geglu(%n_rows: index, %k_size: index, %n_batch: index) {
+  %one = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %wg_size = index.constant 256 : index
+  %rows_round = index.add %n_rows, %c3 : index
+  %n_wg = index.div %rows_round, %c4 : index
+  kernel.launch.config workgroups(%n_wg, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%k_size_in: index, %n_rows_in: index, %w_s1_in: index, %w_span_in: index, %x_span_in: index, %d_span_in: index, %gate: buffer, %up: buffer, %input: buffer, %dst: buffer) {
+  %k_size = index.assume %k_size_in [range(%k_size_in, 32, 2147483647)] : index
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 1, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %wtype = config.get @ggml.mul_mat.weight_type : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c9 = index.constant 9 : index
+  %c17 = index.constant 17 : index
+  %c32 = index.constant 32 : index
+  %c72 = index.constant 72 : index
+  %c105 = index.constant 105 : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %b2 = index.constant 2 : offset
+  %zero = scalar.constant 0.0 : f32
+  %zero16 = vector.splatf 0.0 : vector<16xf32>
+  %false = scalar.constant false : i1
+  %is_q8 = index.cmp eq, %wtype, %c3 : index
+  %is_q6 = index.cmp eq, %wtype, %c4 : index
+  %is_q4k = index.cmp eq, %wtype, %c5 : index
+  %blk_units = scf.select %is_q8, %c17, %c9 : index
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %sg = index.div %t, %c32 : index
+  %lane = index.rem %t, %c32 : index
+  %wg = kernel.workgroup.id<x> : index
+  %gate_noalias, %up_noalias, %input_noalias, %dst_noalias = buffer.assume.noalias %gate, %up, %input, %dst : buffer, buffer, buffer, buffer
+  %n_blocks = index.div %k_size, %c32 : index
+  %n_sb = index.div %k_size, %c256 : index
+  %units_b = index.mul %n_blocks, %blk_units : index
+  %units_6 = index.mul %n_sb, %c105 : index
+  %units_4 = index.mul %n_sb, %c72 : index
+  %units_s = scf.select %is_q4k, %units_4, %units_b : index
+  %row_units = scf.select %is_q6, %units_6, %units_s : index
+  %x_ok = index.cmp ule, %k_size, %x_span : index
+  // Subgroup sg: matrix sg / 4 (0 gate, 1 up), row wg * 4 + sg % 4.
+  %which = index.div %sg, %c4 : index
+  %is_up = index.cmp ne, %which, %c0 : index
+  %r_local = index.rem %sg, %c4 : index
+  %wg_row0 = index.mul %wg, %c4 : index
+  %row = index.add %wg_row0, %r_local : index
+  %rin = index.cmp ult, %row, %n_rows : index
+  %wr = index.mul %row, %w_s1 : index
+  %w_end = index.add %wr, %row_units : index
+  %win = index.cmp ule, %w_end, %w_span : index
+  %rw = scf.select %rin, %win, %false : i1
+  %use = scf.select %x_ok, %rw, %false : i1
+  %w_row_byte = index.scale %wr, %b2 : index, offset -> offset
+  %c_depth = index.constant 1 : index
+  %acc = scf.for %b = [%lane to %n_blocks step %c32](%a = %zero16 : vector<16xf32>) -> (vector<16xf32>) pipeline(%c_depth) {
+    %xl, %xh = func.call @ggml_hrx_mv1_x(%input_noalias, %c0, %b) : (buffer, index, index) -> (vector<16xf32>, vector<16xf32>)
+    %d, %bias, %lo, %hi = scf.if %use -> (f32, f32, vector<16xf32>, vector<16xf32>) {
+      %dd, %bb, %ll, %hh = scf.if %is_up -> (f32, f32, vector<16xf32>, vector<16xf32>) {
+        %d1, %b1, %l1, %h1 = func.call @ggml_hrx_mv1_decode(%b, %wtype, %up_noalias, %w_row_byte) : (index, index, buffer, offset) -> (f32, f32, vector<16xf32>, vector<16xf32>)
+        scf.yield %d1, %b1, %l1, %h1 : f32, f32, vector<16xf32>, vector<16xf32>
+      } else {
+        %d0, %b0v, %l0, %h0 = func.call @ggml_hrx_mv1_decode(%b, %wtype, %gate_noalias, %w_row_byte) : (index, index, buffer, offset) -> (f32, f32, vector<16xf32>, vector<16xf32>)
+        scf.yield %d0, %b0v, %l0, %h0 : f32, f32, vector<16xf32>, vector<16xf32>
+      }
+      scf.yield %dd, %bb, %ll, %hh : f32, f32, vector<16xf32>, vector<16xf32>
+    } else {
+      scf.yield %zero, %zero, %zero16, %zero16 : f32, f32, vector<16xf32>, vector<16xf32>
+    }
+    %n = func.call @ggml_hrx_mv1_fma(%use, %d, %bias, %lo, %hi, %xl, %xh, %a) : (i1, f32, f32, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>) -> (vector<16xf32>)
+    scf.yield %n : vector<16xf32>
+  }
+  %rs = vector.reduce<addf> %acc, %zero : vector<16xf32>, f32
+  %s = kernel.subgroup.reduce<addf> %rs : f32
+  %part_bytes = index.constant 32 : offset
+  %parts = buffer.alloca<workgroup> align(16) %part_bytes : buffer
+  %pv = buffer.view %parts[%b0] : buffer -> view<8xf32>
+  %lead = index.cmp eq, %lane, %c0 : index
+  scf.if %lead {
+    %sgi = index.assume %sg [range(%sg, 0, 7)] : index
+    view.store %s, %pv[%sgi] : f32, view<8xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // Work items 0-3 write the rows: gelu(gate) * up (tanh approximation, as ggml GELU).
+  %out = index.cmp ult, %t, %c4 : index
+  scf.if %out {
+    %orow = index.add %wg_row0, %t : index
+    %orow_in = index.cmp ult, %orow, %n_rows : index
+    scf.if %orow_in {
+      %ti = index.assume %t [range(%t, 0, 3)] : index
+      %ui_raw = index.add %t, %c4 : index
+      %ui = index.assume %ui_raw [range(%ui_raw, 4, 7)] : index
+      %g = view.load %pv[%ti] : view<8xf32> -> f32
+      %u = view.load %pv[%ui] : view<8xf32> -> f32
+      %half = scalar.constant 0.5 : f32
+      %one_f = scalar.constant 1.0 : f32
+      %coef_a = scalar.constant 0.044715 : f32
+      %sqrt_2_over_pi = scalar.constant 0.7978845608028654 : f32
+      %g2 = scalar.mulf %g, %g : f32
+      %in0 = scalar.fmaf %coef_a, %g2, %one_f : f32
+      %in1 = scalar.mulf %g, %in0 : f32
+      %inner = scalar.mulf %sqrt_2_over_pi, %in1 : f32
+      %th = func.call @ggml_hrx_tanh(%inner) : (f32) -> (f32)
+      %one_t = scalar.addf %one_f, %th : f32
+      %hg = scalar.mulf %half, %g : f32
+      %gl = scalar.mulf %hg, %one_t : f32
+      %v = scalar.mulf %gl, %u : f32
+      func.call @ggml_hrx_mm_store(%dst_noalias, %d_span, %orow, %v) : (buffer, index, index, f32)
+    }
   }
   kernel.return
 }

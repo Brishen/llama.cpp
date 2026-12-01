@@ -591,6 +591,29 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
     }
 }
 
+// True if nodes i, i + 1 and i + 2 are MUL_MAT(gate), MUL_MAT(up) and their GEGLU, and the two products are used
+// only by the GEGLU. Then one dispatch writes the GEGLU output.
+static bool ggml_hrx_fused_mul_mat_geglu(const ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * gate_mm = cgraph->nodes[i];
+    const ggml_tensor * up_mm   = cgraph->nodes[i + 1];
+    const ggml_tensor * glu     = cgraph->nodes[i + 2];
+    if (up_mm->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    for (const ggml_tensor * t : { gate_mm, up_mm, glu }) {
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+    }
+    if (!ggml_node_has_n_uses(cgraph, i, 1) || !ggml_node_has_n_uses(cgraph, i + 1, 1)) {
+        return false;
+    }
+    return ggml_hrx_can_fuse_mul_mat_geglu(gate_mm, up_mm, glu);
+}
+
 // Returns the MUL node that the RMS_NORM at index i can write, or nullptr.
 static const ggml_tensor * ggml_hrx_fused_rms_norm_mul(const ggml_cgraph * cgraph, int i) {
     static const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -618,7 +641,13 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
             continue;
         }
         const ggml_tensor * fused_mul = node->op == GGML_OP_RMS_NORM ? ggml_hrx_fused_rms_norm_mul(cgraph, i) : nullptr;
-        if (fused_mul != nullptr) {
+        if (node->op == GGML_OP_MUL_MAT && ggml_hrx_fused_mul_mat_geglu(cgraph, i)) {
+            if (!ggml_hrx_op_mul_mat_geglu(ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+                GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
+                return GGML_STATUS_FAILED;
+            }
+            i += 2;
+        } else if (fused_mul != nullptr) {
             if (!ggml_hrx_op_rms_norm(ctx, node, fused_mul)) {
                 GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
                 return GGML_STATUS_FAILED;

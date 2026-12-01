@@ -32,3 +32,8 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
 bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+// MUL_MAT(gate, x), MUL_MAT(up, x), GEGLU with one input column (decode FFN) as one dispatch.
+bool ggml_hrx_can_fuse_mul_mat_geglu(const ggml_tensor * gate_mm, const ggml_tensor * up_mm, const ggml_tensor * glu);
+bool ggml_hrx_op_mul_mat_geglu(ggml_backend_hrx_context * ctx, const ggml_tensor * gate_mm, const ggml_tensor * up_mm,
+                               const ggml_tensor * glu);
