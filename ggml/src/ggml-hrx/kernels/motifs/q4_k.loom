@@ -172,6 +172,27 @@ template.def<@ggml.weight.values4> device @ggml_q4_k_values4(%wtype: index, %wei
   template.return %result : vector<4xf32>
 }
 
+// 8 dequantized values at value k of the row at row_base (halves), as f32; no validity check.
+func.def inline @ggml_hrx_q4_k_wmma8_raw(%weight: buffer, %row_base: index, %k: index) -> (vector<8xf32>) {
+  %c72 = index.constant 72 : index
+  %c256 = index.constant 256 : index
+  %c32 = index.constant 32 : index
+  %b2 = index.constant 2 : offset
+  %sb = index.div %k, %c256 : index
+  %w = index.rem %k, %c256 : index
+  %s = index.div %w, %c32 : index
+  %sb_units = index.mul %sb, %c72 : index
+  %base = index.add %row_base, %sb_units : index
+  %block_byte = index.scale %base, %b2 : index, offset -> offset
+  %a, %bm = func.call @ggml_hrx_q4_k_factors(%weight, %block_byte, %s) : (buffer, offset, index) -> (f32, f32)
+  %q8 = func.call @ggml_hrx_q4_k_codes8(%weight, %block_byte, %w) : (buffer, offset, index) -> (vector<8xf32>)
+  %a8 = vector.splat %a : vector<8xf32>
+  %nbm = scalar.negf %bm : f32
+  %b8 = vector.splat %nbm : vector<8xf32>
+  %r = vector.fmaf %q8, %a8, %b8 : vector<8xf32>
+  func.return %r : vector<8xf32>
+}
+
 // 8 dequantized values at value k of the row at row_base (halves), or zeros.
 func.def inline @ggml_hrx_q4_k_wmma8(%weight: buffer, %row_base: index, %valid: i1, %k: index) -> (vector<8xf16>) {
   %c72 = index.constant 72 : index
@@ -204,18 +225,24 @@ template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index
 
 // Values k + 8 part .. + 7 and k + 32 + 8 part .. + 7 (see motifs/q4_0.loom). Values past K are zeros.
 template.def<@ggml.weight.wmma16> device @ggml_q4_k_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 5)] {
+  // K is a multiple of 256 and k of 64, so both halves are below K when k is: one check, both loads in flight.
   %c8 = index.constant 8 : index
   %c32 = index.constant 32 : index
-  %false = scalar.constant false : i1
   %p8 = index.mul %part, %c8 : index
   %k0 = index.add %k, %p8 : index
   %k1 = index.add %k0, %c32 : index
-  %in0 = index.cmp ult, %k0, %k_size : index
-  %in1 = index.cmp ult, %k1, %k_size : index
-  %v0 = scf.select %row_valid, %in0, %false : i1
-  %v1 = scf.select %row_valid, %in1, %false : i1
-  %low = func.call @ggml_hrx_q4_k_wmma8(%weight, %row_base, %v0, %k0) : (buffer, index, i1, index) -> (vector<8xf16>)
-  %high = func.call @ggml_hrx_q4_k_wmma8(%weight, %row_base, %v1, %k1) : (buffer, index, i1, index) -> (vector<8xf16>)
+  %in0 = index.cmp ult, %k1, %k_size : index
+  %v = scalar.andi %row_valid, %in0 : i1
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %lo, %hi = scf.if %v -> (vector<8xf32>, vector<8xf32>) {
+    %l = func.call @ggml_hrx_q4_k_wmma8_raw(%weight, %row_base, %k0) : (buffer, index, index) -> (vector<8xf32>)
+    %h = func.call @ggml_hrx_q4_k_wmma8_raw(%weight, %row_base, %k1) : (buffer, index, index) -> (vector<8xf32>)
+    scf.yield %l, %h : vector<8xf32>, vector<8xf32>
+  } else {
+    scf.yield %zero8, %zero8 : vector<8xf32>, vector<8xf32>
+  }
+  %low = vector.fptrunc %lo : vector<8xf32> to vector<8xf16>
+  %high = vector.fptrunc %hi : vector<8xf32> to vector<8xf16>
   template.return %low, %high : vector<8xf16>, vector<8xf16>
 }
 

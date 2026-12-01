@@ -134,10 +134,40 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma128") @ggml_mul_mat_wmm
     %kb = index.add %k0, %x_k1 : index
     %kc = index.add %k0, %x_k2 : index
     %kd = index.add %k0, %x_k3 : index
-    %xa = template.apply<@ggml.mm.input8>(%xf16, %input_noalias, %x_span, %x_base, %x_valid, %ka, %k_size) : (index, buffer, index, index, i1, index, index) -> (vector<8xf16>)
-    %xb = template.apply<@ggml.mm.input8>(%xf16, %input_noalias, %x_span, %x_base, %x_valid, %kb, %k_size) : (index, buffer, index, index, i1, index, index) -> (vector<8xf16>)
-    %xc = template.apply<@ggml.mm.input8>(%xf16, %input_noalias, %x_span, %x_base, %x_valid, %kc, %k_size) : (index, buffer, index, index, i1, index, index) -> (vector<8xf16>)
-    %xd = template.apply<@ggml.mm.input8>(%xf16, %input_noalias, %x_span, %x_base, %x_valid, %kd, %k_size) : (index, buffer, index, index, i1, index, index) -> (vector<8xf16>)
+    // The f16 copy: the 32 values of this work item with one bounds check, so the 4 loads are in flight together.
+    %is_f16 = index.cmp ne, %xf16, %c0 : index
+    %xa, %xb, %xc, %xd = scf.if %is_f16 -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
+      %xi0 = index.add %x_base, %ka : index
+      %xi = index.assume %xi0 [range(%xi0, 0, 2147483583)] : index
+      %c31 = index.constant 31 : index
+      %xlast = index.add %xi, %c31 : index
+      %x_in0 = index.cmp ult, %xlast, %x_span : index
+      %x_in = scalar.andi %x_valid, %x_in0 : i1
+      %f0, %f1, %f2, %f3 = scf.if %x_in -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
+        %x_hview = buffer.view %input_noalias[%b0] : buffer -> view<[%x_span]xf16>
+        %xp1a = index.add %xi, %c8 : index
+        %xp2a = index.add %xi, %c16 : index
+        %xp3a = index.add %xi, %c24 : index
+        %xp1 = index.assume %xp1a [range(%xp1a, 0, 2147483640)] : index
+        %xp2 = index.assume %xp2a [range(%xp2a, 0, 2147483640)] : index
+        %xp3 = index.assume %xp3a [range(%xp3a, 0, 2147483640)] : index
+        %l0 = vector.load %x_hview[%xi] : view<[%x_span]xf16> -> vector<8xf16>
+        %l1 = vector.load %x_hview[%xp1] : view<[%x_span]xf16> -> vector<8xf16>
+        %l2 = vector.load %x_hview[%xp2] : view<[%x_span]xf16> -> vector<8xf16>
+        %l3 = vector.load %x_hview[%xp3] : view<[%x_span]xf16> -> vector<8xf16>
+        scf.yield %l0, %l1, %l2, %l3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+      } else {
+        %z = vector.splatf 0.0 : vector<8xf16>
+        scf.yield %z, %z, %z, %z : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+      }
+      scf.yield %f0, %f1, %f2, %f3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+    } else {
+      %ta = template.apply<@ggml.mm.input8>(%xf16, %input_noalias, %x_span, %x_base, %x_valid, %ka, %k_size) : (index, buffer, index, index, i1, index, index) -> (vector<8xf16>)
+      %tb = template.apply<@ggml.mm.input8>(%xf16, %input_noalias, %x_span, %x_base, %x_valid, %kb, %k_size) : (index, buffer, index, index, i1, index, index) -> (vector<8xf16>)
+      %tc = template.apply<@ggml.mm.input8>(%xf16, %input_noalias, %x_span, %x_base, %x_valid, %kc, %k_size) : (index, buffer, index, index, i1, index, index) -> (vector<8xf16>)
+      %td = template.apply<@ggml.mm.input8>(%xf16, %input_noalias, %x_span, %x_base, %x_valid, %kd, %k_size) : (index, buffer, index, index, i1, index, index) -> (vector<8xf16>)
+      scf.yield %ta, %tb, %tc, %td : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+    }
     %xk0 = index.assume %x_k0 [range(%x_k0, 0, 32)] : index
     %xk1 = index.assume %x_k1 [range(%x_k1, 8, 40)] : index
     %xk2 = index.assume %x_k2 [range(%x_k2, 16, 48)] : index
