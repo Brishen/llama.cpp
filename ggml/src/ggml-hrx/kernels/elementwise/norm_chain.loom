@@ -1,0 +1,126 @@
+// The norm chain between two blocks of a layer in one kernel (gemma post-norms):
+//   r = (rms_norm(a) * w1 + b) [* s]        the residual stream, stored
+//   y = rms_norm(r) * w2                     the next block's input, stored with norm2
+// a, b, r and y are contiguous f32 rows of ne0 values (row strides in elements); w1 and w2 are one row of ne0
+// values, s one value. One workgroup per row. A work item reads back only the values of r it stored itself, so
+// the passes need no barrier besides the reductions.
+
+config.decl @ggml.nc.scale : %value: index where [range(%value, 0, 1)]
+config.decl @ggml.nc.norm2 : %value: index where [range(%value, 0, 1)]
+config.decl @ggml.nc.wg_size : %value: index where [range(%value, 256, 1024), multiple_of(%value, 256)]
+
+target.decl @ggml_wave64
+
+func.def inline @ggml_hrx_nc_load(%buf: buffer, %span: index, %i: index) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %ia = index.assume %i [range(%i, 0, 2147483646)] : index
+  %in = index.cmp ult, %ia, %span : index
+  %v = scf.if %in -> (f32) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = view.load %view[%ia] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  func.return %v : f32
+}
+
+func.def inline @ggml_hrx_nc_store(%buf: buffer, %span: index, %i: index, %v: f32) {
+  %b0 = index.constant 0 : offset
+  %ia = index.assume %i [range(%i, 0, 2147483646)] : index
+  %in = index.cmp ult, %ia, %span : index
+  scf.if %in {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    view.store %v, %view[%ia] : f32, view<[%span]xf32>
+  }
+  func.return
+}
+
+kernel.def target(@ggml_wave64) export("ggml_rms_norm_chain_f32") @ggml_rms_norm_chain_f32(%n_rows: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.nc.wg_size : index
+  kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%ne0_in: index, %a1_in: index, %a_span_in: index, %w1_span_in: index, %b1_in: index, %b_span_in: index, %w2_span_in: index, %r1_in: index, %r_span_in: index, %y1_in: index, %y_span_in: index, %eps1_bits: index, %eps2_bits: index, %a: buffer, %w1: buffer, %b: buffer, %s: buffer, %w2: buffer, %r: buffer, %y: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %w1_span = index.assume %w1_span_in [range(%w1_span_in, 1, 2147483647)] : index
+  %b1 = index.assume %b1_in [range(%b1_in, 0, 2147483647)] : index
+  %b_span = index.assume %b_span_in [range(%b_span_in, 1, 2147483647)] : index
+  %w2_span = index.assume %w2_span_in [range(%w2_span_in, 1, 2147483647)] : index
+  %r1 = index.assume %r1_in [range(%r1_in, 0, 2147483647)] : index
+  %r_span = index.assume %r_span_in [range(%r_span_in, 1, 2147483647)] : index
+  %y1 = index.assume %y1_in [range(%y1_in, 0, 2147483647)] : index
+  %y_span = index.assume %y_span_in [range(%y_span_in, 1, 2147483647)] : index
+  %has_scale_i = config.get @ggml.nc.scale : index
+  %norm2_i = config.get @ggml.nc.norm2 : index
+  %step = config.get @ggml.nc.wg_size : index
+  %c0 = index.constant 0 : index
+  %zero = scalar.constant 0.0 : f32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 1023)] : index
+  %row = kernel.workgroup.id<x> : index
+  %a_base = index.mul %row, %a1 : index
+  %b_base = index.mul %row, %b1 : index
+  %r_base = index.mul %row, %r1 : index
+  %y_base = index.mul %row, %y1 : index
+  %n_i = index.cast %ne0 : index to i32
+  %n_f = scalar.sitofp %n_i : i32 to f32
+  %has_scale = index.cmp ne, %has_scale_i, %c0 : index
+  %norm2 = index.cmp ne, %norm2_i, %c0 : index
+  %one_f = scalar.constant 1.0 : f32
+  %s_span = index.constant 1 : index
+  %s_loaded = func.call @ggml_hrx_nc_load(%s, %s_span, %c0) : (buffer, index, index) -> (f32)
+  %sv = scf.select %has_scale, %s_loaded, %one_f : f32
+
+  // Pass 1: rms of a.
+  %p1 = scf.for %k = [%t to %ne0 step %step](%acc = %zero : f32) -> (f32) {
+    %ai = index.add %a_base, %k : index
+    %x = func.call @ggml_hrx_nc_load(%a, %a_span, %ai) : (buffer, index, index) -> (f32)
+    %v = scalar.fmaf %x, %x, %acc : f32
+    scf.yield %v : f32
+  }
+  %sum1 = kernel.workgroup.reduce<addf> %p1 : f32
+  %mean1 = scalar.divf %sum1, %n_f : f32
+  %eps1_i = index.cast %eps1_bits : index to i32
+  %eps1 = scalar.bitcast %eps1_i : i32 to f32
+  %me1 = scalar.addf %mean1, %eps1 : f32
+  %scale1 = scalar.rsqrtf %me1 : f32
+
+  // Pass 2: r = (a * scale1 * w1 + b) * s, stored; sum of r^2.
+  %p2 = scf.for %k = [%t to %ne0 step %step](%acc = %zero : f32) -> (f32) {
+    %ai = index.add %a_base, %k : index
+    %bi = index.add %b_base, %k : index
+    %ri = index.add %r_base, %k : index
+    %x = func.call @ggml_hrx_nc_load(%a, %a_span, %ai) : (buffer, index, index) -> (f32)
+    %wv = func.call @ggml_hrx_nc_load(%w1, %w1_span, %k) : (buffer, index, index) -> (f32)
+    %bv = func.call @ggml_hrx_nc_load(%b, %b_span, %bi) : (buffer, index, index) -> (f32)
+    %xs = scalar.mulf %x, %scale1 : f32
+    %xw = scalar.mulf %xs, %wv : f32
+    %sum = scalar.addf %xw, %bv : f32
+    %rv = scalar.mulf %sum, %sv : f32
+    func.call @ggml_hrx_nc_store(%r, %r_span, %ri, %rv) : (buffer, index, index, f32)
+    %v = scalar.fmaf %rv, %rv, %acc : f32
+    scf.yield %v : f32
+  }
+  scf.if %norm2 {
+    %sum2 = kernel.workgroup.reduce<addf> %p2 : f32
+    %mean2 = scalar.divf %sum2, %n_f : f32
+    %eps2_i = index.cast %eps2_bits : index to i32
+    %eps2 = scalar.bitcast %eps2_i : i32 to f32
+    %me2 = scalar.addf %mean2, %eps2 : f32
+    %scale2 = scalar.rsqrtf %me2 : f32
+    // Pass 3: y = r * scale2 * w2 (this work item's own values of r).
+    scf.for %k = [%t to %ne0 step %step] {
+      %ri = index.add %r_base, %k : index
+      %yi = index.add %y_base, %k : index
+      %rv = func.call @ggml_hrx_nc_load(%r, %r_span, %ri) : (buffer, index, index) -> (f32)
+      %wv = func.call @ggml_hrx_nc_load(%w2, %w2_span, %k) : (buffer, index, index) -> (f32)
+      %rs = scalar.mulf %rv, %scale2 : f32
+      %yv = scalar.mulf %rs, %wv : f32
+      func.call @ggml_hrx_nc_store(%y, %y_span, %yi, %yv) : (buffer, index, index, f32)
+    }
+  }
+  kernel.return
+}

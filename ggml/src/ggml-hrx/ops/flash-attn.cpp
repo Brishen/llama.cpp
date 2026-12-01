@@ -1,5 +1,6 @@
 #include "ggml-hrx-ops.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <string>
@@ -202,8 +203,13 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     // Few query rows: with at least 2 chunks of kv_chunk KV positions, the workgroups of each row and head split the
     // KV positions (attention/flash_attn.loom ggml.fa.split) and attention/flash_attn_combine.loom merges them.
     // Without the split, gemma-4-31B decode ran one workgroup for each head, far below memory bandwidth.
-    // 512: 64 .. 1024 measured on gemma-4-31B decode (4096 positions: 538, 475, 458, 454, 518 us).
-    static constexpr int64_t kv_chunk = 512;
+    // At most 512: 64 .. 1024 measured on gemma-4-31B decode (4096 positions: 538, 475, 458, 454, 518 us).
+    // Few rows and heads also split, into chunks of at least 64 positions, until there are about 4 workgroups per
+    // CU: gemma-4-E2B decode (8 heads, a few hundred positions) ran 8 workgroups. tg512 after 64: 91.7 -> 107.8 t/s.
+    const int64_t n_rowheads = q->ne[1] * q->ne[2] * q->ne[3];
+    const int64_t want       = std::max<int64_t>(1, (4 * ctx->device->n_cu + n_rowheads - 1) / n_rowheads);
+    const int64_t fit        = (k->ne[1] + want - 1) / want;
+    const int64_t kv_chunk   = std::min<int64_t>(512, std::max<int64_t>(64, (fit + 63) / 64 * 64));
     const int64_t n_chunks = rows ? 1 : (k->ne[1] + kv_chunk - 1) / kv_chunk;
     const bool    split    = n_chunks >= 2 && n_chunks * q->ne[3] <= ctx->device->arch->max_workgroups_yz;
     if (!rows) {

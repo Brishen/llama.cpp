@@ -26,6 +26,25 @@ bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_can_fuse_rms_norm_mul(const ggml_tensor * norm, const ggml_tensor * mul);
 bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * mul);
+// The chain RMS_NORM, MUL w1, ADD b [, MUL s] [, RMS_NORM, MUL w2] (elementwise/norm_chain.loom). r is the ADD (or
+// the scale MUL), norm2 / y the second RMS_NORM and its MUL, or nullptr.
+struct ggml_hrx_norm_chain {
+    const ggml_tensor * norm1 = nullptr;
+    const ggml_tensor * w1    = nullptr;
+    const ggml_tensor * b     = nullptr;
+    const ggml_tensor * s     = nullptr;
+    const ggml_tensor * r     = nullptr;
+    const ggml_tensor * norm2 = nullptr;
+    const ggml_tensor * w2    = nullptr;
+    const ggml_tensor * y     = nullptr;
+};
+bool ggml_hrx_can_norm_chain(const ggml_hrx_norm_chain & c);
+// RMS_NORM, MUL w, ROPE (elementwise/rope_norm.loom).
+bool ggml_hrx_can_rope_norm(const ggml_hrx_device_context * dev, const ggml_tensor * norm, const ggml_tensor * mul,
+                            const ggml_tensor * rope);
+bool ggml_hrx_op_rope_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * norm, const ggml_tensor * mul,
+                           const ggml_tensor * rope);
+bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_chain & c);
 
 bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node);

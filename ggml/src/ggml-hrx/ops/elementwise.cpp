@@ -241,10 +241,60 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         { a, w, dst });
 }
 
+// Norm chain
+
+static bool ggml_hrx_nc_row(const ggml_tensor * t, const ggml_tensor * like) {
+    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_are_same_shape(t, like) && ggml_hrx_ew_fits(t);
+}
+
+static bool ggml_hrx_nc_vec(const ggml_tensor * t, int64_t n) {
+    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n && t->ne[0] == n;
+}
+
+bool ggml_hrx_can_norm_chain(const ggml_hrx_norm_chain & c) {
+    const ggml_tensor * a = c.norm1->src[0];
+    if (!ggml_hrx_nc_row(a, a) || !ggml_hrx_nc_vec(c.w1, a->ne[0]) || !ggml_hrx_nc_row(c.b, a) ||
+        !ggml_hrx_nc_row(c.r, a) || ggml_nrows(a) > INT32_MAX) {
+        return false;
+    }
+    if (c.s != nullptr && (c.s->type != GGML_TYPE_F32 || ggml_nelements(c.s) != 1)) {
+        return false;
+    }
+    if (c.norm2 != nullptr && (!ggml_hrx_nc_vec(c.w2, a->ne[0]) || !ggml_hrx_nc_row(c.y, a))) {
+        return false;
+    }
+    return true;
+}
+
+bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_chain & c) {
+    const ggml_tensor * a     = c.norm1->src[0];
+    const bool          norm2 = c.norm2 != nullptr;
+    if (ggml_nelements(a) == 0) {
+        return true;
+    }
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "elementwise/norm_chain.loom";
+    desc.symbol = "ggml_rms_norm_chain_f32";
+    const bool wide = a->ne[0] >= 2048 && ggml_nrows(a) <= 64;
+    desc.config = { { "ggml.nc.scale", c.s != nullptr ? "1" : "0" },
+                    { "ggml.nc.norm2", norm2 ? "1" : "0" },
+                    { "ggml.nc.wg_size", wide ? "1024" : "256" } };
+    const ggml_tensor * y = norm2 ? c.y : c.r;
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(a) },
+        {
+            a->ne[0], (int64_t) (a->nb[1] / sizeof(float)), ggml_hrx_ew_span(a), a->ne[0],
+            (int64_t) (c.b->nb[1] / sizeof(float)), ggml_hrx_ew_span(c.b), a->ne[0],
+            (int64_t) (c.r->nb[1] / sizeof(float)), ggml_hrx_ew_span(c.r),
+            (int64_t) (y->nb[1] / sizeof(float)), ggml_hrx_ew_span(y),
+            ggml_hrx_f32_bits(ggml_get_op_params_f32(c.norm1, 0)),
+            ggml_hrx_f32_bits(norm2 ? ggml_get_op_params_f32(c.norm2, 0) : 0.0f),
+        },
+        { a, c.w1, c.b, c.s != nullptr ? c.s : c.w1, norm2 ? c.w2 : c.w1, c.r, y });
+}
+
 // ROPE without YaRN
 
 bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
-    GGML_UNUSED(dev);
     const ggml_tensor * a   = op->src[0];
     const ggml_tensor * pos = op->src[1];
     const ggml_tensor * ff  = op->src[2];
@@ -254,7 +304,12 @@ bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tens
     if (mode != 0 && mode != GGML_ROPE_TYPE_NEOX) {
         return false;
     }
-    if (ext_factor != 0.0f || n_dims <= 0 || n_dims % 2 != 0 || n_dims > a->ne[0] || a->ne[0] % 2 != 0) {
+    // n_dims 0 rotates nothing: a copy. llama-model-loader probes the device of rope_freqs with it; refusing put
+    // that weight in host memory, and each ROPE that reads it then started a new graph split.
+    if (n_dims == 0) {
+        return ff == nullptr || ff->type == GGML_TYPE_F32 ? ggml_hrx_supports_cpy(dev, op) : false;
+    }
+    if (ext_factor != 0.0f || n_dims < 0 || n_dims % 2 != 0 || n_dims > a->ne[0] || a->ne[0] % 2 != 0) {
         return false;
     }
     if (pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) || pos->ne[0] != a->ne[2]) {
@@ -266,6 +321,53 @@ bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tens
     return ggml_hrx_ew_fits(a) && ggml_hrx_ew_fits(op) && ggml_are_same_shape(a, op);
 }
 
+bool ggml_hrx_can_rope_norm(const ggml_hrx_device_context * dev, const ggml_tensor * norm, const ggml_tensor * mul,
+                            const ggml_tensor * rope) {
+    const ggml_tensor * a = norm->src[0];
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    if (rope->src[0] != mul || !ggml_hrx_supports_rope(dev, rope) || ggml_get_op_params_i32(rope, 1) <= 0) {
+        return false;
+    }
+    return a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && ggml_are_same_shape(a, rope) &&
+           ggml_are_same_shape(a, mul) && rope->type == GGML_TYPE_F32 && ggml_is_contiguous(rope) &&
+           w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && ggml_nelements(w) == a->ne[0] && a->ne[0] % 2 == 0 &&
+           ggml_hrx_ew_fits(a) && ggml_hrx_ew_fits(rope) && ggml_nrows(a) <= INT32_MAX;
+}
+
+bool ggml_hrx_op_rope_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * norm, const ggml_tensor * mul,
+                           const ggml_tensor * rope) {
+    const ggml_tensor * a   = norm->src[0];
+    const ggml_tensor * w   = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * pos = rope->src[1];
+    const ggml_tensor * ff  = rope->src[2];
+    if (ggml_nelements(a) == 0) {
+        return true;
+    }
+    const int   n_dims      = ggml_get_op_params_i32(rope, 1);
+    const int   mode        = ggml_get_op_params_i32(rope, 2);
+    const float freq_base   = ggml_get_op_params_f32(rope, 5);
+    const float freq_scale  = ggml_get_op_params_f32(rope, 6);
+    const float attn_factor = ggml_get_op_params_f32(rope, 8);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "elementwise/rope_norm.loom";
+    desc.symbol = "ggml_rope_norm_f32";
+    desc.libs   = { "motifs/math.loom" };
+    desc.config = {
+        { "ggml.rope.neox", mode == GGML_ROPE_TYPE_NEOX ? "1" : "0" },
+        { "ggml.rope.freq_factors", ff != nullptr ? "1" : "0" },
+    };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(a) },
+        {
+            a->ne[0], a->ne[0] / 2, a->ne[1], a->ne[2], n_dims,
+            ggml_hrx_ew_span(a), a->ne[0], ggml_hrx_ew_span(rope), pos->ne[0], ff != nullptr ? ff->ne[0] : 1,
+            ggml_hrx_f32_bits(ggml_get_op_params_f32(norm, 0)),
+            ggml_hrx_f32_bits((float) std::log((double) freq_base)), ggml_hrx_f32_bits(freq_scale),
+            ggml_hrx_f32_bits(attn_factor),
+        },
+        { a, w, pos, ff != nullptr ? ff : a, rope });
+}
+
 bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     const ggml_tensor * a   = node->src[0];
     const ggml_tensor * pos = node->src[1];
@@ -273,6 +375,9 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
     const int64_t       n   = ggml_nelements(node) / 2;
     if (n == 0) {
         return true;
+    }
+    if (ggml_get_op_params_i32(node, 1) == 0) {
+        return ggml_hrx_op_cpy(ctx, node);
     }
     int64_t as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
     ggml_hrx_ew_strides(a, as);

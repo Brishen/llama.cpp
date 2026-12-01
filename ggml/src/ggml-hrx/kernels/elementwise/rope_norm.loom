@@ -1,0 +1,184 @@
+// RMS_NORM over dim 0, MUL by w, then RoPE (elementwise/rope.loom) in one kernel: gemma's q / k norm before the
+// rotation. One workgroup per row (one head of one token); a work item takes the pairs j, j + wg, ... of the
+// row. a and dst are contiguous f32 rows of ne0 values; w is one row of ne0 values; pos[i2] is the position of
+// row i1 + ne1 * (i2 + ne2 * i3).
+
+config.decl @ggml.rope.neox : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.rope.freq_factors : %value: index where [range(%value, 0, 1)]
+
+target.decl @ggml_wave64
+
+// motifs/math.loom
+func.decl @ggml_hrx_exp(%x: f32) -> (f32)
+
+func.decl @ggml_hrx_sincos(%x: f32) -> (f32, f32)
+
+func.def inline @ggml_hrx_rn_bits(%bits: index) -> (f32) {
+  %b = index.cast %bits : index to i32
+  %f = scalar.bitcast %b : i32 to f32
+  func.return %f : f32
+}
+
+func.def inline @ggml_hrx_rn_load(%buf: buffer, %span: index, %i: index) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %ia = index.assume %i [range(%i, 0, 2147483646)] : index
+  %in = index.cmp ult, %ia, %span : index
+  %v = scf.if %in -> (f32) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = view.load %view[%ia] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  func.return %v : f32
+}
+
+func.def inline @ggml_hrx_rn_store(%buf: buffer, %span: index, %i: index, %v: f32) {
+  %b0 = index.constant 0 : offset
+  %ia = index.assume %i [range(%i, 0, 2147483646)] : index
+  %in = index.cmp ult, %ia, %span : index
+  scf.if %in {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    view.store %v, %view[%ia] : f32, view<[%span]xf32>
+  }
+  func.return
+}
+
+// The element pair (e0, e1) of pair j (neox: j, j + n_dims / 2; normal: 2j, 2j + 1; past n_dims: copied pairs).
+func.def inline @ggml_hrx_rn_pair(%j: index, %n_dims: index, %neox: index) -> (index, index, i1) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %rot_half = index.div %n_dims, %c2 : index
+  %rotate = index.cmp ult, %j, %rot_half : index
+  %is_neox = index.cmp ne, %neox, %c0 : index
+  %two_j = index.mul %j, %c2 : index
+  %two_j1 = index.add %two_j, %c1 : index
+  %nx0 = index.add %j, %rot_half : index
+  %j_past = index.sub %j, %rot_half : index
+  %two_past = index.mul %j_past, %c2 : index
+  %cp0 = index.add %n_dims, %two_past : index
+  %cp1 = index.add %cp0, %c1 : index
+  %neox_e0 = scf.select %rotate, %j, %cp0 : index
+  %neox_e1 = scf.select %rotate, %nx0, %cp1 : index
+  %e0 = scf.select %is_neox, %neox_e0, %two_j : index
+  %e1 = scf.select %is_neox, %neox_e1, %two_j1 : index
+  func.return %e0, %e1, %rotate : index, index, i1
+}
+
+kernel.def target(@ggml_wave64) export("ggml_rope_norm_f32") @ggml_rope_norm_f32(%n_rows: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%ne0_in: index, %half_in: index, %ne1_in: index, %ne2_in: index, %n_dims_in: index, %a_span_in: index, %w_span_in: index, %d_span_in: index, %pos_span_in: index, %ff_span_in: index, %eps_bits: index, %log_base_bits: index, %fscale_bits: index, %mscale_bits: index, %src0: buffer, %w: buffer, %pos: buffer, %ff: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 2, 2147483647)] : index
+  %half = index.assume %half_in [range(%half_in, 1, 2147483647)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %n_dims = index.assume %n_dims_in [range(%n_dims_in, 2, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %pos_span = index.assume %pos_span_in [range(%pos_span_in, 1, 2147483647)] : index
+  %ff_span = index.assume %ff_span_in [range(%ff_span_in, 1, 2147483647)] : index
+  %neox = config.get @ggml.rope.neox : index
+  %has_ff = config.get @ggml.rope.freq_factors : index
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %minus_2 = scalar.constant -2.0 : f32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %row = kernel.workgroup.id<x> : index
+  %q0 = index.div %row, %ne1 : index
+  %i2 = index.rem %q0, %ne2 : index
+  %base = index.mul %row, %ne0 : index
+
+  // Pass 1: sum of squares of the row.
+  %p = scf.for %j = [%t to %half step %c256](%acc = %zero : f32) -> (f32) {
+    %e0, %e1, %rot = func.call @ggml_hrx_rn_pair(%j, %n_dims, %neox) : (index, index, index) -> (index, index, i1)
+    %i0 = index.add %base, %e0 : index
+    %i1 = index.add %base, %e1 : index
+    %x0 = func.call @ggml_hrx_rn_load(%src0, %a_span, %i0) : (buffer, index, index) -> (f32)
+    %x1 = func.call @ggml_hrx_rn_load(%src0, %a_span, %i1) : (buffer, index, index) -> (f32)
+    %s0 = scalar.fmaf %x0, %x0, %acc : f32
+    %s1 = scalar.fmaf %x1, %x1, %s0 : f32
+    scf.yield %s1 : f32
+  }
+  %sum = kernel.workgroup.reduce<addf> %p : f32
+  %n_i = index.cast %ne0 : index to i32
+  %n_f = scalar.sitofp %n_i : i32 to f32
+  %mean = scalar.divf %sum, %n_f : f32
+  %eps = func.call @ggml_hrx_rn_bits(%eps_bits) : (index) -> (f32)
+  %me = scalar.addf %mean, %eps : f32
+  %scale = scalar.rsqrtf %me : f32
+
+  %pos_ok = index.cmp ult, %i2, %pos_span : index
+  %pf = scf.if %pos_ok -> (f32) {
+    %pos_view = buffer.view %pos[%b0] : buffer -> view<[%pos_span]xi32>
+    %pi = view.load %pos_view[%i2] : view<[%pos_span]xi32> -> i32
+    %pv = scalar.sitofp %pi : i32 to f32
+    scf.yield %pv : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %log_base = func.call @ggml_hrx_rn_bits(%log_base_bits) : (index) -> (f32)
+  %freq_scale = func.call @ggml_hrx_rn_bits(%fscale_bits) : (index) -> (f32)
+  %mscale = func.call @ggml_hrx_rn_bits(%mscale_bits) : (index) -> (f32)
+  %nd_i = index.cast %n_dims : index to i32
+  %nd_f = scalar.sitofp %nd_i : i32 to f32
+  %ff_on = index.cmp ne, %has_ff, %c0 : index
+
+  // Pass 2: normalize, scale by w, rotate.
+  scf.for %j = [%t to %half step %c256] {
+    %e0, %e1, %rot = func.call @ggml_hrx_rn_pair(%j, %n_dims, %neox) : (index, index, index) -> (index, index, i1)
+    %i0 = index.add %base, %e0 : index
+    %i1 = index.add %base, %e1 : index
+    %x0r = func.call @ggml_hrx_rn_load(%src0, %a_span, %i0) : (buffer, index, index) -> (f32)
+    %x1r = func.call @ggml_hrx_rn_load(%src0, %a_span, %i1) : (buffer, index, index) -> (f32)
+    %w0 = func.call @ggml_hrx_rn_load(%w, %w_span, %e0) : (buffer, index, index) -> (f32)
+    %w1 = func.call @ggml_hrx_rn_load(%w, %w_span, %e1) : (buffer, index, index) -> (f32)
+    %x0s = scalar.mulf %x0r, %scale : f32
+    %x1s = scalar.mulf %x1r, %scale : f32
+    %x0 = scalar.mulf %x0s, %w0 : f32
+    %x1 = scalar.mulf %x1s, %w1 : f32
+    %y0, %y1 = scf.if %rot -> (f32, f32) {
+      %ff_v = scf.if %ff_on -> (f32) {
+        %fv = func.call @ggml_hrx_rn_load(%ff, %ff_span, %j) : (buffer, index, index) -> (f32)
+        %ff_in = index.cmp ult, %j, %ff_span : index
+        %fsel = scf.select %ff_in, %fv, %one_f : f32
+        scf.yield %fsel : f32
+      } else {
+        scf.yield %one_f : f32
+      }
+      %j_i = index.cast %j : index to i32
+      %j_f = scalar.sitofp %j_i : i32 to f32
+      %e_num = scalar.mulf %minus_2, %j_f : f32
+      %expo = scalar.divf %e_num, %nd_f : f32
+      %pw_arg = scalar.mulf %expo, %log_base : f32
+      %pw = func.call @ggml_hrx_exp(%pw_arg) : (f32) -> (f32)
+      %th0 = scalar.mulf %pf, %pw : f32
+      %th1 = scalar.divf %th0, %ff_v : f32
+      %theta = scalar.mulf %th1, %freq_scale : f32
+      %cs0, %sn0 = func.call @ggml_hrx_sincos(%theta) : (f32) -> (f32, f32)
+      %cs = scalar.mulf %cs0, %mscale : f32
+      %sn = scalar.mulf %sn0, %mscale : f32
+      %x0c = scalar.mulf %x0, %cs : f32
+      %x1sn = scalar.mulf %x1, %sn : f32
+      %r0 = scalar.subf %x0c, %x1sn : f32
+      %x0sn = scalar.mulf %x0, %sn : f32
+      %x1c = scalar.mulf %x1, %cs : f32
+      %r1 = scalar.addf %x0sn, %x1c : f32
+      scf.yield %r0, %r1 : f32, f32
+    } else {
+      scf.yield %x0, %x1 : f32, f32
+    }
+    func.call @ggml_hrx_rn_store(%dst, %d_span, %i0, %y0) : (buffer, index, index, f32)
+    func.call @ggml_hrx_rn_store(%dst, %d_span, %i1, %y1) : (buffer, index, index, f32)
+  }
+  kernel.return
+}

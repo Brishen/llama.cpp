@@ -120,7 +120,10 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     const ggml_tensor * ids = op->src[1];
     int64_t             s[GGML_MAX_DIMS];
     const int64_t       max_yz = dev->arch->max_workgroups_yz;
-    return a->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 && ids->ne[3] == 1 &&
+    // The kernel only moves 32-bit words, so I32 rows (gemma-4 E2B: the positions of the shared-KV layers) work too.
+    const bool f32 = a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+    const bool i32 = a->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32;
+    return (f32 || i32) && ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 &&
            op->nb[0] == sizeof(float) && ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(ids, s) &&
            ggml_hrx_rows_strides(op, s) && ids->ne[0] < INT_MAX && ids->ne[1] <= max_yz && ids->ne[2] <= max_yz &&
            !ggml_is_empty(op) && !ggml_is_empty(a);

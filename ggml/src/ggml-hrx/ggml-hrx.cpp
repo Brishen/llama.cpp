@@ -715,6 +715,66 @@ static const ggml_tensor * ggml_hrx_fused_rms_norm_mul(const ggml_cgraph * cgrap
     return ggml_hrx_can_fuse_rms_norm_mul(cgraph->nodes[i], mul) ? mul : nullptr;
 }
 
+// The other source of a binary node, or nullptr if neither source is x.
+static const ggml_tensor * ggml_hrx_other_src(const ggml_tensor * node, const ggml_tensor * x) {
+    return node->src[0] == x ? node->src[1] : node->src[1] == x ? node->src[0] : nullptr;
+}
+
+// Matches the norm chain at index i (ggml_hrx_norm_chain); returns the number of nodes, or 0.
+static int ggml_hrx_fused_norm_chain(const ggml_cgraph * cgraph, int i, ggml_hrx_norm_chain * c) {
+    const int n = cgraph->n_nodes;
+    if (i + 2 >= n || cgraph->nodes[i + 1]->op != GGML_OP_MUL || cgraph->nodes[i + 2]->op != GGML_OP_ADD) {
+        return 0;
+    }
+    for (int j = i; j < std::min(n, i + 6); j++) {
+        if ((cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return 0;
+        }
+    }
+    ggml_hrx_norm_chain m;
+    m.norm1 = cgraph->nodes[i];
+    const ggml_tensor * mul1 = cgraph->nodes[i + 1];
+    const ggml_tensor * add  = cgraph->nodes[i + 2];
+    m.w1 = ggml_hrx_other_src(mul1, m.norm1);
+    m.b  = ggml_hrx_other_src(add, mul1);
+    if (m.w1 == nullptr || m.b == nullptr || m.b == mul1) {
+        return 0;
+    }
+    m.r = add;
+    int k = i + 3;
+    // Optional scale: MUL of the sum by one value (gemma-4 layer_output_scale).
+    if (k < n && cgraph->nodes[k]->op == GGML_OP_MUL) {
+        const ggml_tensor * s = ggml_hrx_other_src(cgraph->nodes[k], add);
+        if (s != nullptr && ggml_nelements(s) == 1) {
+            m.s = s;
+            m.r = cgraph->nodes[k];
+            k++;
+        }
+    }
+    if (k + 1 < n && cgraph->nodes[k]->op == GGML_OP_RMS_NORM && cgraph->nodes[k]->src[0] == m.r &&
+        cgraph->nodes[k + 1]->op == GGML_OP_MUL && (cgraph->nodes[k + 1]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        m.norm2 = cgraph->nodes[k];
+        m.y     = cgraph->nodes[k + 1];
+        m.w2    = ggml_hrx_other_src(m.y, m.norm2);
+        if (m.w2 == nullptr) {
+            m.norm2 = m.y = nullptr;
+        }
+    }
+    const int count = k - i + (m.norm2 != nullptr ? 2 : 0);
+    ggml_op ops[6];
+    for (int j = 0; j < count; j++) {
+        ops[j] = cgraph->nodes[i + j]->op;
+    }
+    const int r_idx = m.s != nullptr ? i + 3 : i + 2;
+    int outs[2] = { r_idx, i + count - 1 };
+    const int n_outs = m.norm2 != nullptr ? 2 : 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, outs, n_outs) || !ggml_hrx_can_norm_chain(m)) {
+        return 0;
+    }
+    *c = m;
+    return count;
+}
+
 static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto *                ctx       = (ggml_backend_hrx_context *) backend->context;
     const ggml_hrx_tune * tune      = ctx->device->tune;
@@ -729,6 +789,40 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        static const ggml_op rope_norm_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
+        if (node->op == GGML_OP_RMS_NORM && ggml_can_fuse(cgraph, i, rope_norm_ops, 3) &&
+            ggml_hrx_can_rope_norm(ctx->device, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+            if (!ggml_hrx_op_rope_norm(ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+                GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
+                return GGML_STATUS_FAILED;
+            }
+            i += 2;
+            if (++n_pending >= n_submit) {
+                n_pending = 0;
+                n_submit  = std::min(2 * n_submit, tune->nodes_per_submit);
+                if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream))) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
+            continue;
+        }
+        ggml_hrx_norm_chain chain;
+        const int chain_n = node->op == GGML_OP_RMS_NORM ? ggml_hrx_fused_norm_chain(cgraph, i, &chain) : 0;
+        if (chain_n > 0) {
+            if (!ggml_hrx_op_norm_chain(ctx, chain)) {
+                GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
+                return GGML_STATUS_FAILED;
+            }
+            i += chain_n - 1;
+            if (++n_pending >= n_submit) {
+                n_pending = 0;
+                n_submit  = std::min(2 * n_submit, tune->nodes_per_submit);
+                if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream))) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
             continue;
         }
         const ggml_tensor * fused_mul = node->op == GGML_OP_RMS_NORM ? ggml_hrx_fused_rms_norm_mul(cgraph, i) : nullptr;
