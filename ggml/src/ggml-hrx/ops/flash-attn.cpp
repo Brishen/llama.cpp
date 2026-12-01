@@ -108,20 +108,33 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
 
     // Few query rows: the subgroups of a workgroup split the KV positions of one row.
     // Many query rows: each subgroup takes one row, and the 8 rows of a workgroup share the K and V reads.
+    // With gfx11 matrix ops, a workgroup takes 16 rows of the query heads of one KV head (one subgroup each).
     static constexpr int64_t rows_min = 8;
     const bool           rows     = q->ne[1] >= rows_min;
+    const int64_t        gqa      = q->ne[2] / k->ne[2];
+    const int64_t        n_pass   = q->ne[0] / 128;
+    const bool           wmma     = rows && ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 &&
+                                    ctx->device->arch->wave32 && gqa <= 8 &&
+                                    n_pass * q->ne[3] <= ctx->device->arch->max_workgroups_yz;
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = rows ? "attention/flash_attn_rows.loom" : "attention/flash_attn.loom";
-    desc.symbol = rows ? "ggml_flash_attn_rows_f16" : "ggml_flash_attn_f16";
+    desc.file   = wmma ? "attention/flash_attn_wmma.loom" : rows ? "attention/flash_attn_rows.loom" : "attention/flash_attn.loom";
+    desc.symbol = wmma ? "ggml_flash_attn_wmma_f16" : rows ? "ggml_flash_attn_rows_f16" : "ggml_flash_attn_f16";
     desc.libs   = { "motifs/math.loom", "motifs/kv.loom" };
     desc.config = {
-        { "ggml.fa.n_pass", q->ne[0] == 512 ? "2" : "1" },
         { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
         { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
         { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },
         { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
     };
+    if (wmma) {
+        desc.config.push_back({ "ggml.fa.n_frag", std::to_string(q->ne[0] / 16) });
+        desc.config.push_back({ "ggml.fa.gqa", std::to_string(gqa) });
+        // Row tiles per workgroup: 8 subgroups share each staged K and V tile when gqa divides 8.
+        desc.config.push_back({ "ggml.fa.tpw", std::to_string(8 % gqa == 0 ? 8 / gqa : 1) });
+    } else {
+        desc.config.push_back({ "ggml.fa.n_pass", q->ne[0] == 512 ? "2" : "1" });
+    }
     std::vector<int64_t> scalars = {
         q->ne[0], k->ne[1], q->ne[2] / k->ne[2],
         qs[1], qs[2], qs[3], ggml_hrx_fa_span(q),
@@ -134,6 +147,8 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     if (rows) {
         scalars.push_back(q->ne[1]);
     }
-    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { q->ne[1], q->ne[2], q->ne[3] }, scalars,
+    const std::vector<int64_t> workload = wmma ? std::vector<int64_t>{ q->ne[1], k->ne[2], n_pass * q->ne[3] }
+                                               : std::vector<int64_t>{ q->ne[1], q->ne[2], q->ne[3] };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), workload, scalars,
                              { q, k, v, mask != nullptr ? mask : k, node });
 }
