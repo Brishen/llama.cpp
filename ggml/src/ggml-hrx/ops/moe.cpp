@@ -1,0 +1,143 @@
+#include "ggml-hrx-ops.h"
+
+#include <climits>
+#include <cstring>
+#include <string>
+
+// Row operations of the mixture-of-experts router (kernels/moe/rows.loom): SOFT_MAX without mask, ARGSORT, SUM_ROWS
+// and GET_ROWS of f32 rows. One workgroup takes one row.
+
+// Element strides that fit the 32-bit launch scalars.
+static bool ggml_hrx_rows_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
+    if (!ggml_hrx_elem_strides(t, s)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (s[i] >= INT_MAX) {
+            return false;
+        }
+    }
+    return ggml_nbytes(t) / ggml_type_size(t->type) < INT_MAX;
+}
+
+static int64_t ggml_hrx_rows_span(const ggml_tensor * t) {
+    return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
+}
+
+static bool ggml_hrx_rows_grid_fits(const ggml_hrx_device_context * dev, const ggml_tensor * t) {
+    const int64_t max_yz = dev->arch->max_workgroups_yz;
+    return t->ne[1] < INT_MAX && t->ne[2] <= max_yz && t->ne[3] <= max_yz;
+}
+
+static int64_t ggml_hrx_rows_f32_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return (int64_t) u;
+}
+
+static ggml_hrx_kernel * ggml_hrx_rows_kernel(ggml_backend_hrx_context * ctx, const char * symbol) {
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "moe/rows.loom";
+    desc.symbol = symbol;
+    desc.libs   = { "motifs/math.loom" };
+    return ggml_hrx_get_kernel(ctx->device, desc);
+}
+
+bool ggml_hrx_supports_soft_max(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    const ggml_tensor * a = op->src[0];
+    int64_t             s[GGML_MAX_DIMS];
+    // No mask, no sinks, no ALiBi.
+    return a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->src[1] == nullptr && op->src[2] == nullptr &&
+           ggml_get_op_params_f32(op, 1) == 0.0f && ggml_are_same_shape(a, op) && op->nb[0] == sizeof(float) &&
+           ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(op, s) && ggml_hrx_rows_grid_fits(dev, op) &&
+           !ggml_is_empty(op);
+}
+
+bool ggml_hrx_op_soft_max(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a = node->src[0];
+    int64_t             as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_rows_strides(a, as);
+    ggml_hrx_rows_strides(node, ds);
+    return ggml_hrx_dispatch(ctx, ggml_hrx_rows_kernel(ctx, "ggml_soft_max_f32"), { node->ne[1], node->ne[2], node->ne[3] },
+        {
+            node->ne[0], as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a),
+            ds[1], ds[2], ds[3], ggml_hrx_rows_span(node), ggml_hrx_rows_f32_bits(ggml_get_op_params_f32(node, 0)),
+        },
+        { a, node });
+}
+
+bool ggml_hrx_supports_sum_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    const ggml_tensor * a = op->src[0];
+    int64_t             s[GGML_MAX_DIMS];
+    return a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->ne[0] == 1 && op->ne[1] == a->ne[1] &&
+           op->ne[2] == a->ne[2] && op->ne[3] == a->ne[3] && ggml_hrx_rows_strides(a, s) &&
+           ggml_hrx_rows_strides(op, s) && ggml_hrx_rows_grid_fits(dev, op) && !ggml_is_empty(op) && !ggml_is_empty(a);
+}
+
+bool ggml_hrx_op_sum_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a = node->src[0];
+    int64_t             as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_rows_strides(a, as);
+    ggml_hrx_rows_strides(node, ds);
+    return ggml_hrx_dispatch(ctx, ggml_hrx_rows_kernel(ctx, "ggml_sum_rows_f32"), { node->ne[1], node->ne[2], node->ne[3] },
+        { a->ne[0], as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a), ds[1], ds[2], ds[3], ggml_hrx_rows_span(node) },
+        { a, node });
+}
+
+// The kernel sorts a row of at most 1024 values in workgroup memory.
+bool ggml_hrx_supports_argsort(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    const ggml_tensor * a = op->src[0];
+    int64_t             s[GGML_MAX_DIMS];
+    const int           order = ggml_get_op_params_i32(op, 0);
+    return a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 && a->ne[0] <= 1024 && ggml_are_same_shape(a, op) &&
+           op->nb[0] == sizeof(int32_t) && (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC) &&
+           ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(op, s) && ggml_hrx_rows_grid_fits(dev, op) &&
+           !ggml_is_empty(op);
+}
+
+bool ggml_hrx_op_argsort(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a = node->src[0];
+    int64_t             as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_rows_strides(a, as);
+    ggml_hrx_rows_strides(node, ds);
+    int64_t n_pad = 1, log2_pad = 0;
+    while (n_pad < a->ne[0]) {
+        n_pad *= 2;
+        log2_pad++;
+    }
+    const bool desc = ggml_get_op_params_i32(node, 0) == GGML_SORT_ORDER_DESC;
+    return ggml_hrx_dispatch(ctx, ggml_hrx_rows_kernel(ctx, "ggml_argsort_f32"), { node->ne[1], node->ne[2], node->ne[3] },
+        {
+            a->ne[0], n_pad, log2_pad, desc ? 1 : 0, as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a),
+            ds[1], ds[2], ds[3], ggml_hrx_rows_span(node),
+        },
+        { a, node });
+}
+
+// dst[:, i10, i11, i12] = src0[:, ids[i10, i11, i12], i11, i12], f32 rows.
+bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    const ggml_tensor * a   = op->src[0];
+    const ggml_tensor * ids = op->src[1];
+    int64_t             s[GGML_MAX_DIMS];
+    const int64_t       max_yz = dev->arch->max_workgroups_yz;
+    return a->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 && ids->ne[3] == 1 &&
+           op->nb[0] == sizeof(float) && ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(ids, s) &&
+           ggml_hrx_rows_strides(op, s) && ids->ne[0] < INT_MAX && ids->ne[1] <= max_yz && ids->ne[2] <= max_yz &&
+           !ggml_is_empty(op) && !ggml_is_empty(a);
+}
+
+bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a   = node->src[0];
+    const ggml_tensor * ids = node->src[1];
+    int64_t             as[GGML_MAX_DIMS], rs[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_rows_strides(a, as);
+    ggml_hrx_rows_strides(ids, rs);
+    ggml_hrx_rows_strides(node, ds);
+    return ggml_hrx_dispatch(ctx, ggml_hrx_rows_kernel(ctx, "ggml_get_rows_f32"), { ids->ne[0], ids->ne[1], ids->ne[2] },
+        {
+            a->ne[0], as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a),
+            rs[0], rs[1], rs[2], ggml_hrx_rows_span(ids),
+            ds[1], ds[2], ds[3], ggml_hrx_rows_span(node), a->ne[1],
+        },
+        { a, ids, node });
+}

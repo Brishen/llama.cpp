@@ -37,3 +37,19 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
 bool ggml_hrx_can_fuse_mul_mat_geglu(const ggml_tensor * gate_mm, const ggml_tensor * up_mm, const ggml_tensor * glu);
 bool ggml_hrx_op_mul_mat_geglu(ggml_backend_hrx_context * ctx, const ggml_tensor * gate_mm, const ggml_tensor * up_mm,
                                const ggml_tensor * glu);
+
+// Mixture-of-experts router rows (ops/moe.cpp) and expert matrix products (ops/mul-mat.cpp).
+bool ggml_hrx_supports_soft_max(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_soft_max(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+bool ggml_hrx_supports_sum_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_sum_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+bool ggml_hrx_supports_argsort(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_argsort(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+bool ggml_hrx_supports_mul_mat_id(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * node);

@@ -1,7 +1,7 @@
 // f32 unary and gated ops. Strides are in elements. Float parameters arrive as their bit patterns.
 
 // 0: scale (x * s + b), 1: tanh, 2: gelu (tanh approximation), 3: silu.
-config.decl @ggml.unary.op : %value: index where [range(%value, 0, 3)]
+config.decl @ggml.unary.op : %value: index where [range(%value, 0, 4)]
 
 // 0: geglu, 1: swiglu.
 config.decl @ggml.glu.op : %value: index where [range(%value, 0, 1)]
@@ -102,6 +102,7 @@ kernel.def target(@ggml_wave64) export("ggml_unary_f32") @ggml_unary_f32(%n: ind
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
   scf.if %in_bounds {
     %i0, %i1, %i2, %i3 = func.call @ggml_hrx_un_coords(%i, %ne0, %ne1, %ne2) : (index, index, index, index) -> (index, index, index, index)
     %a_idx = func.call @ggml_hrx_un_offset(%i0, %i1, %i2, %i3, %a0, %a1, %a2, %a3) : (index, index, index, index, index, index, index, index) -> (index)
@@ -132,8 +133,19 @@ kernel.def target(@ggml_wave64) export("ggml_unary_f32") @ggml_unary_f32(%n: ind
               %v = func.call @ggml_hrx_gelu(%x) : (f32) -> (f32)
               scf.yield %v : f32
             } else {
-              %v = func.call @ggml_hrx_silu(%x) : (f32) -> (f32)
-              scf.yield %v : f32
+              %is_silu = index.cmp eq, %op, %c3 : index
+              %r3 = scf.if %is_silu -> (f32) {
+                %v = func.call @ggml_hrx_silu(%x) : (f32) -> (f32)
+                scf.yield %v : f32
+              } else {
+                // CLAMP: p0 = min, p1 = max.
+                %lo = func.call @ggml_hrx_bits_f32(%p0_bits) : (index) -> (f32)
+                %hi = func.call @ggml_hrx_bits_f32(%p1_bits) : (index) -> (f32)
+                %v0 = scalar.maxnumf %x, %lo : f32
+                %v = scalar.minnumf %v0, %hi : f32
+                scf.yield %v : f32
+              }
+              scf.yield %r3 : f32
             }
             scf.yield %r2 : f32
           }

@@ -622,11 +622,17 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_MUL:
         case GGML_OP_DIV:      return ggml_hrx_op_binary(ctx, node);
         case GGML_OP_SCALE:
+        case GGML_OP_CLAMP:
         case GGML_OP_UNARY:    return ggml_hrx_op_unary(ctx, node);
         case GGML_OP_GLU:      return ggml_hrx_op_glu(ctx, node);
         case GGML_OP_RMS_NORM: return ggml_hrx_op_rms_norm(ctx, node, nullptr);
         case GGML_OP_ROPE:     return ggml_hrx_op_rope(ctx, node);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_op_flash_attn(ctx, node);
+        case GGML_OP_MUL_MAT_ID: return ggml_hrx_op_mul_mat_id(ctx, node);
+        case GGML_OP_SOFT_MAX: return ggml_hrx_op_soft_max(ctx, node);
+        case GGML_OP_SUM_ROWS: return ggml_hrx_op_sum_rows(ctx, node);
+        case GGML_OP_ARGSORT:  return ggml_hrx_op_argsort(ctx, node);
+        case GGML_OP_GET_ROWS: return ggml_hrx_op_get_rows(ctx, node);
         default:               return false;
     }
 }
@@ -809,11 +815,17 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_MUL:
         case GGML_OP_DIV:       return ggml_hrx_supports_binary(ctx, op);
         case GGML_OP_SCALE:
+        case GGML_OP_CLAMP:
         case GGML_OP_UNARY:     return ggml_hrx_supports_unary(ctx, op);
         case GGML_OP_GLU:       return ggml_hrx_supports_glu(ctx, op);
         case GGML_OP_RMS_NORM:  return ggml_hrx_supports_rms_norm(ctx, op);
         case GGML_OP_ROPE:      return ggml_hrx_supports_rope(ctx, op);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_supports_flash_attn(ctx, op);
+        case GGML_OP_MUL_MAT_ID: return ggml_hrx_supports_mul_mat_id(ctx, op);
+        case GGML_OP_SOFT_MAX:  return ggml_hrx_supports_soft_max(ctx, op);
+        case GGML_OP_SUM_ROWS:  return ggml_hrx_supports_sum_rows(ctx, op);
+        case GGML_OP_ARGSORT:   return ggml_hrx_supports_argsort(ctx, op);
+        case GGML_OP_GET_ROWS:  return ggml_hrx_supports_get_rows(ctx, op);
         default:                return false;
     }
 }

@@ -1,0 +1,312 @@
+// Row operations for the mixture-of-experts router: SOFT_MAX (no mask), ARGSORT, SUM_ROWS and GET_ROWS (f32), all f32
+// unless noted. One workgroup of 256 work items takes one row (workgroup x, y, z = row indices 1, 2, 3).
+// Strides and spans are in elements.
+
+target.decl @ggml_wave32
+
+// motifs/math.loom
+func.decl @ggml_hrx_exp(%x: f32) -> (f32)
+
+func.def inline @ggml_hrx_rows_f32(%bits: index) -> (f32) {
+  %b = index.cast %bits : index to i32
+  %f = scalar.bitcast %b : i32 to f32
+  func.return %f : f32
+}
+
+func.def inline @ggml_hrx_rows_base(%i1: index, %i2: index, %i3: index, %s1: index, %s2: index, %s3: index) -> (index) {
+  %o1 = index.mul %i1, %s1 : index
+  %o2 = index.mul %i2, %s2 : index
+  %o3 = index.mul %i3, %s3 : index
+  %o12 = index.add %o1, %o2 : index
+  %o = index.add %o12, %o3 : index
+  func.return %o : index
+}
+
+// Element j of the row at base (0 past the span).
+func.def inline @ggml_hrx_rows_load(%src: buffer, %span: index, %base: index, %s0: index, %j: index, %fill: f32) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %oj = index.mul %j, %s0 : index
+  %i_raw = index.add %base, %oj : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %span : index
+  %v = scf.if %ok -> (f32) {
+    %view = buffer.view %src[%b0] : buffer -> view<[%span]xf32>
+    %x = view.load %view[%i] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    scf.yield %fill : f32
+  }
+  func.return %v : f32
+}
+
+func.def inline @ggml_hrx_rows_store(%dst: buffer, %span: index, %base: index, %j: index, %v: f32) {
+  %b0 = index.constant 0 : offset
+  %i_raw = index.add %base, %j : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %span : index
+  scf.if %ok {
+    %view = buffer.view %dst[%b0] : buffer -> view<[%span]xf32>
+    view.store %v, %view[%i] : f32, view<[%span]xf32>
+  }
+  func.return
+}
+
+// dst = softmax(scale * src) along dim 0. dst is contiguous along dim 0.
+kernel.def target(@ggml_wave32) export("ggml_soft_max_f32") @ggml_soft_max_f32(%ne1: index, %ne2: index, %ne3: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%ne1, %ne2, %ne3) workgroup_size(%wg, %one, %one) : index
+} launch(%ne0_in: index, %a0_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %scale_bits: index, %src: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %a0 = index.assume %a0_in [range(%a0_in, 0, 2147483647)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
+  %a3 = index.assume %a3_in [range(%a3_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %c256 = index.constant 256 : index
+  %zero = scalar.constant 0.0 : f32
+  %neg_big = scalar.constant -3.0e38 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %scale = func.call @ggml_hrx_rows_f32(%scale_bits) : (index) -> (f32)
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %i1 = kernel.workgroup.id<x> : index
+  %i2 = kernel.workgroup.id<y> : index
+  %i3 = kernel.workgroup.id<z> : index
+  %src_noalias, %dst_noalias = buffer.assume.noalias %src, %dst : buffer, buffer
+  %a_base = func.call @ggml_hrx_rows_base(%i1, %i2, %i3, %a1, %a2, %a3) : (index, index, index, index, index, index) -> (index)
+  %d_base = func.call @ggml_hrx_rows_base(%i1, %i2, %i3, %d1, %d2, %d3) : (index, index, index, index, index, index) -> (index)
+  %lmax = scf.for %j = [%t to %ne0 step %c256](%m = %neg_big : f32) -> (f32) {
+    %x = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %neg_big) : (buffer, index, index, index, index, f32) -> (f32)
+    %xs = scalar.mulf %x, %scale : f32
+    %m2 = scalar.maxnumf %m, %xs : f32
+    scf.yield %m2 : f32
+  }
+  %rmax = kernel.workgroup.reduce<maxnumf> %lmax : f32
+  %lsum = scf.for %j = [%t to %ne0 step %c256](%s = %zero : f32) -> (f32) {
+    %x = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %neg_big) : (buffer, index, index, index, index, f32) -> (f32)
+    %xs = scalar.mulf %x, %scale : f32
+    %xm = scalar.subf %xs, %rmax : f32
+    %e = func.call @ggml_hrx_exp(%xm) : (f32) -> (f32)
+    %s2 = scalar.addf %s, %e : f32
+    scf.yield %s2 : f32
+  }
+  %rsum = kernel.workgroup.reduce<addf> %lsum : f32
+  %inv = scalar.divf %one_f, %rsum : f32
+  scf.for %j = [%t to %ne0 step %c256] {
+    %x = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %neg_big) : (buffer, index, index, index, index, f32) -> (f32)
+    %xs = scalar.mulf %x, %scale : f32
+    %xm = scalar.subf %xs, %rmax : f32
+    %e = func.call @ggml_hrx_exp(%xm) : (f32) -> (f32)
+    %p = scalar.mulf %e, %inv : f32
+    func.call @ggml_hrx_rows_store(%dst_noalias, %d_span, %d_base, %j, %p) : (buffer, index, index, index, f32)
+  }
+  kernel.return
+}
+
+// dst[i1, i2, i3] = sum of src row (i1, i2, i3). dst element strides d1, d2, d3.
+kernel.def target(@ggml_wave32) export("ggml_sum_rows_f32") @ggml_sum_rows_f32(%ne1: index, %ne2: index, %ne3: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%ne1, %ne2, %ne3) workgroup_size(%wg, %one, %one) : index
+} launch(%ne0_in: index, %a0_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %src: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %a0 = index.assume %a0_in [range(%a0_in, 0, 2147483647)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
+  %a3 = index.assume %a3_in [range(%a3_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %zero = scalar.constant 0.0 : f32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %i1 = kernel.workgroup.id<x> : index
+  %i2 = kernel.workgroup.id<y> : index
+  %i3 = kernel.workgroup.id<z> : index
+  %src_noalias, %dst_noalias = buffer.assume.noalias %src, %dst : buffer, buffer
+  %a_base = func.call @ggml_hrx_rows_base(%i1, %i2, %i3, %a1, %a2, %a3) : (index, index, index, index, index, index) -> (index)
+  %d_base = func.call @ggml_hrx_rows_base(%i1, %i2, %i3, %d1, %d2, %d3) : (index, index, index, index, index, index) -> (index)
+  %lsum = scf.for %j = [%t to %ne0 step %c256](%s = %zero : f32) -> (f32) {
+    %x = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+    %s2 = scalar.addf %s, %x : f32
+    scf.yield %s2 : f32
+  }
+  %rsum = kernel.workgroup.reduce<addf> %lsum : f32
+  %lead = index.cmp eq, %t, %c0 : index
+  scf.if %lead {
+    func.call @ggml_hrx_rows_store(%dst_noalias, %d_span, %d_base, %c0, %rsum) : (buffer, index, index, index, f32)
+  }
+  kernel.return
+}
+
+// dst[j, i1, i2, i3] = index of the j-th value of src row (i1, i2, i3) in ascending (desc 0) or descending (desc 1)
+// order, i32. Bitonic sort of the row padded to n_pad (a power of 2, at most 1024) in workgroup memory.
+kernel.def target(@ggml_wave32) export("ggml_argsort_f32") @ggml_argsort_f32(%ne1: index, %ne2: index, %ne3: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%ne1, %ne2, %ne3) workgroup_size(%wg, %one, %one) : index
+} launch(%ne0_in: index, %n_pad_in: index, %log2_pad_in: index, %desc_in: index, %a0_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %src: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 1024)] : index
+  %n_pad = index.assume %n_pad_in [range(%n_pad_in, 1, 1024)] : index
+  %log2_pad = index.assume %log2_pad_in [range(%log2_pad_in, 0, 10)] : index
+  %desc_i = index.assume %desc_in [range(%desc_in, 0, 1)] : index
+  %a0 = index.assume %a0_in [range(%a0_in, 0, 2147483647)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
+  %a3 = index.assume %a3_in [range(%a3_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %b4096 = index.constant 4096 : offset
+  %big = scalar.constant 3.0e38 : f32
+  %neg_big = scalar.constant -3.0e38 : f32
+  %desc = index.cmp ne, %desc_i, %c0 : index
+  // Padding sorts after every value.
+  %pad = scf.select %desc, %neg_big, %big : f32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %i1 = kernel.workgroup.id<x> : index
+  %i2 = kernel.workgroup.id<y> : index
+  %i3 = kernel.workgroup.id<z> : index
+  %src_noalias, %dst_noalias = buffer.assume.noalias %src, %dst : buffer, buffer
+  %a_base = func.call @ggml_hrx_rows_base(%i1, %i2, %i3, %a1, %a2, %a3) : (index, index, index, index, index, index) -> (index)
+  %d_base = func.call @ggml_hrx_rows_base(%i1, %i2, %i3, %d1, %d2, %d3) : (index, index, index, index, index, index) -> (index)
+  %stage_bytes = index.constant 8192 : offset
+  %stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %keys = buffer.view %stage[%b0] : buffer -> view<1024xf32>
+  %vals = buffer.view %stage[%b4096] : buffer -> view<1024xi32>
+  scf.for %j = [%t to %n_pad step %c256] {
+    %ji = index.assume %j [range(%j, 0, 1023)] : index
+    %in = index.cmp ult, %j, %ne0 : index
+    %x = scf.if %in -> (f32) {
+      %v = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %pad) : (buffer, index, index, index, index, f32) -> (f32)
+      scf.yield %v : f32
+    } else {
+      scf.yield %pad : f32
+    }
+    %j32 = index.cast %j : index to i32
+    view.store %x, %keys[%ji] : f32, view<1024xf32>
+    view.store %j32, %vals[%ji] : i32, view<1024xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // Stage s sorts blocks of k = 2^(s + 1) with steps j = k / 2 .. 1.
+  %k_last = scf.for %s = [%c0 to %log2_pad step %c1](%k_half = %c1 : index) -> (index) {
+    %k = index.mul %k_half, %c2 : index
+    %s1 = index.add %s, %c1 : index
+    %j_last = scf.for %jj = [%c0 to %s1 step %c1](%j = %k_half : index) -> (index) {
+      scf.for %i = [%t to %n_pad step %c256] {
+        %ii = index.assume %i [range(%i, 0, 1023)] : index
+        %l = index.xori %i, %j : index
+        %later = index.cmp ugt, %l, %i : index
+        scf.if %later {
+          %li = index.assume %l [range(%l, 0, 1023)] : index
+          %ka = view.load %keys[%ii] : view<1024xf32> -> f32
+          %kb = view.load %keys[%li] : view<1024xf32> -> f32
+          // Blocks with bit k of i clear go in the final order, the others in the reverse order.
+          %blk = index.andi %i, %k : index
+          %fwd = index.cmp eq, %blk, %c0 : index
+          %up = scalar.xori %fwd, %desc : i1
+          %gt = scalar.cmpf ogt, %ka, %kb : f32
+          %lt = scalar.cmpf olt, %ka, %kb : f32
+          %swap = scf.select %up, %gt, %lt : i1
+          scf.if %swap {
+            %va = view.load %vals[%ii] : view<1024xi32> -> i32
+            %vb = view.load %vals[%li] : view<1024xi32> -> i32
+            view.store %kb, %keys[%ii] : f32, view<1024xf32>
+            view.store %ka, %keys[%li] : f32, view<1024xf32>
+            view.store %vb, %vals[%ii] : i32, view<1024xi32>
+            view.store %va, %vals[%li] : i32, view<1024xi32>
+          }
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %jr = index.assume %j [range(%j, 0, 1024)] : index
+      %j2 = index.div %jr, %c2 : index
+      scf.yield %j2 : index
+    }
+    scf.yield %k : index
+  }
+  %d_view = buffer.view %dst_noalias[%b0] : buffer -> view<[%d_span]xi32>
+  scf.for %j = [%t to %ne0 step %c256] {
+    %ji = index.assume %j [range(%j, 0, 1023)] : index
+    %v = view.load %vals[%ji] : view<1024xi32> -> i32
+    %oi_raw = index.add %d_base, %j : index
+    %oi = index.assume %oi_raw [range(%oi_raw, 0, 2147483646)] : index
+    %ok = index.cmp ult, %oi, %d_span : index
+    scf.if %ok {
+      view.store %v, %d_view[%oi] : i32, view<[%d_span]xi32>
+    }
+  }
+  kernel.return
+}
+
+// dst[j, i10, i11, i12] = src[j, ids[i10, i11, i12], i11, i12] (f32). Workgroup x, y, z = i10, i11, i12.
+kernel.def target(@ggml_wave32) export("ggml_get_rows_f32") @ggml_get_rows_f32(%n_ids0: index, %n_ids1: index, %n_ids2: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%n_ids0, %n_ids1, %n_ids2) workgroup_size(%wg, %one, %one) : index
+} launch(%ne0_in: index, %a0_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %r0_in: index, %r1_in: index, %r2_in: index, %r_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %n_rows_in: index, %src: buffer, %ids: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %a0 = index.assume %a0_in [range(%a0_in, 0, 2147483647)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
+  %a3 = index.assume %a3_in [range(%a3_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %r0 = index.assume %r0_in [range(%r0_in, 0, 2147483647)] : index
+  %r1 = index.assume %r1_in [range(%r1_in, 0, 2147483647)] : index
+  %r2 = index.assume %r2_in [range(%r2_in, 0, 2147483647)] : index
+  %r_span = index.assume %r_span_in [range(%r_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %zero_i = scalar.constant 0 : i32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %i10 = kernel.workgroup.id<x> : index
+  %i11 = kernel.workgroup.id<y> : index
+  %i12 = kernel.workgroup.id<z> : index
+  %src_noalias, %dst_noalias = buffer.assume.noalias %src, %dst : buffer, buffer
+  %ri_raw = func.call @ggml_hrx_rows_base(%i10, %i11, %i12, %r0, %r1, %r2) : (index, index, index, index, index, index) -> (index)
+  %ri = index.assume %ri_raw [range(%ri_raw, 0, 2147483646)] : index
+  %ri_ok = index.cmp ult, %ri, %r_span : index
+  %row_i = scf.if %ri_ok -> (i32) {
+    %rv = buffer.view %ids[%b0] : buffer -> view<[%r_span]xi32>
+    %r = view.load %rv[%ri] : view<[%r_span]xi32> -> i32
+    scf.yield %r : i32
+  } else {
+    scf.yield %zero_i : i32
+  }
+  %row_neg = scalar.cmpi slt, %row_i, %zero_i : i32
+  %row_safe = scf.select %row_neg, %zero_i, %row_i : i32
+  %row = index.cast %row_safe : i32 to index
+  %row_in = index.cmp ult, %row, %n_rows : index
+  %a_base = func.call @ggml_hrx_rows_base(%row, %i11, %i12, %a1, %a2, %a3) : (index, index, index, index, index, index) -> (index)
+  %d_base = func.call @ggml_hrx_rows_base(%i10, %i11, %i12, %d1, %d2, %d3) : (index, index, index, index, index, index) -> (index)
+  scf.for %j = [%t to %ne0 step %c256] {
+    %x = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+    %v = scf.select %row_in, %x, %zero : f32
+    func.call @ggml_hrx_rows_store(%dst_noalias, %d_span, %d_base, %j, %v) : (buffer, index, index, index, f32)
+  }
+  kernel.return
+}

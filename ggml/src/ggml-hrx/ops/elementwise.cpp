@@ -93,6 +93,9 @@ static int ggml_hrx_unary_code(const ggml_tensor * op) {
     if (op->op == GGML_OP_SCALE) {
         return 0;
     }
+    if (op->op == GGML_OP_CLAMP) {
+        return 4;
+    }
     if (op->op != GGML_OP_UNARY) {
         return -1;
     }
@@ -119,8 +122,10 @@ bool ggml_hrx_op_unary(ggml_backend_hrx_context * ctx, const ggml_tensor * node)
     int64_t as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
     ggml_hrx_ew_strides(a, as);
     ggml_hrx_ew_strides(node, ds);
-    const float s = node->op == GGML_OP_SCALE ? ggml_get_op_params_f32(node, 0) : 0.0f;
-    const float b = node->op == GGML_OP_SCALE ? ggml_get_op_params_f32(node, 1) : 0.0f;
+    // SCALE: x * p0 + p1. CLAMP: min(max(x, p0), p1).
+    const bool  params = node->op == GGML_OP_SCALE || node->op == GGML_OP_CLAMP;
+    const float s = params ? ggml_get_op_params_f32(node, 0) : 0.0f;
+    const float b = params ? ggml_get_op_params_f32(node, 1) : 0.0f;
 
     ggml_hrx_kernel_desc desc;
     desc.file   = "elementwise/unary.loom";
