@@ -1,0 +1,35 @@
+// Plain ggml block_q8_0: f16 scale, then 32 signed 8-bit codes. A block has 34 bytes and only 2-byte alignment.
+// Weight type 3 is Q8_0. Weight units are 16-bit halves.
+
+template.decl @ggml.f16.bits_f32(%bits: i16) -> (f32)
+
+template.decl @ggml.mem.half(%weight: buffer, %span: index, %index: index) -> (i16)
+
+template.decl @ggml.mem.half_word(%weight: buffer, %span: index, %index: index) -> (vector<1xi32>)
+
+template.decl @ggml.weight.block(%wtype: index) -> (index, index)
+
+template.def<@ggml.weight.block> device @ggml_q8_0_block_shape(%wtype: index) -> (index, index) where [eq(%wtype, 3)] {
+  %values = index.constant 32 : index
+  %units = index.constant 17 : index
+  template.return %values, %units : index, index
+}
+
+template.decl @ggml.weight.values4(%wtype: index, %weight: buffer, %w_span: index, %block_base: index, %j: index) -> (vector<4xf32>)
+
+// j is a multiple of 4 and below 32.
+template.def<@ggml.weight.values4> device @ggml_q8_0_values4(%wtype: index, %weight: buffer, %w_span: index, %block_base: index, %j: index) -> (vector<4xf32>) where [eq(%wtype, 3)] {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %d_bits = template.apply<@ggml.mem.half>(%weight, %w_span, %block_base) : (buffer, index, index) -> (i16)
+  %d = template.apply<@ggml.f16.bits_f32>(%d_bits) : (i16) -> (f32)
+  %q_half0 = index.div %j, %c2 : index
+  %q_half = index.add %q_half0, %c1 : index
+  %q_index = index.add %block_base, %q_half : index
+  %q_word = template.apply<@ggml.mem.half_word>(%weight, %w_span, %q_index) : (buffer, index, index) -> (vector<1xi32>)
+  %q_bytes = vector.bitcast %q_word : vector<1xi32> to vector<4xi8>
+  %q = vector.sitofp %q_bytes : vector<4xi8> to vector<4xf32>
+  %d4 = vector.splat %d : vector<4xf32>
+  %result = vector.mulf %q, %d4 : vector<4xf32>
+  template.return %result : vector<4xf32>
+}

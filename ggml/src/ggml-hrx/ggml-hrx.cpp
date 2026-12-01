@@ -577,8 +577,28 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_CONT:     return ggml_hrx_op_cpy(ctx, node);
         case GGML_OP_SET_ROWS: return ggml_hrx_op_set_rows(ctx, node);
         case GGML_OP_MUL_MAT:  return ggml_hrx_op_mul_mat(ctx, node);
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:      return ggml_hrx_op_binary(ctx, node);
+        case GGML_OP_SCALE:
+        case GGML_OP_UNARY:    return ggml_hrx_op_unary(ctx, node);
+        case GGML_OP_GLU:      return ggml_hrx_op_glu(ctx, node);
+        case GGML_OP_RMS_NORM: return ggml_hrx_op_rms_norm(ctx, node, nullptr);
+        case GGML_OP_ROPE:     return ggml_hrx_op_rope(ctx, node);
+        case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_op_flash_attn(ctx, node);
         default:               return false;
     }
+}
+
+// Returns the MUL node that the RMS_NORM at index i can write, or nullptr.
+static const ggml_tensor * ggml_hrx_fused_rms_norm_mul(const ggml_cgraph * cgraph, int i) {
+    static const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+    if (!ggml_can_fuse(cgraph, i, ops, 2)) {
+        return nullptr;
+    }
+    const ggml_tensor * mul = cgraph->nodes[i + 1];
+    return ggml_hrx_can_fuse_rms_norm_mul(cgraph->nodes[i], mul) ? mul : nullptr;
 }
 
 static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -597,7 +617,14 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
         if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (!ggml_hrx_compute_node(ctx, node)) {
+        const ggml_tensor * fused_mul = node->op == GGML_OP_RMS_NORM ? ggml_hrx_fused_rms_norm_mul(cgraph, i) : nullptr;
+        if (fused_mul != nullptr) {
+            if (!ggml_hrx_op_rms_norm(ctx, node, fused_mul)) {
+                GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
+                return GGML_STATUS_FAILED;
+            }
+            i++;
+        } else if (!ggml_hrx_compute_node(ctx, node)) {
             GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
             return GGML_STATUS_FAILED;
         }
@@ -708,6 +735,16 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_CONT:      return ggml_hrx_supports_cpy(ctx, op);
         case GGML_OP_SET_ROWS:  return ggml_hrx_supports_set_rows(ctx, op);
         case GGML_OP_MUL_MAT:   return ggml_hrx_supports_mul_mat(ctx, op);
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:       return ggml_hrx_supports_binary(ctx, op);
+        case GGML_OP_SCALE:
+        case GGML_OP_UNARY:     return ggml_hrx_supports_unary(ctx, op);
+        case GGML_OP_GLU:       return ggml_hrx_supports_glu(ctx, op);
+        case GGML_OP_RMS_NORM:  return ggml_hrx_supports_rms_norm(ctx, op);
+        case GGML_OP_ROPE:      return ggml_hrx_supports_rope(ctx, op);
+        case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_supports_flash_attn(ctx, op);
         default:                return false;
     }
 }

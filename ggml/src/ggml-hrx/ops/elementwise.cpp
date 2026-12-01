@@ -1,0 +1,295 @@
+#include "ggml-hrx-ops.h"
+
+#include <climits>
+#include <cmath>
+#include <cstring>
+#include <string>
+
+// Indices, strides and spans are 32-bit launch scalars.
+static bool ggml_hrx_ew_fits(const ggml_tensor * t) {
+    int64_t s[GGML_MAX_DIMS];
+    if (t->type != GGML_TYPE_F32 || !ggml_hrx_elem_strides(t, s)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (s[i] >= INT_MAX) {
+            return false;
+        }
+    }
+    return ggml_nelements(t) < INT_MAX && (int64_t) (ggml_nbytes(t) / sizeof(float)) < INT_MAX;
+}
+
+static int64_t ggml_hrx_ew_span(const ggml_tensor * t) {
+    return (int64_t) (ggml_nbytes(t) / sizeof(float));
+}
+
+// The kernels do not read the stride of a size-1 dim. Set it to 0 so that broadcast views stay in range.
+static void ggml_hrx_ew_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
+    ggml_hrx_elem_strides(t, s);
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] == 1) {
+            s[i] = 0;
+        }
+    }
+}
+
+static int64_t ggml_hrx_f32_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return (int64_t) u;
+}
+
+// ADD SUB MUL DIV
+
+static int ggml_hrx_binary_code(ggml_op op) {
+    switch (op) {
+        case GGML_OP_ADD: return 0;
+        case GGML_OP_SUB: return 1;
+        case GGML_OP_MUL: return 2;
+        case GGML_OP_DIV: return 3;
+        default:          return -1;
+    }
+}
+
+bool ggml_hrx_supports_binary(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    return ggml_hrx_binary_code(op->op) >= 0 && ggml_hrx_ew_fits(a) && ggml_hrx_ew_fits(b) && ggml_hrx_ew_fits(op) &&
+           ggml_are_same_shape(a, op) && ggml_can_repeat(b, a);
+}
+
+bool ggml_hrx_op_binary(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a = node->src[0];
+    const ggml_tensor * b = node->src[1];
+    const int64_t       n = ggml_nelements(node);
+    if (n == 0) {
+        return true;
+    }
+    int64_t as[GGML_MAX_DIMS], bs[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_ew_strides(a, as);
+    ggml_hrx_ew_strides(b, bs);
+    ggml_hrx_ew_strides(node, ds);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "elementwise/binary.loom";
+    desc.symbol = "ggml_binary_f32";
+    desc.config = { { "ggml.binary.op", std::to_string(ggml_hrx_binary_code(node->op)) } };
+    desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, node->ne[0], node->ne[1], node->ne[2],
+            as[0], as[1], as[2], as[3], ggml_hrx_ew_span(a),
+            b->ne[0], b->ne[1], b->ne[2], b->ne[3],
+            bs[0], bs[1], bs[2], bs[3], ggml_hrx_ew_span(b),
+            ds[0], ds[1], ds[2], ds[3], ggml_hrx_ew_span(node),
+        },
+        { a, b, node });
+}
+
+// SCALE and UNARY (TANH GELU SILU)
+
+static int ggml_hrx_unary_code(const ggml_tensor * op) {
+    if (op->op == GGML_OP_SCALE) {
+        return 0;
+    }
+    if (op->op != GGML_OP_UNARY) {
+        return -1;
+    }
+    switch (ggml_get_unary_op(op)) {
+        case GGML_UNARY_OP_TANH: return 1;
+        case GGML_UNARY_OP_GELU: return 2;
+        case GGML_UNARY_OP_SILU: return 3;
+        default:                 return -1;
+    }
+}
+
+bool ggml_hrx_supports_unary(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    return ggml_hrx_unary_code(op) >= 0 && ggml_hrx_ew_fits(op->src[0]) && ggml_hrx_ew_fits(op) &&
+           ggml_are_same_shape(op->src[0], op);
+}
+
+bool ggml_hrx_op_unary(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a = node->src[0];
+    const int64_t       n = ggml_nelements(node);
+    if (n == 0) {
+        return true;
+    }
+    int64_t as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_ew_strides(a, as);
+    ggml_hrx_ew_strides(node, ds);
+    const float s = node->op == GGML_OP_SCALE ? ggml_get_op_params_f32(node, 0) : 0.0f;
+    const float b = node->op == GGML_OP_SCALE ? ggml_get_op_params_f32(node, 1) : 0.0f;
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "elementwise/unary.loom";
+    desc.symbol = "ggml_unary_f32";
+    desc.libs   = { "motifs/math.loom" };
+    desc.config = { { "ggml.unary.op", std::to_string(ggml_hrx_unary_code(node)) } };
+    desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, node->ne[0], node->ne[1], node->ne[2],
+            as[0], as[1], as[2], as[3], ggml_hrx_ew_span(a),
+            ds[0], ds[1], ds[2], ds[3], ggml_hrx_ew_span(node),
+            ggml_hrx_f32_bits(s), ggml_hrx_f32_bits(b),
+        },
+        { a, node });
+}
+
+// GLU with separate gate and up tensors (GEGLU SWIGLU)
+
+static int ggml_hrx_glu_code(const ggml_tensor * op) {
+    switch (ggml_get_glu_op(op)) {
+        case GGML_GLU_OP_GEGLU:  return 0;
+        case GGML_GLU_OP_SWIGLU: return 1;
+        default:                 return -1;
+    }
+}
+
+bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    // The single-tensor form splits src0 in halves. Only the two-tensor form is supported.
+    return b != nullptr && ggml_hrx_glu_code(op) >= 0 && ggml_get_op_params_i32(op, 1) == 0 && ggml_hrx_ew_fits(a) &&
+           ggml_hrx_ew_fits(b) && ggml_hrx_ew_fits(op) && ggml_are_same_shape(a, op) && ggml_are_same_shape(b, op);
+}
+
+bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a = node->src[0];
+    const ggml_tensor * b = node->src[1];
+    const int64_t       n = ggml_nelements(node);
+    if (n == 0) {
+        return true;
+    }
+    int64_t as[GGML_MAX_DIMS], bs[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_ew_strides(a, as);
+    ggml_hrx_ew_strides(b, bs);
+    ggml_hrx_ew_strides(node, ds);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "elementwise/unary.loom";
+    desc.symbol = "ggml_glu_f32";
+    desc.libs   = { "motifs/math.loom" };
+    desc.config = { { "ggml.glu.op", std::to_string(ggml_hrx_glu_code(node)) } };
+    desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, node->ne[0], node->ne[1], node->ne[2],
+            as[0], as[1], as[2], as[3], ggml_hrx_ew_span(a),
+            bs[0], bs[1], bs[2], bs[3], ggml_hrx_ew_span(b),
+            ds[0], ds[1], ds[2], ds[3], ggml_hrx_ew_span(node),
+        },
+        { a, b, node });
+}
+
+// RMS_NORM, optionally fused with the MUL that follows it
+
+static bool ggml_hrx_rows_contiguous(const ggml_tensor * t) {
+    return t->nb[0] == sizeof(float);
+}
+
+bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    const ggml_tensor * a = op->src[0];
+    return ggml_hrx_ew_fits(a) && ggml_hrx_ew_fits(op) && ggml_are_same_shape(a, op) && ggml_hrx_rows_contiguous(a) &&
+           ggml_hrx_rows_contiguous(op) && ggml_nrows(op) < INT_MAX;
+}
+
+bool ggml_hrx_can_fuse_rms_norm_mul(const ggml_tensor * norm, const ggml_tensor * mul) {
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    return ggml_hrx_ew_fits(w) && ggml_hrx_ew_fits(mul) && ggml_hrx_rows_contiguous(w) && ggml_hrx_rows_contiguous(mul) &&
+           ggml_are_same_shape(mul, norm) && w->ne[0] == norm->ne[0] && ggml_can_repeat(w, norm);
+}
+
+bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * mul) {
+    const ggml_tensor * a   = node->src[0];
+    const ggml_tensor * dst = mul != nullptr ? mul : node;
+    const ggml_tensor * w   = mul == nullptr ? a : (mul->src[0] == node ? mul->src[1] : mul->src[0]);
+    if (ggml_nelements(node) == 0) {
+        return true;
+    }
+    int64_t as[GGML_MAX_DIMS], ws[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_ew_strides(a, as);
+    ggml_hrx_ew_strides(w, ws);
+    ggml_hrx_ew_strides(dst, ds);
+    const float eps = ggml_get_op_params_f32(node, 0);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "elementwise/norm.loom";
+    desc.symbol = "ggml_rms_norm_f32";
+    desc.config = { { "ggml.norm.fuse_mul", mul != nullptr ? "1" : "0" } };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(node) },
+        {
+            node->ne[0], node->ne[1], node->ne[2],
+            as[1], as[2], as[3], ggml_hrx_ew_span(a),
+            w->ne[1], w->ne[2], w->ne[3], ws[1], ws[2], ws[3], ggml_hrx_ew_span(w),
+            ds[1], ds[2], ds[3], ggml_hrx_ew_span(dst),
+            ggml_hrx_f32_bits(eps),
+        },
+        { a, w, dst });
+}
+
+// ROPE without YaRN
+
+bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    const ggml_tensor * a   = op->src[0];
+    const ggml_tensor * pos = op->src[1];
+    const ggml_tensor * ff  = op->src[2];
+    const int           n_dims = ggml_get_op_params_i32(op, 1);
+    const int           mode   = ggml_get_op_params_i32(op, 2);
+    const float         ext_factor = ggml_get_op_params_f32(op, 7);
+    if (mode != 0 && mode != GGML_ROPE_TYPE_NEOX) {
+        return false;
+    }
+    if (ext_factor != 0.0f || n_dims <= 0 || n_dims % 2 != 0 || n_dims > a->ne[0] || a->ne[0] % 2 != 0) {
+        return false;
+    }
+    if (pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) || pos->ne[0] != a->ne[2]) {
+        return false;
+    }
+    if (ff != nullptr && (ff->type != GGML_TYPE_F32 || !ggml_is_contiguous(ff) || ff->ne[0] < n_dims / 2)) {
+        return false;
+    }
+    return ggml_hrx_ew_fits(a) && ggml_hrx_ew_fits(op) && ggml_are_same_shape(a, op);
+}
+
+bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a   = node->src[0];
+    const ggml_tensor * pos = node->src[1];
+    const ggml_tensor * ff  = node->src[2];
+    const int64_t       n   = ggml_nelements(node) / 2;
+    if (n == 0) {
+        return true;
+    }
+    int64_t as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_ew_strides(a, as);
+    ggml_hrx_ew_strides(node, ds);
+    const int   n_dims      = ggml_get_op_params_i32(node, 1);
+    const int   mode        = ggml_get_op_params_i32(node, 2);
+    const float freq_base   = ggml_get_op_params_f32(node, 5);
+    const float freq_scale  = ggml_get_op_params_f32(node, 6);
+    const float attn_factor = ggml_get_op_params_f32(node, 8);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "elementwise/rope.loom";
+    desc.symbol = "ggml_rope_f32";
+    desc.libs   = { "motifs/math.loom" };
+    desc.config = {
+        { "ggml.rope.neox", mode == GGML_ROPE_TYPE_NEOX ? "1" : "0" },
+        { "ggml.rope.freq_factors", ff != nullptr ? "1" : "0" },
+    };
+    desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, node->ne[0] / 2, node->ne[1], node->ne[2], n_dims,
+            as[0], as[1], as[2], as[3], ggml_hrx_ew_span(a),
+            ds[0], ds[1], ds[2], ds[3], ggml_hrx_ew_span(node),
+            pos->ne[0], ff != nullptr ? ff->ne[0] : 1,
+            ggml_hrx_f32_bits((float) std::log((double) freq_base)), ggml_hrx_f32_bits(freq_scale), ggml_hrx_f32_bits(attn_factor),
+        },
+        { a, pos, ff != nullptr ? ff : a, node });
+}

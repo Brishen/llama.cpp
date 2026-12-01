@@ -1,0 +1,130 @@
+// f32 RMS norm over dim 0. One workgroup computes one row. Rows are contiguous. Strides are in elements.
+// With fuse_mul, the result is multiplied by w. w repeats along dims 1 to 3 (ggml broadcast rules).
+
+config.decl @ggml.norm.fuse_mul : %value: index where [range(%value, 0, 1)]
+
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%n_rows: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%ne0_in: index, %ne1_in: index, %ne2_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %wne1_in: index, %wne2_in: index, %wne3_in: index, %w1_in: index, %w2_in: index, %w3_in: index, %w_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %eps_bits: index, %src0: buffer, %weight: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
+  %a3 = index.assume %a3_in [range(%a3_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %wne1 = index.assume %wne1_in [range(%wne1_in, 1, 2147483647)] : index
+  %wne2 = index.assume %wne2_in [range(%wne2_in, 1, 2147483647)] : index
+  %wne3 = index.assume %wne3_in [range(%wne3_in, 1, 2147483647)] : index
+  %w1 = index.assume %w1_in [range(%w1_in, 0, 2147483647)] : index
+  %w2 = index.assume %w2_in [range(%w2_in, 0, 2147483647)] : index
+  %w3 = index.assume %w3_in [range(%w3_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %fuse = config.get @ggml.norm.fuse_mul : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %zero_off = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %row = kernel.workgroup.id<x> : index
+  %i1 = index.rem %row, %ne1 : index
+  %q1 = index.div %row, %ne1 : index
+  %i2 = index.rem %q1, %ne2 : index
+  %i3 = index.div %q1, %ne2 : index
+  %ao1 = index.mul %i1, %a1 : index
+  %ao2 = index.mul %i2, %a2 : index
+  %ao3 = index.mul %i3, %a3 : index
+  %ao12 = index.add %ao1, %ao2 : index
+  %a_base = index.add %ao12, %ao3 : index
+  %do1 = index.mul %i1, %d1 : index
+  %do2 = index.mul %i2, %d2 : index
+  %do3 = index.mul %i3, %d3 : index
+  %do12 = index.add %do1, %do2 : index
+  %d_base = index.add %do12, %do3 : index
+  %j1 = index.rem %i1, %wne1 : index
+  %j2 = index.rem %i2, %wne2 : index
+  %j3 = index.rem %i3, %wne3 : index
+  %wo1 = index.mul %j1, %w1 : index
+  %wo2 = index.mul %j2, %w2 : index
+  %wo3 = index.mul %j3, %w3 : index
+  %wo12 = index.add %wo1, %wo2 : index
+  %w_base = index.add %wo12, %wo3 : index
+  %a_end = index.add %a_base, %ne0 : index
+  %d_end = index.add %d_base, %ne0 : index
+  %w_end = index.add %w_base, %ne0 : index
+  %a_ok = index.cmp ule, %a_end, %a_span : index
+  %d_ok = index.cmp ule, %d_end, %d_span : index
+  %w_in = index.cmp ule, %w_end, %w_span : index
+  %no_fuse = index.cmp eq, %fuse, %c0 : index
+  %w_ok = scf.select %no_fuse, %no_fuse, %w_in : i1
+  %ad_ok = scf.select %a_ok, %d_ok, %a_ok : i1
+  %ok = scf.select %ad_ok, %w_ok, %ad_ok : i1
+  %a_view = buffer.view %src0[%zero_off] : buffer -> view<[%a_span]xf32>
+  %d_view = buffer.view %dst[%zero_off] : buffer -> view<[%d_span]xf32>
+  %w_view = buffer.view %weight[%zero_off] : buffer -> view<[%w_span]xf32>
+  %partial = scf.for %k = [%t to %ne0 step %c256](%acc = %zero : f32) -> (f32) {
+    %idx = index.add %a_base, %k : index
+    %off = index.assume %idx [range(%idx, 0, 2147483646)] : index
+    %in = index.cmp ult, %off, %a_span : index
+    %next = scf.if %in -> (f32) {
+      %x = view.load %a_view[%off] : view<[%a_span]xf32> -> f32
+      %v = scalar.fmaf %x, %x, %acc : f32
+      scf.yield %v : f32
+    } else {
+      scf.yield %acc : f32
+    }
+    scf.yield %next : f32
+  }
+  %sum = kernel.workgroup.reduce<addf> %partial : f32
+  %n_f = index.cast %ne0 : index to i32
+  %n_ff = scalar.sitofp %n_f : i32 to f32
+  %mean = scalar.divf %sum, %n_ff : f32
+  %eps_i = index.cast %eps_bits : index to i32
+  %eps = scalar.bitcast %eps_i : i32 to f32
+  %me = scalar.addf %mean, %eps : f32
+  %scale = scalar.rsqrtf %me : f32
+  scf.if %ok {
+    scf.for %k = [%t to %ne0 step %c256] {
+      %ai = index.add %a_base, %k : index
+      %di = index.add %d_base, %k : index
+      %wi = index.add %w_base, %k : index
+      %a_off = index.assume %ai [range(%ai, 0, 2147483646)] : index
+      %d_off = index.assume %di [range(%di, 0, 2147483646)] : index
+      %w_off = index.assume %wi [range(%wi, 0, 2147483646)] : index
+      %a_in = index.cmp ult, %a_off, %a_span : index
+      scf.if %a_in {
+        %d_in = index.cmp ult, %d_off, %d_span : index
+        scf.if %d_in {
+          %x = view.load %a_view[%a_off] : view<[%a_span]xf32> -> f32
+          %y = scalar.mulf %x, %scale : f32
+          %r = scf.if %no_fuse -> (f32) {
+            scf.yield %y : f32
+          } else {
+            %w_in2 = index.cmp ult, %w_off, %w_span : index
+            %wy = scf.if %w_in2 -> (f32) {
+              %wv = view.load %w_view[%w_off] : view<[%w_span]xf32> -> f32
+              %p = scalar.mulf %y, %wv : f32
+              scf.yield %p : f32
+            } else {
+              scf.yield %y : f32
+            }
+            scf.yield %wy : f32
+          }
+          view.store %r, %d_view[%d_off] : f32, view<[%d_span]xf32>
+        }
+      }
+    }
+  }
+  kernel.return
+}

@@ -1,0 +1,111 @@
+// f32 math helpers from exact arithmetic. The AMDGPU math policy has no exact f32 lowering for exp, tanh, sin or cos.
+
+// exp(x) = 2^k * exp(r), k = round(x / ln 2), r = x - k * ln 2 (two-part ln 2). exp(r) is a degree 7 Taylor
+// polynomial on |r| <= ln(2) / 2. x is clamped so that 2^k stays a normal number; the clamp gives 0 and inf at the ends.
+func.def inline @ggml_hrx_exp(%x: f32) -> (f32) {
+  %log2e = scalar.constant 1.4426950408889634 : f32
+  %ln2_hi = scalar.constant 0.693145751953125 : f32
+  %ln2_lo = scalar.constant 1.428606765330187e-06 : f32
+  %lo = scalar.constant -87.0 : f32
+  %hi = scalar.constant 88.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %p2 = scalar.constant 0.5 : f32
+  %p3 = scalar.constant 0.16666666666666666 : f32
+  %p4 = scalar.constant 0.041666666666666664 : f32
+  %p5 = scalar.constant 0.008333333333333333 : f32
+  %p6 = scalar.constant 0.001388888888888889 : f32
+  %p7 = scalar.constant 0.0001984126984126984 : f32
+  %bias = scalar.constant 127 : i32
+  %shift = scalar.constant 23 : i32
+  %zero = scalar.constant 0.0 : f32
+  %inf_bits = scalar.constant 2139095040 : i32
+  %inf = scalar.bitcast %inf_bits : i32 to f32
+  %xc0 = scalar.maxnumf %x, %lo : f32
+  %xc = scalar.minnumf %xc0, %hi : f32
+  %xk = scalar.mulf %xc, %log2e : f32
+  %k = scalar.roundevenf %xk : f32
+  %nk = scalar.negf %k : f32
+  %r0 = scalar.fmaf %nk, %ln2_hi, %xc : f32
+  %r = scalar.fmaf %nk, %ln2_lo, %r0 : f32
+  %q0 = scalar.fmaf %r, %p7, %p6 : f32
+  %q1 = scalar.fmaf %r, %q0, %p5 : f32
+  %q2 = scalar.fmaf %r, %q1, %p4 : f32
+  %q3 = scalar.fmaf %r, %q2, %p3 : f32
+  %q4 = scalar.fmaf %r, %q3, %p2 : f32
+  %q5 = scalar.fmaf %r, %q4, %one : f32
+  %er = scalar.fmaf %r, %q5, %one : f32
+  %ki = scalar.fptosi %k : f32 to i32
+  %eb = scalar.addi %ki, %bias : i32
+  %bits = scalar.shli %eb, %shift : i32
+  %scale = scalar.bitcast %bits : i32 to f32
+  %y = scalar.mulf %er, %scale : f32
+  %under = scalar.cmpf olt, %x, %lo : f32
+  %over = scalar.cmpf ogt, %x, %hi : f32
+  %y0 = scf.select %under, %zero, %y : f32
+  %y1 = scf.select %over, %inf, %y0 : f32
+  func.return %y1 : f32
+}
+
+// tanh(|x|) = 1 - 2 / (exp(2 |x|) + 1), with the sign of x.
+func.def inline @ggml_hrx_tanh(%x: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %two = scalar.constant 2.0 : f32
+  %ax = scalar.absf %x : f32
+  %ax2 = scalar.mulf %ax, %two : f32
+  %e = func.call @ggml_hrx_exp(%ax2) : (f32) -> (f32)
+  %den = scalar.addf %e, %one : f32
+  %q = scalar.divf %two, %den : f32
+  %t = scalar.subf %one, %q : f32
+  %r = scalar.copysignf %t, %x : f32
+  func.return %r : f32
+}
+
+// Reduces x to [-pi/4, pi/4] with a two-part pi/2 (Cody-Waite) and uses Taylor polynomials there.
+// Returns (cos(x), sin(x)).
+func.def inline @ggml_hrx_sincos(%x: f32) -> (f32, f32) {
+  %two_over_pi = scalar.constant 0.6366197723675814 : f32
+  %pio2_hi = scalar.constant 1.5707963705062866 : f32
+  %pio2_lo = scalar.constant -4.371139000186241e-08 : f32
+  %one = scalar.constant 1.0 : f32
+  %s3 = scalar.constant -0.16666666666666666 : f32
+  %s5 = scalar.constant 0.008333333333333333 : f32
+  %s7 = scalar.constant -0.0001984126984126984 : f32
+  %s9 = scalar.constant 2.7557319223985893e-06 : f32
+  %c2 = scalar.constant -0.5 : f32
+  %c4 = scalar.constant 0.041666666666666664 : f32
+  %c6 = scalar.constant -0.001388888888888889 : f32
+  %c8 = scalar.constant 2.48015873015873e-05 : f32
+  %i1 = scalar.constant 1 : i32
+  %i2 = scalar.constant 2 : i32
+  %i3 = scalar.constant 3 : i32
+  %xq = scalar.mulf %x, %two_over_pi : f32
+  %q = scalar.roundevenf %xq : f32
+  %nq = scalar.negf %q : f32
+  %r0 = scalar.fmaf %nq, %pio2_hi, %x : f32
+  %r = scalar.fmaf %nq, %pio2_lo, %r0 : f32
+  %r2 = scalar.mulf %r, %r : f32
+  %ps0 = scalar.fmaf %r2, %s9, %s7 : f32
+  %ps1 = scalar.fmaf %r2, %ps0, %s5 : f32
+  %ps2 = scalar.fmaf %r2, %ps1, %s3 : f32
+  %ps3 = scalar.mulf %r2, %ps2 : f32
+  %sin_r = scalar.fmaf %r, %ps3, %r : f32
+  %pc0 = scalar.fmaf %r2, %c8, %c6 : f32
+  %pc1 = scalar.fmaf %r2, %pc0, %c4 : f32
+  %pc2 = scalar.fmaf %r2, %pc1, %c2 : f32
+  %cos_r = scalar.fmaf %r2, %pc2, %one : f32
+  %qi = scalar.fptosi %q : f32 to i32
+  %k = scalar.andi %qi, %i3 : i32
+  %neg_sin = scalar.negf %sin_r : f32
+  %neg_cos = scalar.negf %cos_r : f32
+  %k1 = scalar.cmpi eq, %k, %i1 : i32
+  %k2 = scalar.cmpi eq, %k, %i2 : i32
+  %k3 = scalar.cmpi eq, %k, %i3 : i32
+  // k = 0: (c, s), 1: (-s, c), 2: (-c, -s), 3: (s, -c)
+  %cos_a = scf.select %k1, %neg_sin, %cos_r : f32
+  %cos_b = scf.select %k2, %neg_cos, %cos_a : f32
+  %cos_x = scf.select %k3, %sin_r, %cos_b : f32
+  %sin_a = scf.select %k1, %cos_r, %sin_r : f32
+  %sin_b = scf.select %k2, %neg_sin, %sin_a : f32
+  %sin_x = scf.select %k3, %neg_cos, %sin_b : f32
+  func.return %cos_x, %sin_x : f32, f32
+}

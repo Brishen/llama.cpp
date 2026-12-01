@@ -1,0 +1,112 @@
+// f32 binary ops with ggml broadcast rules: src1 repeats along each dim. Strides are in elements.
+
+// 0: add, 1: sub, 2: mul, 3: div.
+config.decl @ggml.binary.op : %value: index where [range(%value, 0, 3)]
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+func.def inline @ggml_hrx_bin_coords(%i: index, %ne0: index, %ne1: index, %ne2: index) -> (index, index, index, index) {
+  %i0 = index.rem %i, %ne0 : index
+  %q0 = index.div %i, %ne0 : index
+  %i1 = index.rem %q0, %ne1 : index
+  %q1 = index.div %q0, %ne1 : index
+  %i2 = index.rem %q1, %ne2 : index
+  %i3 = index.div %q1, %ne2 : index
+  func.return %i0, %i1, %i2, %i3 : index, index, index, index
+}
+
+func.def inline @ggml_hrx_bin_offset(%i0: index, %i1: index, %i2: index, %i3: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (index) {
+  %o0 = index.mul %i0, %s0 : index
+  %o1 = index.mul %i1, %s1 : index
+  %o2 = index.mul %i2, %s2 : index
+  %o3 = index.mul %i3, %s3 : index
+  %o01 = index.add %o0, %o1 : index
+  %o23 = index.add %o2, %o3 : index
+  %o = index.add %o01, %o23 : index
+  func.return %o : index
+}
+
+kernel.def target(@ggml_wave64) export("ggml_binary_f32") @ggml_binary_f32(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %ne0_in: index, %ne1_in: index, %ne2_in: index, %a0_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %bne0_in: index, %bne1_in: index, %bne2_in: index, %bne3_in: index, %b0_in: index, %b1_in: index, %b2_in: index, %b3_in: index, %b_span_in: index, %d0_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %src0: buffer, %src1: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483647)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %a0 = index.assume %a0_in [range(%a0_in, 0, 2147483647)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
+  %a3 = index.assume %a3_in [range(%a3_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %bne0 = index.assume %bne0_in [range(%bne0_in, 1, 2147483647)] : index
+  %bne1 = index.assume %bne1_in [range(%bne1_in, 1, 2147483647)] : index
+  %bne2 = index.assume %bne2_in [range(%bne2_in, 1, 2147483647)] : index
+  %bne3 = index.assume %bne3_in [range(%bne3_in, 1, 2147483647)] : index
+  %b0 = index.assume %b0_in [range(%b0_in, 0, 2147483647)] : index
+  %b1 = index.assume %b1_in [range(%b1_in, 0, 2147483647)] : index
+  %b2 = index.assume %b2_in [range(%b2_in, 0, 2147483647)] : index
+  %b3 = index.assume %b3_in [range(%b3_in, 0, 2147483647)] : index
+  %b_span = index.assume %b_span_in [range(%b_span_in, 1, 2147483647)] : index
+  %d0 = index.assume %d0_in [range(%d0_in, 0, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %op = config.get @ggml.binary.op : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i = index.add %base, %item : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %zero = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  scf.if %in_bounds {
+    %i0, %i1, %i2, %i3 = func.call @ggml_hrx_bin_coords(%i, %ne0, %ne1, %ne2) : (index, index, index, index) -> (index, index, index, index)
+    %j0 = index.rem %i0, %bne0 : index
+    %j1 = index.rem %i1, %bne1 : index
+    %j2 = index.rem %i2, %bne2 : index
+    %j3 = index.rem %i3, %bne3 : index
+    %a_idx = func.call @ggml_hrx_bin_offset(%i0, %i1, %i2, %i3, %a0, %a1, %a2, %a3) : (index, index, index, index, index, index, index, index) -> (index)
+    %b_idx = func.call @ggml_hrx_bin_offset(%j0, %j1, %j2, %j3, %b0, %b1, %b2, %b3) : (index, index, index, index, index, index, index, index) -> (index)
+    %d_idx = func.call @ggml_hrx_bin_offset(%i0, %i1, %i2, %i3, %d0, %d1, %d2, %d3) : (index, index, index, index, index, index, index, index) -> (index)
+    %a_off = index.assume %a_idx [range(%a_idx, 0, 2147483646)] : index
+    %b_off = index.assume %b_idx [range(%b_idx, 0, 2147483646)] : index
+    %d_off = index.assume %d_idx [range(%d_idx, 0, 2147483646)] : index
+    %a_ok = index.cmp ult, %a_off, %a_span : index
+    scf.if %a_ok {
+      %b_ok = index.cmp ult, %b_off, %b_span : index
+      scf.if %b_ok {
+        %d_ok = index.cmp ult, %d_off, %d_span : index
+        scf.if %d_ok {
+          %a_view = buffer.view %src0[%zero] : buffer -> view<[%a_span]xf32>
+          %b_view = buffer.view %src1[%zero] : buffer -> view<[%b_span]xf32>
+          %d_view = buffer.view %dst[%zero] : buffer -> view<[%d_span]xf32>
+          %x = view.load %a_view[%a_off] : view<[%a_span]xf32> -> f32
+          %y = view.load %b_view[%b_off] : view<[%b_span]xf32> -> f32
+          %c3 = index.constant 3 : index
+          %v_add = scalar.addf %x, %y : f32
+          %v_sub = scalar.subf %x, %y : f32
+          %v_mul = scalar.mulf %x, %y : f32
+          %v_div = scalar.divf %x, %y : f32
+          %is_sub = index.cmp eq, %op, %c1 : index
+          %is_mul = index.cmp eq, %op, %c2 : index
+          %is_div = index.cmp eq, %op, %c3 : index
+          %r0 = scf.select %is_sub, %v_sub, %v_add : f32
+          %r1 = scf.select %is_mul, %v_mul, %r0 : f32
+          %r = scf.select %is_div, %v_div, %r1 : f32
+          view.store %r, %d_view[%d_off] : f32, view<[%d_span]xf32>
+        }
+      }
+    }
+  }
+  kernel.return
+}

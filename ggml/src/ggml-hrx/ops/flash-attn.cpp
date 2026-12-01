@@ -1,0 +1,113 @@
+#include "ggml-hrx-ops.h"
+
+#include <climits>
+#include <cstring>
+#include <string>
+
+static int64_t ggml_hrx_fa_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return (int64_t) u;
+}
+
+static bool ggml_hrx_fa_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
+    if (!ggml_hrx_elem_strides(t, s) || s[0] != 1) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (s[i] >= INT_MAX) {
+            return false;
+        }
+    }
+    return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type)) < INT_MAX;
+}
+
+static int64_t ggml_hrx_fa_span(const ggml_tensor * t) {
+    return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
+}
+
+bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    const ggml_tensor * q    = op->src[0];
+    const ggml_tensor * k    = op->src[1];
+    const ggml_tensor * v    = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    if (op->src[4] != nullptr) {
+        return false; // sinks
+    }
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t d = q->ne[0];
+    if ((d != 256 && d != 512) || k->ne[0] != d || v->ne[0] != d || op->ne[0] != d) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(op, 1) != 0.0f) {
+        return false; // max_bias (ALiBi)
+    }
+    if (k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || q->ne[2] % k->ne[2] != 0 || k->ne[3] != q->ne[3] ||
+        v->ne[3] != q->ne[3]) {
+        return false;
+    }
+    if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+                            mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1])) {
+        return false;
+    }
+    int64_t s[GGML_MAX_DIMS];
+    if (!ggml_hrx_fa_strides(q, s) || !ggml_hrx_fa_strides(k, s) || !ggml_hrx_fa_strides(v, s) ||
+        !ggml_hrx_fa_strides(op, s) || (mask != nullptr && !ggml_hrx_fa_strides(mask, s))) {
+        return false;
+    }
+    const int64_t max_yz = dev->arch->max_workgroups_yz;
+    return q->ne[1] < INT_MAX && q->ne[2] <= max_yz && q->ne[3] <= max_yz;
+}
+
+bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * q    = node->src[0];
+    const ggml_tensor * k    = node->src[1];
+    const ggml_tensor * v    = node->src[2];
+    const ggml_tensor * mask = node->src[3];
+    if (ggml_is_empty(node)) {
+        return true;
+    }
+    int64_t qs[GGML_MAX_DIMS], ks[GGML_MAX_DIMS], vs[GGML_MAX_DIMS], ms[GGML_MAX_DIMS] = { 0 }, os[GGML_MAX_DIMS];
+    ggml_hrx_fa_strides(q, qs);
+    ggml_hrx_fa_strides(k, ks);
+    ggml_hrx_fa_strides(v, vs);
+    ggml_hrx_fa_strides(node, os);
+    if (mask != nullptr) {
+        ggml_hrx_fa_strides(mask, ms);
+    }
+    const float scale   = ggml_get_op_params_f32(node, 0);
+    const float softcap = ggml_get_op_params_f32(node, 2);
+    // ggml applies the soft cap as softcap * tanh(scale * qk / softcap). The kernel takes scale * qk as input.
+    const float kernel_scale = scale;
+
+    // Few query rows: the subgroups of a workgroup split the KV positions of one row.
+    // Many query rows: each subgroup takes one row, and the 8 rows of a workgroup share the K and V reads.
+    static constexpr int64_t rows_min = 8;
+    const bool           rows     = q->ne[1] >= rows_min;
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = rows ? "attention/flash_attn_rows.loom" : "attention/flash_attn.loom";
+    desc.symbol = rows ? "ggml_flash_attn_rows_f16" : "ggml_flash_attn_f16";
+    desc.libs   = { "motifs/math.loom" };
+    desc.config = {
+        { "ggml.fa.n_pass", q->ne[0] == 512 ? "2" : "1" },
+        { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
+        { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
+    };
+    std::vector<int64_t> scalars = {
+        q->ne[0], k->ne[1], q->ne[2] / k->ne[2],
+        qs[1], qs[2], qs[3], ggml_hrx_fa_span(q),
+        ks[1], ks[2], ks[3], ggml_hrx_fa_span(k),
+        vs[1], vs[2], vs[3], ggml_hrx_fa_span(v),
+        ms[1], mask != nullptr ? ggml_hrx_fa_span(mask) : 1,
+        os[1], os[2], os[3], ggml_hrx_fa_span(node),
+        ggml_hrx_fa_bits(kernel_scale), ggml_hrx_fa_bits(softcap != 0.0f ? softcap : 1.0f),
+    };
+    if (rows) {
+        scalars.push_back(q->ne[1]);
+    }
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { q->ne[1], q->ne[2], q->ne[3] }, scalars,
+                             { q, k, v, mask != nullptr ? mask : k, node });
+}
