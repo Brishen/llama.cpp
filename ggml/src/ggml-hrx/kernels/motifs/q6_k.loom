@@ -105,3 +105,113 @@ template.def<@ggml.weight.values4> device @ggml_q6_k_values4(%wtype: index, %wei
   %result = vector.mulf %q_c, %dsc4 : vector<4xf32>
   template.return %result : vector<4xf32>
 }
+
+// 8 dequantized values at value k (a multiple of 8) of the row at row_base (halves), or zeros.
+func.def inline @ggml_hrx_q6_k_wmma8(%weight: buffer, %row_base: index, %valid: i1, %k: index) -> (vector<8xf16>) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c105 = index.constant 105 : index
+  %c128 = index.constant 128 : index
+  %c192 = index.constant 192 : index
+  %c256 = index.constant 256 : index
+  %b1 = index.constant 1 : offset
+  %b2 = index.constant 2 : offset
+  %b208 = index.constant 208 : offset
+  %low4 = vector.splati 252645135 : vector<2xi32>
+  %low2 = vector.splati 50529027 : vector<2xi32>
+  %four = vector.splati 4 : vector<2xi32>
+  %minus_32 = vector.splatf -32.0 : vector<8xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %v = scf.if %valid -> (vector<8xf32>) {
+    %sb = index.div %k, %c256 : index
+    %w = index.rem %k, %c256 : index
+    %n = index.div %w, %c128 : index
+    %r = index.rem %w, %c128 : index
+    %qd = index.div %r, %c32 : index
+    %l = index.rem %r, %c32 : index
+    %qd_odd = index.rem %qd, %c2 : index
+    %qd_high = index.div %qd, %c2 : index
+    %sb_units = index.mul %sb, %c105 : index
+    %base = index.add %row_base, %sb_units : index
+    %block_byte = index.scale %base, %b2 : index, offset -> offset
+    %ql_n = index.mul %n, %c64 : index
+    %ql_q = index.mul %qd_odd, %c32 : index
+    %ql_a = index.add %ql_n, %ql_q : index
+    %ql_rel = index.add %ql_a, %l : index
+    %qh_n = index.mul %n, %c32 : index
+    %qh_a = index.add %qh_n, %c128 : index
+    %qh_rel = index.add %qh_a, %l : index
+    %sc_n = index.mul %n, %c4 : index
+    %sc_n2 = index.mul %sc_n, %c2 : index
+    %sc_q = index.mul %qd, %c2 : index
+    %sc_lh = index.div %l, %c16 : index
+    %sc_a = index.add %sc_n2, %sc_q : index
+    %sc_b = index.add %sc_a, %sc_lh : index
+    %sc_rel = index.add %sc_b, %c192 : index
+    %ql_off = index.scale %ql_rel, %b1 : index, offset -> offset
+    %qh_off = index.scale %qh_rel, %b1 : index, offset -> offset
+    %sc_off = index.scale %sc_rel, %b1 : index, offset -> offset
+    %ql_byte = index.add %block_byte, %ql_off : offset
+    %qh_byte = index.add %block_byte, %qh_off : offset
+    %sc_byte = index.add %block_byte, %sc_off : offset
+    %d_byte = index.add %block_byte, %b208 : offset
+    %ql_view = buffer.view %weight[%ql_byte] : buffer -> view<4xi16>
+    %qh_view = buffer.view %weight[%qh_byte] : buffer -> view<4xi16>
+    %sc_view = buffer.view %weight[%sc_byte] : buffer -> view<1xi8>
+    %d_view = buffer.view %weight[%d_byte] : buffer -> view<1xf16>
+    %ql16 = vector.load %ql_view[%c0] : view<4xi16> -> vector<4xi16>
+    %qh16 = vector.load %qh_view[%c0] : view<4xi16> -> vector<4xi16>
+    %sc8 = view.load %sc_view[%c0] : view<1xi8> -> i8
+    %dh = view.load %d_view[%c0] : view<1xf16> -> f16
+    %ql = vector.bitcast %ql16 : vector<4xi16> to vector<2xi32>
+    %qh = vector.bitcast %qh16 : vector<4xi16> to vector<2xi32>
+    %sh4_i = index.mul %qd_high, %c4 : index
+    %sh4_s = index.cast %sh4_i : index to i32
+    %sh4 = vector.splat %sh4_s : vector<2xi32>
+    %sh2_i = index.mul %qd, %c2 : index
+    %sh2_s = index.cast %sh2_i : index to i32
+    %sh2 = vector.splat %sh2_s : vector<2xi32>
+    %ql_s = vector.shrui %ql, %sh4 : vector<2xi32>
+    %ql_m = vector.andi %ql_s, %low4 : vector<2xi32>
+    %qh_s = vector.shrui %qh, %sh2 : vector<2xi32>
+    %qh_m = vector.andi %qh_s, %low2 : vector<2xi32>
+    %qh_u = vector.shli %qh_m, %four : vector<2xi32>
+    %q = vector.ori %ql_m, %qh_u : vector<2xi32>
+    %qb = vector.bitcast %q : vector<2xi32> to vector<8xi8>
+    %qf = vector.uitofp %qb : vector<8xi8> to vector<8xf32>
+    %qc = vector.addf %qf, %minus_32 : vector<8xf32>
+    %sc = scalar.sitofp %sc8 : i8 to f32
+    %d = scalar.extf %dh : f16 to f32
+    %dsc = scalar.mulf %d, %sc : f32
+    %dsc8 = vector.splat %dsc : vector<8xf32>
+    %res = vector.mulf %qc, %dsc8 : vector<8xf32>
+    scf.yield %res : vector<8xf32>
+  } else {
+    scf.yield %zero8 : vector<8xf32>
+  }
+  %h = vector.fptrunc %v : vector<8xf32> to vector<8xf16>
+  func.return %h : vector<8xf16>
+}
+
+template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
+
+// Values k + 8 part .. + 7 and k + 32 + 8 part .. + 7 (see motifs/q4_0.loom). Values past K are zeros.
+template.def<@ggml.weight.wmma16> device @ggml_q6_k_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 4)] {
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %false = scalar.constant false : i1
+  %p8 = index.mul %part, %c8 : index
+  %k0 = index.add %k, %p8 : index
+  %k1 = index.add %k0, %c32 : index
+  %in0 = index.cmp ult, %k0, %k_size : index
+  %in1 = index.cmp ult, %k1, %k_size : index
+  %v0 = scf.select %row_valid, %in0, %false : i1
+  %v1 = scf.select %row_valid, %in1, %false : i1
+  %low = func.call @ggml_hrx_q6_k_wmma8(%weight, %row_base, %v0, %k0) : (buffer, index, i1, index) -> (vector<8xf16>)
+  %high = func.call @ggml_hrx_q6_k_wmma8(%weight, %row_base, %v1, %k1) : (buffer, index, i1, index) -> (vector<8xf16>)
+  template.return %low, %high : vector<8xf16>, vector<8xf16>
+}
