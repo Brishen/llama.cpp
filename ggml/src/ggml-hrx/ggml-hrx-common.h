@@ -89,6 +89,10 @@ struct ggml_backend_hrx_context {
     size_t                     readback_used   = 0;
     bool                       readback_failed = false;
     std::vector<readback_copy> readback_copies;
+
+    // Device memory for the intermediate values of one op (ggml_hrx_scratch).
+    hrx_buffer_t scratch      = nullptr;
+    size_t       scratch_size = 0;
 };
 
 // Logs a failed status and returns false. It frees the status.
@@ -106,6 +110,21 @@ bool ggml_hrx_dispatch(ggml_backend_hrx_context *         ctx,
                        const std::vector<int64_t> &       workload,
                        const std::vector<int64_t> &       scalars,
                        const std::vector<const ggml_tensor *> & buffers);
+
+// ggml_hrx_dispatch with buffer ranges instead of tensors.
+bool ggml_hrx_dispatch_refs(ggml_backend_hrx_context *            ctx,
+                            ggml_hrx_kernel *                     kernel,
+                            const std::vector<int64_t> &          workload,
+                            const std::vector<int64_t> &          scalars,
+                            const std::vector<hrx_buffer_ref_t> & refs);
+
+// The buffer range of a tensor in an HRX buffer, with the view offset. Returns false if the tensor is not in one.
+bool ggml_hrx_tensor_ref(const ggml_tensor * t, hrx_buffer_ref_t * ref);
+
+// Device memory for the intermediate values of one op, at least size bytes. Each backend context has one scratch
+// buffer: the stream runs the dispatches in order, so an op can reuse it after the ops before it. Growing the buffer
+// waits for the stream. Returns nullptr on failure.
+hrx_buffer_t ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size);
 
 inline bool ggml_hrx_elem_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
     const size_t ts = ggml_type_size(t->type);

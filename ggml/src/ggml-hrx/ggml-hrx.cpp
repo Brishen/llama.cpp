@@ -334,11 +334,59 @@ ggml_hrx_kernel * ggml_hrx_get_kernel(ggml_hrx_device_context * dev, const ggml_
 
 bool ggml_hrx_dispatch(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel, const std::vector<int64_t> & workload,
                        const std::vector<int64_t> & scalars, const std::vector<const ggml_tensor *> & buffers) {
+    std::vector<hrx_buffer_ref_t> refs(buffers.size());
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        if (!ggml_hrx_tensor_ref(buffers[i], &refs[i])) {
+            GGML_LOG_ERROR("%s: tensor %s is not in an HRX buffer\n", __func__, buffers[i] != nullptr ? buffers[i]->name : "(null)");
+            return false;
+        }
+    }
+    return ggml_hrx_dispatch_refs(ctx, kernel, workload, scalars, refs);
+}
+
+bool ggml_hrx_tensor_ref(const ggml_tensor * t, hrx_buffer_ref_t * ref) {
+    if (t == nullptr || !ggml_hrx_tensor_on_device(t)) {
+        return false;
+    }
+    auto * bctx = (ggml_hrx_buffer_context *) ggml_hrx_tensor_buffer(t)->context;
+    *ref = { bctx->buffer, ggml_hrx_tensor_offset(t), ggml_nbytes(t) };
+    return true;
+}
+
+hrx_buffer_t ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size) {
+    if (size <= ctx->scratch_size) {
+        return ctx->scratch;
+    }
+    // Dispatches in flight can still use the old buffer.
+    if (ctx->scratch != nullptr) {
+        if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream))) {
+            return nullptr;
+        }
+        hrx_buffer_release(ctx->scratch);
+        ctx->scratch      = nullptr;
+        ctx->scratch_size = 0;
+    }
+    size = std::max(size, (size_t) 1 << 20);
+    const hrx_buffer_params_t params = {
+        HRX_MEMORY_TYPE_DEVICE_LOCAL,
+        HRX_MEMORY_ACCESS_ALL,
+        HRX_BUFFER_USAGE_DEFAULT,
+    };
+    if (!GGML_HRX_CHECK(hrx_allocator_allocate_buffer(hrx_device_allocator(ctx->device->device), params, size, &ctx->scratch))) {
+        ctx->scratch = nullptr;
+        return nullptr;
+    }
+    ctx->scratch_size = size;
+    return ctx->scratch;
+}
+
+bool ggml_hrx_dispatch_refs(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel, const std::vector<int64_t> & workload,
+                            const std::vector<int64_t> & scalars, const std::vector<hrx_buffer_ref_t> & refs) {
     if (kernel == nullptr) {
         return false;
     }
-    if (scalars.size() != kernel->n_scalars || buffers.size() != kernel->export_info.binding_count) {
-        GGML_LOG_ERROR("%s: argument count mismatch: %zu scalars, %zu buffers\n", __func__, scalars.size(), buffers.size());
+    if (scalars.size() != kernel->n_scalars || refs.size() != kernel->export_info.binding_count) {
+        GGML_LOG_ERROR("%s: argument count mismatch: %zu scalars, %zu buffers\n", __func__, scalars.size(), refs.size());
         return false;
     }
 
@@ -366,17 +414,6 @@ bool ggml_hrx_dispatch(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel,
             const uint64_t v = (uint64_t) value;
             std::memcpy(constants.data() + i * 8, &v, 8);
         }
-    }
-
-    std::vector<hrx_buffer_ref_t> refs;
-    refs.reserve(buffers.size());
-    for (const ggml_tensor * t : buffers) {
-        if (t == nullptr || !ggml_hrx_tensor_on_device(t)) {
-            GGML_LOG_ERROR("%s: tensor %s is not in an HRX buffer\n", __func__, t != nullptr ? t->name : "(null)");
-            return false;
-        }
-        auto * bctx = (ggml_hrx_buffer_context *) ggml_hrx_tensor_buffer(t)->context;
-        refs.push_back({ bctx->buffer, ggml_hrx_tensor_offset(t), ggml_nbytes(t) });
     }
 
     const hrx_dispatch_config_t config = {
@@ -454,6 +491,9 @@ static void ggml_backend_hrx_free(ggml_backend_t backend) {
     GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream));
     hrx_stream_release(ctx->stream);
     ggml_hrx_readback_release(ctx);
+    if (ctx->scratch != nullptr) {
+        hrx_buffer_release(ctx->scratch);
+    }
     delete ctx;
     delete backend;
 }

@@ -115,6 +115,39 @@ func.def inline @ggml_hrx_mm_wmma_input8(%input: buffer, %x_span: index, %col_ba
   func.return %values_f16 : vector<8xf16>
 }
 
+// 8 input values k .. k + 7 of column col_base as f16. xf16 0: f32 input (ggml_hrx_mm_wmma_input8). xf16 1: the f16
+// copy of matmul/x_f16.loom, whose rows end with zeros up to a multiple of 64 past K: no K bounds check.
+template.decl @ggml.mm.input8(%xf16: index, %input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index) -> (vector<8xf16>)
+
+template.def<@ggml.mm.input8> device @ggml_hrx_mm_input8_f32(%xf16: index, %input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index) -> (vector<8xf16>) where [eq(%xf16, 0)] {
+  %v = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  template.return %v : vector<8xf16>
+}
+
+template.def<@ggml.mm.input8> device @ggml_hrx_mm_input8_f16(%xf16: index, %input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index) -> (vector<8xf16>) where [eq(%xf16, 1)] {
+  %c0_offset = index.constant 0 : offset
+  %zero8 = vector.splatf 0.0 : vector<8xf16>
+  %input_view = buffer.view %input[%c0_offset] : buffer -> view<[%x_span]xf16>
+  %values = scf.if %col_valid -> (vector<8xf16>) {
+    %index0 = index.add %col_base, %k : index
+    %index = index.assume %index0 [range(%index0, 0, 2147483646)] : index
+    %c7 = index.constant 7 : index
+    %last0 = index.add %index, %c7 : index
+    %last = index.assume %last0 [range(%last0, 0, 2147483646)] : index
+    %in_span = index.cmp ult, %last, %x_span : index
+    %v = scf.if %in_span -> (vector<8xf16>) {
+      %loaded = vector.load %input_view[%index] : view<[%x_span]xf16> -> vector<8xf16>
+      scf.yield %loaded : vector<8xf16>
+    } else {
+      scf.yield %zero8 : vector<8xf16>
+    }
+    scf.yield %v : vector<8xf16>
+  } else {
+    scf.yield %zero8 : vector<8xf16>
+  }
+  template.return %values : vector<8xf16>
+}
+
 func.def inline @ggml_hrx_mm_wmma_stage_input64(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index, %x_stage: buffer) {
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index

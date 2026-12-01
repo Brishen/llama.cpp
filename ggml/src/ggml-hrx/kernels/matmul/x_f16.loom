@@ -1,0 +1,82 @@
+// Copies the f32 input of a matrix-op matmul to f16 rows of x16_stride values: row (batch * n_cols + col) holds
+// input column col of batch, followed by zeros. The caller makes sure that K and x16_stride are multiples of 8 and
+// that x_s0 is 1.
+// mul_mat_wmma128.loom and mul_mat_wmma256.loom read the copy with x16_stride = K rounded up to 64, plus 64: a row
+// stride of K x 4 bytes that is a multiple of 4096 (gemma-4-31B: K = 8192, 16384, 21504) puts the columns that a
+// workgroup loads together in the same cache sets.
+
+target.decl @ggml_wave32
+
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_x_f16") @ggml_mul_mat_x_f16(%n_k8: index, %n_cols: index, %n_batch: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  %c255 = index.constant 255 : index
+  %k8_round = index.add %n_k8, %c255 : index
+  %groups = index.div %k8_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %n_cols, %n_batch) workgroup_size(%wg_size, %one, %one) : index
+} launch(%k_size_in: index, %x16_stride_in: index, %n_cols_in: index, %ne12_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %o_span_in: index, %input: buffer, %out: buffer) {
+  %k_size = index.assume %k_size_in [range(%k_size_in, 1, 2147483647)] : index
+  %x16_stride = index.assume %x16_stride_in [range(%x16_stride_in, 8, 2147483647)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
+  %ne12 = index.assume %ne12_in [range(%ne12_in, 1, 2147483647)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483647)] : index
+  %x_s2 = index.assume %x_s2_in [range(%x_s2_in, 0, 2147483647)] : index
+  %x_s3 = index.assume %x_s3_in [range(%x_s3_in, 0, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 1, 2147483647)] : index
+  %o_span = index.assume %o_span_in [range(%o_span_in, 1, 2147483647)] : index
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %group = kernel.workgroup.id<x> : index
+  %col = kernel.workgroup.id<y> : index
+  %batch = kernel.workgroup.id<z> : index
+  %group_base = index.mul %group, %c256 : index
+  %j = index.add %group_base, %t : index
+  %k = index.mul %j, %c8 : index
+  %in_row = index.cmp ult, %k, %x16_stride : index
+  scf.if %in_row {
+    %i12 = index.rem %batch, %ne12 : index
+    %i13 = index.div %batch, %ne12 : index
+    %x2 = index.mul %i12, %x_s2 : index
+    %x3 = index.mul %i13, %x_s3 : index
+    %xc = index.mul %col, %x_s1 : index
+    %x23 = index.add %x2, %x3 : index
+    %x_base = index.add %x23, %xc : index
+    %c7 = index.constant 7 : index
+    %in_k = index.cmp ult, %k, %k_size : index
+    %zero8 = vector.splatf 0.0 : vector<8xf32>
+    %input_view = buffer.view %input[%b0] : buffer -> view<[%x_span]xf32>
+    %values = scf.if %in_k -> (vector<8xf32>) {
+      %src0 = index.add %x_base, %k : index
+      %src = index.assume %src0 [range(%src0, 0, 2147483646)] : index
+      %src_last0 = index.add %src, %c7 : index
+      %src_last = index.assume %src_last0 [range(%src_last0, 0, 2147483646)] : index
+      %src_in = index.cmp ult, %src_last, %x_span : index
+      %v = scf.if %src_in -> (vector<8xf32>) {
+        %loaded = vector.load %input_view[%src] : view<[%x_span]xf32> -> vector<8xf32>
+        scf.yield %loaded : vector<8xf32>
+      } else {
+        scf.yield %zero8 : vector<8xf32>
+      }
+      scf.yield %v : vector<8xf32>
+    } else {
+      scf.yield %zero8 : vector<8xf32>
+    }
+    %values_f16 = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
+    %row0 = index.mul %batch, %n_cols : index
+    %row = index.add %row0, %col : index
+    %dst_row = index.mul %row, %x16_stride : index
+    %dst0 = index.add %dst_row, %k : index
+    %dst = index.assume %dst0 [range(%dst0, 0, 2147483646)] : index
+    %dst_last0 = index.add %dst, %c7 : index
+    %dst_last = index.assume %dst_last0 [range(%dst_last0, 0, 2147483646)] : index
+    %dst_in = index.cmp ult, %dst_last, %o_span : index
+    scf.if %dst_in {
+      %out_view = buffer.view %out[%b0] : buffer -> view<[%o_span]xf16>
+      vector.store %values_f16, %out_view[%dst] : vector<8xf16>, view<[%o_span]xf16>
+    }
+  }
+  kernel.return
+}

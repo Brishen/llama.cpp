@@ -163,14 +163,24 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // gfx11: 128 x 128 workgroup tiles (matmul/mul_mat_wmma128.loom). With fewer than 4096 rows they give too few
     // workgroups (gemma-4-31B: 2048 rows x 512 columns 0.60 ms against 0.56 ms with 128 x 64 tiles).
     const bool wmma128 = wmma && w->ne[1] >= 4096 && ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11;
-    desc.file   = vec1 ? "matmul/mul_mat_vec1.loom" : q8x ? "matmul/mul_mat_vec_q8x.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
-    desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8x ? "ggml_mul_mat_vec_q8x" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
+    // 128 x 256 tiles (matmul/mul_mat_wmma256.loom) halve the dequantization per product, which pays off for the K
+    // quants. Q4_0 dequantization is cheap: with K >= 8192 the extra workgroups of 128 x 128 tiles are faster
+    // (gemma-4-31B, 512 columns: Q4_K/Q6_K ffn_gate 1.3-2.1x faster, Q4_0 K = 5376 1.0-1.25x, Q4_0 K >= 8192 0.86-0.95x).
+    const bool wmma256 = wmma128 && x->ne[1] > 128 && (!is_q4_0 || w->ne[0] < 8192);
+    desc.file   = vec1 ? "matmul/mul_mat_vec1.loom" : q8x ? "matmul/mul_mat_vec_q8x.loom" : wmma256 ? "matmul/mul_mat_wmma256.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
+    desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8x ? "ggml_mul_mat_vec_q8x" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
     desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom" };
     if (wmma) {
         desc.libs.push_back("matmul/lib/mm_wmma.loom");
         desc.libs.push_back("motifs/wmma.loom");
     }
     desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) } };
+    // The 128-row tile kernels read an f16 copy of the input with padded rows (matmul/x_f16.loom): half the bytes,
+    // and no row stride that is a multiple of 4096 bytes (gemma-4-31B ffn_down, K = 21504: 10.1 ms -> 7.3 ms with
+    // the padding alone).
+    if (wmma128) {
+        desc.config.push_back({ "ggml.mul_mat.x_f16", "1" });
+    }
     if (vec1) {
         desc.config.push_back({ "ggml.mul_mat.vec1_rows", "1" });
     } else if (q8x) {
@@ -191,6 +201,37 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
         workload = { w->ne[1], w->ne[0], n_batch };
     } else {
         workload = { w->ne[1], x->ne[1], n_batch };
+    }
+
+    if (wmma128) {
+        const int64_t k_size     = w->ne[0];
+        const int64_t x16_stride = (k_size + 63) / 64 * 64 + 64;
+        const int64_t n_cols     = x->ne[1];
+        const int64_t x16_n      = n_batch * n_cols * x16_stride;
+        hrx_buffer_t  scratch    = ggml_hrx_scratch(ctx, (size_t) x16_n * sizeof(ggml_fp16_t));
+        hrx_buffer_ref_t w_ref, x_ref, d_ref;
+        if (scratch == nullptr || !ggml_hrx_tensor_ref(w, &w_ref) || !ggml_hrx_tensor_ref(x, &x_ref) ||
+            !ggml_hrx_tensor_ref(node, &d_ref)) {
+            return false;
+        }
+        const hrx_buffer_ref_t x16_ref = { scratch, 0, (size_t) x16_n * sizeof(ggml_fp16_t) };
+
+        ggml_hrx_kernel_desc cdesc;
+        cdesc.file   = "matmul/x_f16.loom";
+        cdesc.symbol = "ggml_mul_mat_x_f16";
+        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, cdesc), { x16_stride / 8, n_cols, n_batch },
+                { k_size, x16_stride, n_cols, x->ne[2], xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(float)), x16_n },
+                { x_ref, x16_ref })) {
+            return false;
+        }
+        return ggml_hrx_dispatch_refs(ctx, kernel, workload,
+            {
+                w->ne[0], w->ne[1], x->ne[1], x->ne[2], x->ne[2] / w->ne[2], x->ne[3] / w->ne[3],
+                ws[1], ws[2], ws[3], (int64_t) (ggml_nbytes(w) / 2),
+                1, x16_stride, n_cols * x16_stride, x->ne[2] * n_cols * x16_stride, x16_n,
+                ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / sizeof(float)),
+            },
+            { w_ref, x16_ref, d_ref });
     }
 
     return ggml_hrx_dispatch(ctx, kernel, workload,
