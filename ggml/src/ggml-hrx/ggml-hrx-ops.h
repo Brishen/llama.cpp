@@ -53,3 +53,7 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
 
 bool ggml_hrx_supports_mul_mat_id(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+// MUL(experts, router weights) and the ADD chain that sums the expert slots, as one dispatch.
+bool ggml_hrx_can_moe_combine(const ggml_hrx_device_context * dev, const ggml_tensor * mul, const ggml_tensor * out);
+bool ggml_hrx_op_moe_combine(ggml_backend_hrx_context * ctx, const ggml_tensor * mul, const ggml_tensor * out);

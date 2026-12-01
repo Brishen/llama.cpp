@@ -310,3 +310,54 @@ kernel.def target(@ggml_wave32) export("ggml_get_rows_f32") @ggml_get_rows_f32(%
   }
   kernel.return
 }
+
+// Weighted sum of the expert outputs (MUL by the router weights followed by the ADD chain of build_moe_ffn):
+// dst[d, t] = sum over e of a[d, e, t] * w[e, t]. Workgroup x takes 256 values d, y the token t.
+kernel.def target(@ggml_wave32) export("ggml_moe_combine_f32") @ggml_moe_combine_f32(%ne0: index, %n_tokens: index, %one_in: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  %c255 = index.constant 255 : index
+  %r = index.add %ne0, %c255 : index
+  %n_wg = index.div %r, %wg : index
+  kernel.launch.config workgroups(%n_wg, %n_tokens, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%ne0_in: index, %n_used_in: index, %a1_in: index, %a2_in: index, %a_span_in: index, %w1_in: index, %w2_in: index, %w_span_in: index, %d1_in: index, %d_span_in: index, %src: buffer, %wts: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %n_used = index.assume %n_used_in [range(%n_used_in, 1, 1024)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %w1 = index.assume %w1_in [range(%w1_in, 0, 2147483647)] : index
+  %w2 = index.assume %w2_in [range(%w2_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %zero = scalar.constant 0.0 : f32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %wg = kernel.workgroup.id<x> : index
+  %tok = kernel.workgroup.id<y> : index
+  %src_noalias, %wts_noalias, %dst_noalias = buffer.assume.noalias %src, %wts, %dst : buffer, buffer, buffer
+  %d0 = index.mul %wg, %c256 : index
+  %d = index.add %d0, %t : index
+  %d_in = index.cmp ult, %d, %ne0 : index
+  scf.if %d_in {
+    %at = index.mul %tok, %a2 : index
+    %wt = index.mul %tok, %w2 : index
+    %sum = scf.for %e = [%c0 to %n_used step %c1](%s = %zero : f32) -> (f32) {
+      %ae = index.mul %e, %a1 : index
+      %ab = index.add %at, %ae : index
+      %we = index.mul %e, %w1 : index
+      %wi = index.add %wt, %we : index
+      %w = func.call @ggml_hrx_rows_load(%wts_noalias, %w_span, %wi, %c0, %c0, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+      %x = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %ab, %c1, %d, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+      %s2 = scalar.fmaf %x, %w, %s : f32
+      scf.yield %s2 : f32
+    }
+    %db = index.mul %tok, %d1 : index
+    func.call @ggml_hrx_rows_store(%dst_noalias, %d_span, %db, %d, %sum) : (buffer, index, index, index, f32)
+  }
+  kernel.return
+}

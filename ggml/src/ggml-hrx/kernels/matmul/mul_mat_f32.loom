@@ -129,3 +129,121 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_f32") @ggml_mul_mat_f32(%n_
   }
   kernel.return
 }
+
+// The same product with one row and 8 input columns for each workgroup, its 256 work items striding over K, for few
+// columns (decode): ggml_mul_mat_f32 gives one workgroup for each 8 rows, 16 for the gemma-4-26B-A4B router.
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_f32_row") @ggml_mul_mat_f32_row(%n_rows: index, %n_cols: index, %n_batch: index) {
+  %one = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %wg_size = index.constant 256 : index
+  %cols_round = index.add %n_cols, %c7 : index
+  %n_cg = index.div %cols_round, %c8 : index
+  kernel.launch.config workgroups(%n_rows, %n_cg, %n_batch) workgroup_size(%wg_size, %one, %one) : index
+} launch(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %weight: buffer, %input: buffer, %dst: buffer) {
+  %k_size = index.assume %k_size_in [range(%k_size_in, 1, 2147483647)] : index
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
+  %ne12 = index.assume %ne12_in [range(%ne12_in, 1, 2147483647)] : index
+  %r2 = index.assume %r2_in [range(%r2_in, 1, 2147483647)] : index
+  %r3 = index.assume %r3_in [range(%r3_in, 1, 2147483647)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_s2 = index.assume %w_s2_in [range(%w_s2_in, 0, 2147483647)] : index
+  %w_s3 = index.assume %w_s3_in [range(%w_s3_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483647)] : index
+  %x_s2 = index.assume %x_s2_in [range(%x_s2_in, 0, 2147483647)] : index
+  %x_s3 = index.assume %x_s3_in [range(%x_s3_in, 0, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 1, 2147483647)] : index
+  %d_s1 = index.assume %d_s1_in [range(%d_s1_in, 0, 2147483647)] : index
+  %d_s2 = index.assume %d_s2_in [range(%d_s2_in, 0, 2147483647)] : index
+  %d_s3 = index.assume %d_s3_in [range(%d_s3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %false = scalar.constant false : i1
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %row = kernel.workgroup.id<x> : index
+  %cg = kernel.workgroup.id<y> : index
+  %batch = kernel.workgroup.id<z> : index
+  %weight_noalias, %input_noalias, %dst_noalias = buffer.assume.noalias %weight, %input, %dst : buffer, buffer, buffer
+  %i12 = index.rem %batch, %ne12 : index
+  %i13 = index.div %batch, %ne12 : index
+  %i02 = index.div %i12, %r2 : index
+  %i03 = index.div %i13, %r3 : index
+  %w2 = index.mul %i02, %w_s2 : index
+  %w3 = index.mul %i03, %w_s3 : index
+  %w_batch = index.add %w2, %w3 : index
+  %x2 = index.mul %i12, %x_s2 : index
+  %x3 = index.mul %i13, %x_s3 : index
+  %x_batch = index.add %x2, %x3 : index
+  %d2 = index.mul %i12, %d_s2 : index
+  %d3 = index.mul %i13, %d_s3 : index
+  %d_batch = index.add %d2, %d3 : index
+  %row_in = index.cmp ult, %row, %n_rows : index
+  %wr = index.mul %row, %w_s1 : index
+  %w_row = index.add %w_batch, %wr : index
+  %col0 = index.mul %cg, %c8 : index
+  %w_view = buffer.view %weight_noalias[%b0] : buffer -> view<[%w_span]xf32>
+  %x_view = buffer.view %input_noalias[%b0] : buffer -> view<[%x_span]xf32>
+  // Every work item runs the same number of steps (k = k0 + t, checked against K).
+  %part = scf.for %k0 = [%c0 to %k_size step %c256](%acc = %zero8 : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.add %k0, %t : index
+    %k_in = index.cmp ult, %k, %k_size : index
+    %wi_raw = index.add %w_row, %k : index
+    %wi = index.assume %wi_raw [range(%wi_raw, 0, 2147483646)] : index
+    %w_ok0 = index.cmp ult, %wi, %w_span : index
+    %w_ok1 = scf.select %row_in, %w_ok0, %false : i1
+    %w_ok = scf.select %k_in, %w_ok1, %false : i1
+    %w = scf.if %w_ok -> (f32) {
+      %wv = view.load %w_view[%wi] : view<[%w_span]xf32> -> f32
+      scf.yield %wv : f32
+    } else {
+      scf.yield %zero : f32
+    }
+    %xs = scf.for %c = [%c0 to %c8 step %c1](%xv = %zero8 : vector<8xf32>) -> (vector<8xf32>) unroll {
+      %col = index.add %col0, %c : index
+      %col_in = index.cmp ult, %col, %n_cols : index
+      %xc = index.mul %col, %x_s1 : index
+      %xb = index.add %x_batch, %xc : index
+      %xi_raw = index.add %xb, %k : index
+      %xi = index.assume %xi_raw [range(%xi_raw, 0, 2147483646)] : index
+      %x_in = index.cmp ult, %xi, %x_span : index
+      %x_ok0 = scf.select %col_in, %x_in, %false : i1
+      %x_ok = scf.select %k_in, %x_ok0, %false : i1
+      %x = scf.if %x_ok -> (f32) {
+        %xl = view.load %x_view[%xi] : view<[%x_span]xf32> -> f32
+        scf.yield %xl : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      %xv2 = vector.insert %x into %xv[%c] : f32, vector<8xf32>
+      scf.yield %xv2 : vector<8xf32>
+    }
+    %w8 = vector.splat %w : vector<8xf32>
+    %acc2 = vector.fmaf %w8, %xs, %acc : vector<8xf32>
+    scf.yield %acc2 : vector<8xf32>
+  }
+  %lead = index.cmp eq, %t, %c0 : index
+  scf.for %c = [%c0 to %c8 step %c1] unroll {
+    %v = vector.extract %part[%c] : vector<8xf32> -> f32
+    %sum = kernel.workgroup.reduce<addf> %v : f32
+    %col = index.add %col0, %c : index
+    %col_in = index.cmp ult, %col, %n_cols : index
+    %rc = scf.select %row_in, %col_in, %false : i1
+    %st = scf.select %lead, %rc, %false : i1
+    scf.if %st {
+      %dc = index.mul %col, %d_s1 : index
+      %db = index.add %d_batch, %dc : index
+      %di = index.add %db, %row : index
+      func.call @ggml_hrx_mm_store(%dst_noalias, %d_span, %di, %sum) : (buffer, index, index, f32)
+    }
+  }
+  kernel.return
+}

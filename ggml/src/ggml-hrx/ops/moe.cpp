@@ -141,3 +141,32 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         },
         { a, ids, node });
 }
+
+// MUL(experts, weights) followed by the ADD chain over the expert slots (build_moe_ffn): out = sum over e of
+// experts[:, e, t] * weights[e, t], one dispatch (kernels/moe/rows.loom ggml_moe_combine_f32).
+bool ggml_hrx_can_moe_combine(const ggml_hrx_device_context * dev, const ggml_tensor * mul, const ggml_tensor * out) {
+    const ggml_tensor * a = mul->src[0];
+    const ggml_tensor * w = mul->src[1];
+    int64_t             s[GGML_MAX_DIMS];
+    return mul->op == GGML_OP_MUL && a->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+           out->type == GGML_TYPE_F32 && a->ne[3] == 1 && w->ne[0] == 1 && w->ne[1] == a->ne[1] &&
+           w->ne[2] == a->ne[2] && w->ne[3] == 1 && a->nb[0] == sizeof(float) && out->nb[0] == sizeof(float) &&
+           out->ne[0] == a->ne[0] && out->ne[1] == a->ne[2] && out->ne[2] == 1 && out->ne[3] == 1 &&
+           ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(w, s) && ggml_hrx_rows_strides(out, s) &&
+           a->ne[2] <= dev->arch->max_workgroups_yz && a->ne[1] <= 1024;
+}
+
+bool ggml_hrx_op_moe_combine(ggml_backend_hrx_context * ctx, const ggml_tensor * mul, const ggml_tensor * out) {
+    const ggml_tensor * a = mul->src[0];
+    const ggml_tensor * w = mul->src[1];
+    int64_t             as[GGML_MAX_DIMS], ws[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_rows_strides(a, as);
+    ggml_hrx_rows_strides(w, ws);
+    ggml_hrx_rows_strides(out, ds);
+    return ggml_hrx_dispatch(ctx, ggml_hrx_rows_kernel(ctx, "ggml_moe_combine_f32"), { a->ne[0], a->ne[2], 1 },
+        {
+            a->ne[0], a->ne[1], as[1], as[2], ggml_hrx_rows_span(a),
+            ws[1], ws[2], ggml_hrx_rows_span(w), ds[1], ggml_hrx_rows_span(out),
+        },
+        { a, w, out });
+}

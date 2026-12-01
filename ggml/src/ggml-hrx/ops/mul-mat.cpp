@@ -67,8 +67,11 @@ static bool ggml_hrx_op_fwht(ggml_backend_hrx_context * ctx, const ggml_tensor *
     ggml_hrx_kernel_desc desc;
     desc.file   = "matmul/fwht.loom";
     desc.symbol = "ggml_fwht_f32";
-    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(x) },
-                             { n, log2_n, ggml_nelements(x), ggml_nelements(node), (int64_t) scale_bits }, { x, node });
+    // Up to 4096 / n rows for each workgroup, keeping 2 workgroups for each compute unit (decode has few rows).
+    const int64_t rows_per = std::max<int64_t>(1, std::min<int64_t>(4096 / n, ggml_nrows(x) / (2 * ctx->device->n_cu)));
+    const int64_t n_groups = (ggml_nrows(x) + rows_per - 1) / rows_per;
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n_groups },
+                             { n, log2_n, rows_per, ggml_nelements(x), ggml_nelements(node), (int64_t) scale_bits }, { x, node });
 }
 
 // Whether the precision hint of src[1] (ggml_prec_set_src) allows converting it to prec: the WMMA kernels round the
@@ -105,7 +108,9 @@ static bool ggml_hrx_op_mul_mat_f32(ggml_backend_hrx_context * ctx, const ggml_t
     ggml_hrx_elem_strides(node, ds);
     ggml_hrx_kernel_desc desc;
     desc.file   = "matmul/mul_mat_f32.loom";
-    desc.symbol = "ggml_mul_mat_f32";
+    // Few columns: one row per workgroup (ggml_mul_mat_f32_row), else 8 rows (gemma-4-26B-A4B router, 1 column:
+    // 16 workgroups for 128 rows with 8 rows each).
+    desc.symbol = x->ne[1] <= 8 ? "ggml_mul_mat_f32_row" : "ggml_mul_mat_f32";
     desc.libs   = { "matmul/lib/mm_core.loom" };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { w->ne[1], x->ne[1], x->ne[2] * x->ne[3] },
         {

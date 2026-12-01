@@ -639,6 +639,51 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
 
 // True if nodes i, i + 1 and i + 2 are MUL_MAT(gate), MUL_MAT(up) and their GEGLU, and the two products are used
 // only by the GEGLU. Then one dispatch writes the GEGLU output.
+// MUL(experts, weights) at node i, then (between view nodes) the n_used - 1 ADDs that sum views of its slots in order.
+// Returns the index of the last ADD, or -1.
+static int ggml_hrx_fused_moe_combine(const ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mul = cgraph->nodes[i];
+    const ggml_tensor * a   = mul->src[0];
+    if (mul->op != GGML_OP_MUL || a->ne[1] < 2 || a->ne[3] != 1 || mul->ne[0] != a->ne[0] || mul->ne[1] != a->ne[1] ||
+        mul->ne[2] != a->ne[2]) {
+        return -1;
+    }
+    const int64_t n_used = a->ne[1];
+    // The view of slot e: [ne0, n_tokens] at offset e * nb1.
+    auto is_slot = [&](const ggml_tensor * v, int64_t e) {
+        return v->op == GGML_OP_VIEW && v->view_src == mul && v->view_offs == (size_t) e * mul->nb[1] &&
+               v->ne[0] == mul->ne[0] && v->ne[1] == mul->ne[2] && v->ne[2] == 1 && v->nb[1] == mul->nb[2];
+    };
+    const ggml_tensor * acc    = nullptr;
+    int64_t             n_adds = 0;
+    int                 last   = -1;
+    for (int j = i + 1; j < cgraph->n_nodes && n_adds < n_used - 1; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_VIEW && n->view_src == mul) {
+            continue;
+        }
+        if (n->op != GGML_OP_ADD || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return -1;
+        }
+        const bool first = n_adds == 0;
+        if (first ? !(is_slot(n->src[0], 0) && is_slot(n->src[1], 1)) : !(n->src[0] == acc && is_slot(n->src[1], n_adds + 1))) {
+            return -1;
+        }
+        // An intermediate sum may only feed the next ADD.
+        if (n_adds + 1 < n_used - 1 && !ggml_node_has_n_uses(cgraph, j, 1)) {
+            return -1;
+        }
+        acc  = n;
+        last = j;
+        n_adds++;
+    }
+    if (n_adds != n_used - 1 || !ggml_node_has_n_uses(cgraph, i, (int) n_used) ||
+        !ggml_hrx_can_moe_combine(ctx->device, mul, cgraph->nodes[last])) {
+        return -1;
+    }
+    return last;
+}
+
 static bool ggml_hrx_fused_mul_mat_geglu(const ggml_cgraph * cgraph, int i) {
     if (i + 2 >= cgraph->n_nodes) {
         return false;
@@ -687,7 +732,14 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
             continue;
         }
         const ggml_tensor * fused_mul = node->op == GGML_OP_RMS_NORM ? ggml_hrx_fused_rms_norm_mul(cgraph, i) : nullptr;
-        if (node->op == GGML_OP_MUL_MAT && ggml_hrx_fused_mul_mat_geglu(cgraph, i)) {
+        const int moe_last = node->op == GGML_OP_MUL ? ggml_hrx_fused_moe_combine(ctx, cgraph, i) : -1;
+        if (moe_last >= 0) {
+            if (!ggml_hrx_op_moe_combine(ctx, node, cgraph->nodes[moe_last])) {
+                GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
+                return GGML_STATUS_FAILED;
+            }
+            i = moe_last;
+        } else if (node->op == GGML_OP_MUL_MAT && ggml_hrx_fused_mul_mat_geglu(cgraph, i)) {
             if (!ggml_hrx_op_mul_mat_geglu(ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
                 GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
                 return GGML_STATUS_FAILED;
