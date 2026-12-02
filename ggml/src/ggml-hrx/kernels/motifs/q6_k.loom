@@ -106,11 +106,15 @@ template.def<@ggml.weight.values4> device @ggml_q6_k_values4(%wtype: index, %wei
   template.return %result : vector<4xf32>
 }
 
-// 8 dequantized values at value k (a multiple of 8) of the row at row_base (halves), or zeros.
-func.def inline @ggml_hrx_q6_k_wmma8(%weight: buffer, %row_base: index, %valid: i1, %k: index) -> (vector<8xf16>) {
+template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
+
+// Values k + 8 part .. + 7 and k + 32 + 8 part .. + 7 (see motifs/q4_0.loom). Values past K are zeros.
+// K is a multiple of 256 and k of 64, so both halves share the superblock d, qh bytes and 4-byte scale group.
+template.def<@ggml.weight.wmma16> device @ggml_q6_k_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 4)] {
   %c0 = index.constant 0 : index
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
@@ -120,103 +124,103 @@ func.def inline @ggml_hrx_q6_k_wmma8(%weight: buffer, %row_base: index, %valid: 
   %c256 = index.constant 256 : index
   %b1 = index.constant 1 : offset
   %b2 = index.constant 2 : offset
+  %b32 = index.constant 32 : offset
   %b208 = index.constant 208 : offset
   %low4 = vector.splati 252645135 : vector<2xi32>
   %low2 = vector.splati 50529027 : vector<2xi32>
+  %two_v = vector.splati 2 : vector<2xi32>
   %four = vector.splati 4 : vector<2xi32>
   %minus_32 = vector.splatf -32.0 : vector<8xf32>
   %zero8 = vector.splatf 0.0 : vector<8xf32>
-  %v = scf.if %valid -> (vector<8xf32>) {
-    %sb = index.div %k, %c256 : index
-    %w = index.rem %k, %c256 : index
-    %n = index.div %w, %c128 : index
-    %r = index.rem %w, %c128 : index
-    %qd = index.div %r, %c32 : index
-    %l = index.rem %r, %c32 : index
-    %qd_odd = index.rem %qd, %c2 : index
-    %qd_high = index.div %qd, %c2 : index
-    %sb_units = index.mul %sb, %c105 : index
-    %base = index.add %row_base, %sb_units : index
-    %block_byte = index.scale %base, %b2 : index, offset -> offset
-    %ql_n = index.mul %n, %c64 : index
-    %ql_q = index.mul %qd_odd, %c32 : index
-    %ql_a = index.add %ql_n, %ql_q : index
-    %ql_rel = index.add %ql_a, %l : index
-    %qh_n = index.mul %n, %c32 : index
-    %qh_a = index.add %qh_n, %c128 : index
-    %qh_rel = index.add %qh_a, %l : index
-    %sc_n = index.mul %n, %c4 : index
-    %sc_n2 = index.mul %sc_n, %c2 : index
-    %sc_q = index.mul %qd, %c2 : index
-    %sc_lh = index.div %l, %c16 : index
-    %sc_a = index.add %sc_n2, %sc_q : index
-    %sc_b = index.add %sc_a, %sc_lh : index
-    %sc_rel = index.add %sc_b, %c192 : index
-    %ql_off = index.scale %ql_rel, %b1 : index, offset -> offset
-    %qh_off = index.scale %qh_rel, %b1 : index, offset -> offset
-    %sc_off = index.scale %sc_rel, %b1 : index, offset -> offset
-    %ql_byte = index.add %block_byte, %ql_off : offset
-    %qh_byte = index.add %block_byte, %qh_off : offset
-    %sc_byte = index.add %block_byte, %sc_off : offset
-    %d_byte = index.add %block_byte, %b208 : offset
-    %ql_view = buffer.view %weight[%ql_byte] : buffer -> view<4xi16>
-    %qh_view = buffer.view %weight[%qh_byte] : buffer -> view<4xi16>
-    %sc_view = buffer.view %weight[%sc_byte] : buffer -> view<1xi8>
-    %d_view = buffer.view %weight[%d_byte] : buffer -> view<1xf16>
-    %ql16 = vector.load %ql_view[%c0] : view<4xi16> -> vector<4xi16>
-    %qh16 = vector.load %qh_view[%c0] : view<4xi16> -> vector<4xi16>
-    %sc8 = view.load %sc_view[%c0] : view<1xi8> -> i8
-    %dh = view.load %d_view[%c0] : view<1xf16> -> f16
-    %ql = vector.bitcast %ql16 : vector<4xi16> to vector<2xi32>
-    %qh = vector.bitcast %qh16 : vector<4xi16> to vector<2xi32>
-    %sh4_i = index.mul %qd_high, %c4 : index
-    %sh4_s = index.cast %sh4_i : index to i32
-    %sh4 = vector.splat %sh4_s : vector<2xi32>
-    %sh2_i = index.mul %qd, %c2 : index
-    %sh2_s = index.cast %sh2_i : index to i32
-    %sh2 = vector.splat %sh2_s : vector<2xi32>
-    %ql_s = vector.shrui %ql, %sh4 : vector<2xi32>
-    %ql_m = vector.andi %ql_s, %low4 : vector<2xi32>
-    %qh_s = vector.shrui %qh, %sh2 : vector<2xi32>
-    %qh_m = vector.andi %qh_s, %low2 : vector<2xi32>
-    %qh_u = vector.shli %qh_m, %four : vector<2xi32>
-    %q = vector.ori %ql_m, %qh_u : vector<2xi32>
-    %qb = vector.bitcast %q : vector<2xi32> to vector<8xi8>
-    %qf = vector.uitofp %qb : vector<8xi8> to vector<8xf32>
-    %qc = vector.addf %qf, %minus_32 : vector<8xf32>
-    %sc = scalar.sitofp %sc8 : i8 to f32
-    %d = scalar.extf %dh : f16 to f32
-    %dsc = scalar.mulf %d, %sc : f32
-    %dsc8 = vector.splat %dsc : vector<8xf32>
-    %res = vector.mulf %qc, %dsc8 : vector<8xf32>
-    scf.yield %res : vector<8xf32>
-  } else {
-    scf.yield %zero8 : vector<8xf32>
-  }
-  %h = vector.fptrunc %v : vector<8xf32> to vector<8xf16>
-  func.return %h : vector<8xf16>
-}
-
-template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
-
-// Values k + 8 part .. + 7 and k + 32 + 8 part .. + 7 (see motifs/q4_0.loom). Values past K are zeros.
-template.def<@ggml.weight.wmma16> device @ggml_q6_k_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 4)] {
-  // K is a multiple of 256 and k of 64, so both halves are below K when k is: one check, both loads in flight.
-  %c8 = index.constant 8 : index
-  %c32 = index.constant 32 : index
-  %true = scalar.constant true : i1
   %p8 = index.mul %part, %c8 : index
   %k0 = index.add %k, %p8 : index
   %k1 = index.add %k0, %c32 : index
   %in1 = index.cmp ult, %k1, %k_size : index
   %v = scalar.andi %row_valid, %in1 : i1
-  %zero8 = vector.splatf 0.0 : vector<8xf16>
-  %low, %high = scf.if %v -> (vector<8xf16>, vector<8xf16>) {
-    %l = func.call @ggml_hrx_q6_k_wmma8(%weight, %row_base, %true, %k0) : (buffer, index, i1, index) -> (vector<8xf16>)
-    %h = func.call @ggml_hrx_q6_k_wmma8(%weight, %row_base, %true, %k1) : (buffer, index, i1, index) -> (vector<8xf16>)
-    scf.yield %l, %h : vector<8xf16>, vector<8xf16>
+  %lo, %hi = scf.if %v -> (vector<8xf32>, vector<8xf32>) {
+    %sb = index.div %k, %c256 : index
+    %w = index.rem %k, %c256 : index
+    %n = index.div %w, %c128 : index
+    %r = index.rem %w, %c128 : index
+    %qd0 = index.div %r, %c32 : index
+    %qd_high = index.div %qd0, %c2 : index
+    %sb_units = index.mul %sb, %c105 : index
+    %base = index.add %row_base, %sb_units : index
+    %block_byte = index.scale %base, %b2 : index, offset -> offset
+    %ql_n = index.mul %n, %c64 : index
+    %ql0_rel = index.add %ql_n, %p8 : index
+    %qh_n = index.mul %n, %c32 : index
+    %qh_a = index.add %qh_n, %c128 : index
+    %qh_rel = index.add %qh_a, %p8 : index
+    %sc_n = index.mul %n, %c8 : index
+    %sc_q = index.mul %qd0, %c2 : index
+    %sc_a = index.add %sc_n, %sc_q : index
+    %sc_rel = index.add %sc_a, %c192 : index
+    %ql0_off = index.scale %ql0_rel, %b1 : index, offset -> offset
+    %qh_off = index.scale %qh_rel, %b1 : index, offset -> offset
+    %sc_off = index.scale %sc_rel, %b1 : index, offset -> offset
+    %ql0_byte = index.add %block_byte, %ql0_off : offset
+    %ql1_byte = index.add %ql0_byte, %b32 : offset
+    %qh_byte = index.add %block_byte, %qh_off : offset
+    %sc_byte = index.add %block_byte, %sc_off : offset
+    %d_byte = index.add %block_byte, %b208 : offset
+    %ql0_view = buffer.view %weight[%ql0_byte] : buffer -> view<4xi16>
+    %ql1_view = buffer.view %weight[%ql1_byte] : buffer -> view<4xi16>
+    %qh_view = buffer.view %weight[%qh_byte] : buffer -> view<4xi16>
+    %sc_view = buffer.view %weight[%sc_byte] : buffer -> view<4xi8>
+    %d_view = buffer.view %weight[%d_byte] : buffer -> view<1xf16>
+    %ql0_16 = vector.load %ql0_view[%c0] : view<4xi16> -> vector<4xi16>
+    %ql1_16 = vector.load %ql1_view[%c0] : view<4xi16> -> vector<4xi16>
+    %qh16 = vector.load %qh_view[%c0] : view<4xi16> -> vector<4xi16>
+    %scs = vector.load %sc_view[%c0] : view<4xi8> -> vector<4xi8>
+    %dh = view.load %d_view[%c0] : view<1xf16> -> f16
+    %ql0 = vector.bitcast %ql0_16 : vector<4xi16> to vector<2xi32>
+    %ql1 = vector.bitcast %ql1_16 : vector<4xi16> to vector<2xi32>
+    %qh = vector.bitcast %qh16 : vector<4xi16> to vector<2xi32>
+    %sh4_i = index.mul %qd_high, %c4 : index
+    %sh4_s = index.cast %sh4_i : index to i32
+    %sh4 = vector.splat %sh4_s : vector<2xi32>
+    %sh2_i = index.mul %qd0, %c2 : index
+    %sh2_s = index.cast %sh2_i : index to i32
+    %sh2 = vector.splat %sh2_s : vector<2xi32>
+    %ql0_s = vector.shrui %ql0, %sh4 : vector<2xi32>
+    %ql1_s = vector.shrui %ql1, %sh4 : vector<2xi32>
+    %ql0_m = vector.andi %ql0_s, %low4 : vector<2xi32>
+    %ql1_m = vector.andi %ql1_s, %low4 : vector<2xi32>
+    %qh_s0 = vector.shrui %qh, %sh2 : vector<2xi32>
+    %qh_s1 = vector.shrui %qh_s0, %two_v : vector<2xi32>
+    %qh0_m = vector.andi %qh_s0, %low2 : vector<2xi32>
+    %qh1_m = vector.andi %qh_s1, %low2 : vector<2xi32>
+    %qh0_u = vector.shli %qh0_m, %four : vector<2xi32>
+    %qh1_u = vector.shli %qh1_m, %four : vector<2xi32>
+    %q0 = vector.ori %ql0_m, %qh0_u : vector<2xi32>
+    %q1 = vector.ori %ql1_m, %qh1_u : vector<2xi32>
+    %q0_b = vector.bitcast %q0 : vector<2xi32> to vector<8xi8>
+    %q1_b = vector.bitcast %q1 : vector<2xi32> to vector<8xi8>
+    %q0_f = vector.uitofp %q0_b : vector<8xi8> to vector<8xf32>
+    %q1_f = vector.uitofp %q1_b : vector<8xi8> to vector<8xf32>
+    %q0_c = vector.addf %q0_f, %minus_32 : vector<8xf32>
+    %q1_c = vector.addf %q1_f, %minus_32 : vector<8xf32>
+    %scf4 = vector.sitofp %scs : vector<4xi8> to vector<4xf32>
+    %sc0_a = vector.extract %scf4[0] : vector<4xf32> -> f32
+    %sc0_b = vector.extract %scf4[1] : vector<4xf32> -> f32
+    %sc1_a = vector.extract %scf4[2] : vector<4xf32> -> f32
+    %sc1_b = vector.extract %scf4[3] : vector<4xf32> -> f32
+    %hi_half = index.cmp uge, %p8, %c16 : index
+    %sc0 = scf.select %hi_half, %sc0_b, %sc0_a : f32
+    %sc1 = scf.select %hi_half, %sc1_b, %sc1_a : f32
+    %d = scalar.extf %dh : f16 to f32
+    %dsc0 = scalar.mulf %d, %sc0 : f32
+    %dsc1 = scalar.mulf %d, %sc1 : f32
+    %dsc0_v = vector.splat %dsc0 : vector<8xf32>
+    %dsc1_v = vector.splat %dsc1 : vector<8xf32>
+    %r0 = vector.mulf %q0_c, %dsc0_v : vector<8xf32>
+    %r1 = vector.mulf %q1_c, %dsc1_v : vector<8xf32>
+    scf.yield %r0, %r1 : vector<8xf32>, vector<8xf32>
   } else {
-    scf.yield %zero8, %zero8 : vector<8xf16>, vector<8xf16>
+    scf.yield %zero8, %zero8 : vector<8xf32>, vector<8xf32>
   }
+  %low = vector.fptrunc %lo : vector<8xf32> to vector<8xf16>
+  %high = vector.fptrunc %hi : vector<8xf32> to vector<8xf16>
   template.return %low, %high : vector<8xf16>, vector<8xf16>
 }
