@@ -205,6 +205,9 @@ bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_
 
 bool ggml_hrx_can_fuse_rms_norm_mul(const ggml_tensor * norm, const ggml_tensor * mul) {
     const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    if (ggml_hrx_mem_overlap_part(mul, norm->src[0]) || ggml_hrx_mem_overlap(mul, w)) {
+        return false;
+    }
     return ggml_hrx_ew_fits(w) && ggml_hrx_ew_fits(mul) && ggml_hrx_rows_contiguous(w) && ggml_hrx_rows_contiguous(mul) &&
            ggml_are_same_shape(mul, norm) && w->ne[0] == norm->ne[0] && ggml_can_repeat(w, norm);
 }
@@ -262,6 +265,16 @@ bool ggml_hrx_can_norm_chain(const ggml_hrx_norm_chain & c) {
     }
     if (c.norm2 != nullptr && (!ggml_hrx_nc_vec(c.w2, a->ne[0]) || !ggml_hrx_nc_row(c.y, a))) {
         return false;
+    }
+    // The results must not take the memory of a source, except a row in place.
+    for (const ggml_tensor * dst : { c.r, c.y }) {
+        if (dst == nullptr) {
+            continue;
+        }
+        if (ggml_hrx_mem_overlap_part(dst, a) || ggml_hrx_mem_overlap_part(dst, c.b) || ggml_hrx_mem_overlap(dst, c.w1) ||
+            (c.s != nullptr && ggml_hrx_mem_overlap(dst, c.s)) || (c.w2 != nullptr && ggml_hrx_mem_overlap(dst, c.w2))) {
+            return false;
+        }
     }
     return true;
 }
@@ -330,6 +343,9 @@ bool ggml_hrx_can_rope_norm(const ggml_hrx_device_context * dev, const ggml_tens
     const ggml_tensor * a = norm->src[0];
     const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
     if (rope->src[0] != mul || !ggml_hrx_supports_rope(dev, rope) || ggml_get_op_params_i32(rope, 1) <= 0) {
+        return false;
+    }
+    if (ggml_hrx_mem_overlap_part(rope, a) || ggml_hrx_mem_overlap(rope, w) || ggml_hrx_mem_overlap(rope, rope->src[1])) {
         return false;
     }
     return a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && ggml_are_same_shape(a, rope) &&

@@ -130,6 +130,23 @@ bool ggml_hrx_tensor_ref(const ggml_tensor * t, hrx_buffer_ref_t * ref);
 // waits for the stream. Returns nullptr on failure.
 hrx_buffer_t ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size);
 
+// Whether a and b share memory. A fused dispatch reads the sources of the nodes that it skips. The graph allocator
+// can give their memory to the result, because they are dead when the last node of the group runs.
+inline bool ggml_hrx_mem_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->data == nullptr || b->data == nullptr || a->buffer != b->buffer) {
+        return false;
+    }
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+// ggml_hrx_mem_overlap, but not if a and b are the same range: a kernel that reads a row before it writes it can
+// run in place.
+inline bool ggml_hrx_mem_overlap_part(const ggml_tensor * a, const ggml_tensor * b) {
+    return ggml_hrx_mem_overlap(a, b) && !(a->data == b->data && ggml_nbytes(a) == ggml_nbytes(b));
+}
+
 inline bool ggml_hrx_elem_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
     const size_t ts = ggml_type_size(t->type);
     if (ggml_blck_size(t->type) != 1) {
