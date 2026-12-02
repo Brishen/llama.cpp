@@ -254,12 +254,12 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     const int64_t n_batch = x->ne[2] * x->ne[3];
 
     ggml_hrx_kernel_desc desc;
-    // gfx11: 128 x 128 workgroup tiles (matmul/mul_mat_wmma128.loom). With fewer than 4096 rows they give too few
-    // workgroups (gemma-4-31B: 2048 rows x 512 columns 0.60 ms against 0.56 ms with 128 x 64 tiles).
-    // Fewer rows also take them with many columns: at least 128 tiles (gemma-4-26B-A4B, 2048 columns: attn_output,
-    // 2816 rows, 2.59 -> 1.84 ms).
+    // gfx11: 128 x 128 workgroup tiles (matmul/mul_mat_wmma128.loom), from 4096 rows or 48 tiles. With fewer tiles
+    // they give too few workgroups (gemma-4-12B, 64 columns, 30 tiles: pp64 565 -> 529 t/s).
+    // 512 columns, 128 x 64 tiles against these: gemma-4-12B ffn_down (3840 rows) 3.90 -> 2.06 ms, gemma-4-E2B
+    // ffn_down (1536 rows) 0.59 -> 0.42 ms, gemma-4-31B attn_k (2048 rows) 0.52 -> 0.38 ms.
     const int64_t tiles128 = ((w->ne[1] + 127) / 128) * ((x->ne[1] + 127) / 128) * x->ne[2] * x->ne[3];
-    const bool wmma128 = wmma && (w->ne[1] >= 4096 || tiles128 >= 128) &&
+    const bool wmma128 = wmma && (w->ne[1] >= 4096 || tiles128 >= 48) &&
                          ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11;
     // 128 x 256 tiles (matmul/mul_mat_wmma256.loom) halve the dequantization per product, which pays off for the K
     // quants. Q4_0 dequantization is cheap: with K >= 8192 the extra workgroups of 128 x 128 tiles are faster
