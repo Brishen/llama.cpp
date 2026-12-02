@@ -1,4 +1,5 @@
-// FLASH_ATTN_EXT with f32 Q, f16 or Q8_0 K and V, and an optional f16 mask. Head size is 256 or 512 (n_pass 1 or 2).
+// FLASH_ATTN_EXT with f32 Q, f16 or Q8_0 K and V, and an optional f16 mask. Head size is 128 or 256 (n_pass 1) or 512
+// (n_pass 2). Head size 128: lanes 0 .. 15 hold the head, lanes 16 .. 31 repeat them with a zero Q.
 // One workgroup computes one query row of ggml.fa.heads heads. Each of the 8 subgroups takes every 8th KV position and
 // keeps an online softmax (max m, sum l, output acc). A lane holds 8 consecutive head values for each
 // 256-value pass. The subgroups combine their states through workgroup memory at the end.
@@ -126,7 +127,9 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
   %acc_byte = index.constant 64 : offset
   %acc_view = buffer.view %stage[%acc_byte] : buffer -> view<4096xf32>
 
-  %d_lane = index.mul %lane, %c8 : index
+  %d_lane_all = index.mul %lane, %c8 : index
+  %lane_on = index.cmp ult, %d_lane_all, %d_size : index
+  %d_lane = index.rem %d_lane_all, %d_size : index
   %d_lane1 = index.add %d_lane, %c256 : index
   %scale8 = vector.splat %scale : vector<8xf32>
   %hio0 = index.constant 0 : index
@@ -145,7 +148,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
     %qi1_h0 = index.assume %q_idx1_h0 [range(%q_idx1_h0, 0, 2147483640)] : index
     %qe0_h0 = index.add %qi0_h0, %c8 : index
     %qe1_h0 = index.add %qi1_h0, %c8 : index
-    %qok0_h0 = index.cmp ule, %qe0_h0, %q_span : index
+    %qin0_h0 = index.cmp ule, %qe0_h0, %q_span : index
+    %qok0_h0 = scalar.andi %qin0_h0, %lane_on : i1
     %qok1a_h0 = index.cmp ule, %qe1_h0, %q_span : index
     %qok1_h0 = scf.select %use1, %qok1a_h0, %false : i1
     %x0_h0 = scf.if %qok0_h0 -> (vector<8xf32>) {
@@ -187,7 +191,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_f16") @ggml_flash_attn_f
     %qi1_h1 = index.assume %q_idx1_h1 [range(%q_idx1_h1, 0, 2147483640)] : index
     %qe0_h1 = index.add %qi0_h1, %c8 : index
     %qe1_h1 = index.add %qi1_h1, %c8 : index
-    %qok0_h1 = index.cmp ule, %qe0_h1, %q_span : index
+    %qin0_h1 = index.cmp ule, %qe0_h1, %q_span : index
+    %qok0_h1 = scalar.andi %qin0_h1, %lane_on : i1
     %qok1a_h1 = index.cmp ule, %qe1_h1, %q_span : index
     %qok1_h1 = scf.select %use1, %qok1a_h1, %false : i1
     %x0_h1 = scf.if %qok0_h1 -> (vector<8xf32>) {

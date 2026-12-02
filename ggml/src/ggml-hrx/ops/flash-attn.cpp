@@ -64,7 +64,7 @@ bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggm
         return false;
     }
     const int64_t d = q->ne[0];
-    if ((d != 256 && d != 512) || k->ne[0] != d || v->ne[0] != d || op->ne[0] != d) {
+    if ((d != 128 && d != 256 && d != 512) || k->ne[0] != d || v->ne[0] != d || op->ne[0] != d) {
         return false;
     }
     if (ggml_get_op_params_f32(op, 1) != 0.0f) {
@@ -133,7 +133,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     // gemma-4-26B-A4B 1216 -> 859 us; 1536 positions, gemma-4-12B / 26B-A4B sliding-window layers 66 -> 42 us.
     const int64_t gqa_waves = gqa <= 16 ? gqa : (gqa % 16 == 0 ? 16 : 0);
     const bool    decode_1kv = decode && k->ne[2] == 1;
-    if (!rows && !decode_1kv && ctx->device->arch->wave32 && (q->ne[0] == 256 || q->ne[0] == 512) && gqa_waves > 0) {
+    if (!rows && !decode_1kv && ctx->device->arch->wave32 && gqa_waves > 0) {
         const int64_t d        = q->ne[0];
         const int64_t n_chunks = std::max<int64_t>(1, std::min<int64_t>(64, (k->ne[1] + 31) / 32));
         const int64_t kv_chunk = (k->ne[1] + n_chunks - 1) / n_chunks;
@@ -146,6 +146,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         gdesc.libs   = { "motifs/kv.loom" };
         gdesc.config = {
             { "ggml.fa.wide", d == 512 ? "1" : "0" },
+            { "ggml.fa.lanes", d == 128 ? "16" : "32" },
             { "ggml.fa.waves", std::to_string(gqa_waves) },
             { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
             { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
@@ -159,7 +160,8 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
             ggml_hrx_fa_bits(kernel_scale), ggml_hrx_fa_bits(softcap != 0.0f ? softcap : 1.0f),
             kv_chunk, chunks, q->ne[1], q->ne[2], d,
         };
-        const std::vector<int64_t> gw = { q->ne[1], k->ne[2] * (gqa / gqa_waves), q->ne[3] * chunks };
+        // Head size 128: 2 query rows per workgroup.
+        const std::vector<int64_t> gw = { d == 128 ? (q->ne[1] + 1) / 2 : q->ne[1], k->ne[2] * (gqa / gqa_waves), q->ne[3] * chunks };
         if (!split) {
             return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), gw, gs,
                                      { q, k, v, mask != nullptr ? mask : k, node });
@@ -251,7 +253,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         desc.config = {
             { "ggml.fa.parts", std::to_string(parts) },
             { "ggml.fa.heads", std::to_string(heads) },
-            { "ggml.fa.tiles", std::to_string(decode ? d_tiles : 16 / (parts * heads)) },
+            { "ggml.fa.tiles", std::to_string(decode ? d_tiles : std::min<int64_t>(8, 16 / (parts * heads))) },
             { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
             { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
             { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },

@@ -2,6 +2,7 @@
 // Each subgroup computes one query row over all KV positions, so no combine is needed. The 8 rows of a
 // workgroup are consecutive rows of one head. They read the same K and V rows at about the same time, so
 // most K and V reads hit the cache. A lane holds 8 consecutive head values for each 256-value pass.
+// Head size 128: lanes 0 .. 15 hold the head, lanes 16 .. 31 repeat them with a zero Q and store nothing.
 
 config.decl @ggml.fa.n_pass : %value: index where [range(%value, 1, 2)]
 
@@ -79,6 +80,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_rows_f16") @ggml_flash_a
   %n_wg = index.div %q_round, %c8 : index
   kernel.launch.config workgroups(%n_wg, %n_head, %ne3) workgroup_size(%wg_size, %one, %one) : index
 } launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %scale_bits: index, %softcap_bits: index, %n_q_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %dst: buffer) {
+  %d_size = index.assume %d_size_in [range(%d_size_in, 1, 512)] : index
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483647)] : index
   %gqa = index.assume %gqa_in [range(%gqa_in, 1, 2147483647)] : index
   %q1 = index.assume %q1_in [range(%q1_in, 0, 2147483647)] : index
@@ -134,7 +136,9 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_rows_f16") @ggml_flash_a
   %row_on = index.cmp ult, %iq, %n_q : index
   %h_kv = index.div %h, %gqa : index
   %q_noalias, %k_noalias, %v_noalias, %dst_noalias = buffer.assume.noalias %q, %k, %v, %dst : buffer, buffer, buffer, buffer
-  %d_lane = index.mul %lane, %c8 : index
+  %d_lane_all = index.mul %lane, %c8 : index
+  %lane_on = index.cmp ult, %d_lane_all, %d_size : index
+  %d_lane = index.rem %d_lane_all, %d_size : index
   %d_lane1 = index.add %d_lane, %c256 : index
   scf.if %row_on {
     %scale8 = vector.splat %scale : vector<8xf32>
@@ -145,7 +149,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_rows_f16") @ggml_flash_a
     %q_row = index.add %qo12, %qo3 : index
     %q_idx0 = index.add %q_row, %d_lane : index
     %q_idx1 = index.add %q_row, %d_lane1 : index
-    %qv0 = func.call @ggml_hrx_far_q8(%true, %q_noalias, %q_span, %q_idx0, %scale8) : (i1, buffer, index, index, vector<8xf32>) -> (vector<8xf32>)
+    %qv0 = func.call @ggml_hrx_far_q8(%lane_on, %q_noalias, %q_span, %q_idx0, %scale8) : (i1, buffer, index, index, vector<8xf32>) -> (vector<8xf32>)
     %qv1 = func.call @ggml_hrx_far_q8(%use1, %q_noalias, %q_span, %q_idx1, %scale8) : (i1, buffer, index, index, vector<8xf32>) -> (vector<8xf32>)
     %ko2 = index.mul %h_kv, %k2 : index
     %ko3 = index.mul %i3, %k3 : index
@@ -228,7 +232,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_rows_f16") @ggml_flash_a
     %o_row = index.add %oo12, %oo3 : index
     %oi0 = index.add %o_row, %d_lane : index
     %oi1 = index.add %o_row, %d_lane1 : index
-    func.call @ggml_hrx_far_store8(%true, %dst_noalias, %o_span, %oi0, %out0) : (i1, buffer, index, index, vector<8xf32>)
+    func.call @ggml_hrx_far_store8(%lane_on, %dst_noalias, %o_span, %oi0, %out0) : (i1, buffer, index, index, vector<8xf32>)
     func.call @ggml_hrx_far_store8(%use1, %dst_noalias, %o_span, %oi1, %out1) : (i1, buffer, index, index, vector<8xf32>)
   }
   kernel.return
