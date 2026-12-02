@@ -293,11 +293,14 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // input codes (mul_mat_vec_q8x.loom). gemma-4-31B, 4 columns: ffn_gate 0.30 ms against 0.53 ms (vec_blocks).
     const bool q8x     = !float_w && ggml_hrx_src1_allows(node, GGML_PREC_Q8) && x->ne[1] >= 2 && x->ne[1] <= 8 &&
                          xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
-    // 1 column (decode): vec1 for every weight type (faster than vec_xs and vec_blocks at one column).
-    const bool vec1    = !float_w && !q8x && x->ne[1] == 1 && xs[0] == 1 && w->ne[0] % 32 == 0;
-    const bool vec_xs  = !vec1 && !q8x && is_q4_0 && x->ne[1] <= mv.max_cols && w->ne[0] <= mv.xs_max_k && xs[0] == 1;
-    const bool blocks  = !float_w && !vec1 && !q8x && !vec_xs && x->ne[1] <= 4 && xs[0] == 1 && w->ne[0] % 32 == 0;
-    const bool vec     = vec_xs || blocks || q8x || vec1;
+    // 1 column (decode): q8r1 quantizes x in-kernel and uses integer dot4i; vec1 stays as fallback for K > 32768
+    // or when src1 precision forbids 8-bit quantization.
+    const bool q8r1    = !float_w && ggml_hrx_src1_allows(node, GGML_PREC_Q8) && x->ne[1] == 1 &&
+                         xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
+    const bool vec1    = !float_w && !q8x && !q8r1 && x->ne[1] == 1 && xs[0] == 1 && w->ne[0] % 32 == 0;
+    const bool vec_xs  = !vec1 && !q8x && !q8r1 && is_q4_0 && x->ne[1] <= mv.max_cols && w->ne[0] <= mv.xs_max_k && xs[0] == 1;
+    const bool blocks  = !float_w && !vec1 && !q8x && !q8r1 && !vec_xs && x->ne[1] <= 4 && xs[0] == 1 && w->ne[0] % 32 == 0;
+    const bool vec     = vec_xs || blocks || q8x || q8r1 || vec1;
     // The matrix-op kernels stage weights through @ggml.weight.wmma16, which every weight type has.
     const bool wmma    = !vec && x->ne[1] > mv.max_cols && ggml_hrx_mul_mat_wmma_arch(ctx->device) &&
                          ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
@@ -315,8 +318,8 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // quants. Q4_0 dequantization is cheap: with K >= 8192 the extra workgroups of 128 x 128 tiles are faster
     // (gemma-4-31B, 512 columns: Q4_K/Q6_K ffn_gate 1.3-2.1x faster, Q4_0 K = 5376 1.0-1.25x, Q4_0 K >= 8192 0.86-0.95x).
     const bool wmma256 = wmma128 && ggml_hrx_mul_mat_tiles256(w, x);
-    desc.file   = vec1 ? "matmul/mul_mat_vec1.loom" : q8x ? "matmul/mul_mat_vec_q8x.loom" : wmma256 ? "matmul/mul_mat_wmma256.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
-    desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8x ? "ggml_mul_mat_vec_q8r" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
+    desc.file   = vec1 ? "matmul/mul_mat_vec1.loom" : (q8x || q8r1) ? "matmul/mul_mat_vec_q8x.loom" : wmma256 ? "matmul/mul_mat_wmma256.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
+    desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8r1 ? "ggml_mul_mat_vec_q8r1" : q8x ? "ggml_mul_mat_vec_q8r" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
     desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom", "motifs/q5_0.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_decode.loom" };
     if (wmma) {
         desc.libs.push_back("matmul/lib/mm_wmma.loom");
@@ -336,6 +339,9 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     }
     if (vec1) {
         desc.config.push_back({ "ggml.mul_mat.vec1_rows", "1" });
+    } else if (q8r1) {
+        desc.config.push_back({ "ggml.mul_mat.q8x_cols", "1" });
+        desc.config.push_back({ "ggml.mul_mat.q8r_slots", "2" });
     } else if (q8x) {
         desc.config.push_back({ "ggml.mul_mat.q8x_cols", std::to_string(x->ne[1]) });
         desc.config.push_back({ "ggml.mul_mat.q8r_slots", x->ne[1] <= 2 ? "2" : x->ne[1] <= 4 ? "4" : "8" });
