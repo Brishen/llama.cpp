@@ -290,9 +290,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %n_kt = index.div %kv_round, %c16 : index
   %d_chunks = index.div %d_size, %c8 : index
   %st_chunks = index.mul %d_chunks, %c16 : index
-  %c512_d = index.constant 512 : index
   %b2_kv = index.constant 2 : offset
-  %d_is_512 = index.cmp eq, %d_size, %c512_d : index
   %k_f16 = index.cmp eq, %k_type, %c0 : index
   %v_f16 = index.cmp eq, %v_type, %c0 : index
   %kv_f16 = scalar.andi %k_f16, %v_f16 : i1
@@ -350,16 +348,13 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
   %m_f, %l_f, %of0, %of1, %of2, %of3, %of4, %of5, %of6, %of7 = scf.for %kt = [%kt_lo to %kt_hi step %c1](%m = %neg_big : f32, %ls = %zero : f32, %a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>, %a4 = %init : vector<8xf32>, %a5 = %init : vector<8xf32>, %a6 = %init : vector<8xf32>, %a7 = %init : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
     %key0 = index.mul %kt, %c16 : index
-    // Stage K and V^T. f16 K and V: chunk c is key c / (D / 16), dims (c % (D / 16)) * 16, copied as halves.
-    // Else: chunk c is key c / (D / 8), dims (c % (D / 8)) * 8, through f32.
+    // Stage K and V^T. Chunk c is key c % 16, so the lanes of a subgroup write different keys: with one key for a
+    // subgroup all its V^T stores go to the same workgroup-memory bank.
+    // f16 K and V: dims (c / 16) * 16, copied as halves. Else: dims (c / 16) * 8, through f32.
     scf.if %kv_f16 {
       scf.for %ck = [%t to %d_size step %lanes] {
-        %key_l5 = index.div %ck, %c32 : index
-        %dc5 = index.rem %ck, %c32 : index
-        %key_l4 = index.div %ck, %c16 : index
-        %dc4 = index.rem %ck, %c16 : index
-        %key_l = scf.select %d_is_512, %key_l5, %key_l4 : index
-        %dc = scf.select %d_is_512, %dc5, %dc4 : index
+        %key_l = index.rem %ck, %c16 : index
+        %dc = index.div %ck, %c16 : index
         %d16 = index.mul %dc, %c16 : index
         %key = index.add %key0, %key_l : index
         %key_c = index.min %key, %n_kv1 : index
@@ -387,8 +382,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
       }
     } else {
       scf.for %ck = [%t to %st_chunks step %lanes] {
-        %key_l = index.div %ck, %d_chunks : index
-        %dc = index.rem %ck, %d_chunks : index
+        %key_l = index.rem %ck, %c16 : index
+        %dc = index.div %ck, %c16 : index
         %d8 = index.mul %dc, %c8 : index
         %key = index.add %key0, %key_l : index
         // Keys past n_kv load key n_kv - 1 (finite values; the mask gives them no weight), so the K and V loads are in
