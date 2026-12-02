@@ -1,4 +1,4 @@
-// FLASH_ATTN_EXT with the gfx11 wave32 matrix ops (WMMA) for many query rows, head size 256 or 512, the head
+// FLASH_ATTN_EXT with the gfx11 wave32 matrix ops (WMMA) for many query rows, head size 128, 256 or 512, the head
 // dimension split over subgroups (the design of loom-fun's gemma-4 flash2_d512 kernel).
 // A workgroup takes T tiles of 16 query rows and H query heads of one KV head (workgroup y = KV head * gqa / H + group).
 // Its subgroups are (row tile, head, part): part p owns the head dims 128 p .. 128 p + 127, so a workgroup has
@@ -13,7 +13,7 @@
 // Q is the scaled f16 copy of attention/fa_q_f16.loom: element ((i3 * n_head + h) * n_q + row) * D + d.
 // K and V strides are in halves (motifs/kv.loom); mask and output strides in elements.
 
-config.decl @ggml.fa.parts : %value: index where [range(%value, 2, 4)]
+config.decl @ggml.fa.parts : %value: index where [range(%value, 1, 4)]
 
 config.decl @ggml.fa.heads : %value: index where [range(%value, 1, 8)]
 
@@ -140,7 +140,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %ckt = index.assume %ckt_in [range(%ckt_in, 1, 2147483647)] : index
   %dec_nq = index.assume %dec_nq_in [range(%dec_nq_in, 1, 64)] : index
   %dec_g = index.assume %dec_g_in [range(%dec_g_in, 1, 64)] : index
-  %d_size = index.assume %d_size_in [range(%d_size_in, 256, 512)] : index
+  %d_size = index.assume %d_size_in [range(%d_size_in, 128, 512)] : index
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483647)] : index
   %gqa = index.assume %gqa_in [range(%gqa_in, 1, 64)] : index
   %n_q = index.assume %n_q_in [range(%n_q_in, 1, 2147483647)] : index
