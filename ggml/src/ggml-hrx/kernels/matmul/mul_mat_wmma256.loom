@@ -27,33 +27,21 @@ template.decl @ggml.mm.input8(%xf16: index, %input: buffer, %x_span: index, %col
 
 func.decl @ggml_hrx_mm_wmma_store(%dst: buffer, %d_span: index, %d_base: index, %d_s1: index, %col0: index, %n_cols: index, %row0: index, %n_rows: index, %acc: vector<8xf32>)
 
-// motifs/math.loom
-func.decl @ggml_hrx_tanh(%x: f32) -> (f32)
-
 // gelu(g) * u with the tanh approximation of ggml: 0.5 g (1 + tanh(sqrt(2 / pi) g (1 + 0.044715 g g))) u.
 func.def inline @ggml_hrx_mm_geglu8(%g: vector<8xf32>, %u: vector<8xf32>) -> (vector<8xf32>) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c8 = index.constant 8 : index
-  %half = scalar.constant 0.5 : f32
-  %one = scalar.constant 1.0 : f32
-  %coef_a = scalar.constant 0.044715 : f32
-  %sqrt_2_over_pi = scalar.constant 0.7978845608028654 : f32
-  %r = scf.for %i = [%c0 to %c8 step %c1](%acc = %g : vector<8xf32>) -> (vector<8xf32>) unroll {
-    %gi = vector.extract %g[%i] : vector<8xf32> -> f32
-    %ui = vector.extract %u[%i] : vector<8xf32> -> f32
-    %g2 = scalar.mulf %gi, %gi : f32
-    %in0 = scalar.fmaf %coef_a, %g2, %one : f32
-    %in1 = scalar.mulf %gi, %in0 : f32
-    %inner = scalar.mulf %sqrt_2_over_pi, %in1 : f32
-    %th = func.call @ggml_hrx_tanh(%inner) : (f32) -> (f32)
-    %one_t = scalar.addf %one, %th : f32
-    %hg = scalar.mulf %half, %gi : f32
-    %gl = scalar.mulf %hg, %one_t : f32
-    %v = scalar.mulf %gl, %ui : f32
-    %next = vector.insert %v into %acc[%i] : f32, vector<8xf32>
-    scf.yield %next : vector<8xf32>
-  }
+  %half = vector.splatf 0.5 : vector<8xf32>
+  %one = vector.splatf 1.0 : vector<8xf32>
+  %coef_a = vector.splatf 0.044715 : vector<8xf32>
+  %sqrt_2_over_pi = vector.splatf 0.7978845608028654 : vector<8xf32>
+  %g2 = vector.mulf %g, %g : vector<8xf32>
+  %in0 = vector.fmaf %coef_a, %g2, %one : vector<8xf32>
+  %in1 = vector.mulf %g, %in0 : vector<8xf32>
+  %inner = vector.mulf %sqrt_2_over_pi, %in1 : vector<8xf32>
+  %th = vector.tanhf<afn> %inner : vector<8xf32>
+  %one_t = vector.addf %one, %th : vector<8xf32>
+  %hg = vector.mulf %half, %g : vector<8xf32>
+  %gl = vector.mulf %hg, %one_t : vector<8xf32>
+  %r = vector.mulf %gl, %u : vector<8xf32>
   func.return %r : vector<8xf32>
 }
 
