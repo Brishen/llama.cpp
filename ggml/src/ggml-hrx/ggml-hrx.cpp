@@ -354,6 +354,8 @@ bool ggml_hrx_tensor_ref(const ggml_tensor * t, hrx_buffer_ref_t * ref) {
 }
 
 hrx_buffer_t ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size) {
+    // The caller writes new content.
+    ctx->x16_src = nullptr;
     if (size <= ctx->scratch_size) {
         return ctx->scratch;
     }
@@ -684,7 +686,7 @@ static int ggml_hrx_fused_moe_combine(const ggml_backend_hrx_context * ctx, cons
     return last;
 }
 
-static bool ggml_hrx_fused_mul_mat_geglu(const ggml_cgraph * cgraph, int i) {
+static bool ggml_hrx_fused_mul_mat_geglu(const ggml_hrx_device_context * dev, const ggml_cgraph * cgraph, int i) {
     if (i + 2 >= cgraph->n_nodes) {
         return false;
     }
@@ -702,7 +704,7 @@ static bool ggml_hrx_fused_mul_mat_geglu(const ggml_cgraph * cgraph, int i) {
     if (!ggml_node_has_n_uses(cgraph, i, 1) || !ggml_node_has_n_uses(cgraph, i + 1, 1)) {
         return false;
     }
-    return ggml_hrx_can_fuse_mul_mat_geglu(gate_mm, up_mm, glu);
+    return ggml_hrx_can_fuse_mul_mat_geglu(dev, gate_mm, up_mm, glu);
 }
 
 // Returns the MUL node that the RMS_NORM at index i can write, or nullptr.
@@ -785,11 +787,21 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
     if (!ggml_hrx_wait_uploads(ctx)) {
         return GGML_STATUS_FAILED;
     }
+    // Tensors of an earlier graph can have the same address.
+    ctx->x16_src = nullptr;
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+        // A node that writes the memory of the copied input makes the copy stale.
+        if (ctx->x16_src != nullptr) {
+            const ggml_tensor * src      = ctx->x16_src;
+            const ggml_tensor * src_root = src->view_src != nullptr ? src->view_src : src;
+            if (node->data == src->data || node->view_src == src_root || node == src_root) {
+                ctx->x16_src = nullptr;
+            }
         }
         static const ggml_op rope_norm_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
         if (node->op == GGML_OP_RMS_NORM && ggml_can_fuse(cgraph, i, rope_norm_ops, 3) &&
@@ -833,7 +845,7 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
                 return GGML_STATUS_FAILED;
             }
             i = moe_last;
-        } else if (node->op == GGML_OP_MUL_MAT && ggml_hrx_fused_mul_mat_geglu(cgraph, i)) {
+        } else if (node->op == GGML_OP_MUL_MAT && ggml_hrx_fused_mul_mat_geglu(ctx->device, cgraph, i)) {
             if (!ggml_hrx_op_mul_mat_geglu(ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
                 GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
                 return GGML_STATUS_FAILED;
