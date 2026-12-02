@@ -45,6 +45,8 @@ target.decl @ggml_wave32
 // motifs/kv.loom
 func.decl @ggml_hrx_kv_load8(%kv_type: index, %use: i1, %buf: buffer, %span: index, %row: index, %d: index) -> (vector<8xf32>)
 
+func.decl @ggml_hrx_kv_load8_raw(%kv_type: index, %buf: buffer, %row: index, %d: index) -> (vector<8xf32>)
+
 // Q^T for head dims dim .. dim + 15 of the lane's row (zeros if the row is past n_q).
 func.def inline @ggml_hrx_fad_q16(%q: buffer, %q_span: index, %q_row: index, %row_ok: i1, %dim: index) -> (vector<16xf16>) {
   %c15 = index.constant 15 : index
@@ -284,6 +286,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %v_head = index.add %vo2, %vo3 : index
   %m_row = index.mul %row_q, %m1 : index
   %kv_round = index.add %n_kv, %c15 : index
+  %n_kv1 = index.sub %n_kv, %c1 : index
   %n_kt = index.div %kv_round, %c16 : index
   %d_chunks = index.div %d_size, %c8 : index
   %st_chunks = index.mul %d_chunks, %c16 : index
@@ -347,17 +350,19 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
       %dc = index.rem %ck, %d_chunks : index
       %d8 = index.mul %dc, %c8 : index
       %key = index.add %key0, %key_l : index
-      %key_ok = index.cmp ult, %key, %n_kv : index
-      %kr = index.mul %key, %k1 : index
+      // Keys past n_kv load key n_kv - 1 (finite values; the mask gives them no weight), so the K and V loads are in
+      // flight together.
+      %key_c = index.min %key, %n_kv1 : index
+      %kr = index.mul %key_c, %k1 : index
       %k_row = index.add %k_head, %kr : index
-      %kv8 = func.call @ggml_hrx_kv_load8(%k_type, %key_ok, %k_noalias, %k_span, %k_row, %d8) : (index, i1, buffer, index, index, index) -> (vector<8xf32>)
+      %kv8 = func.call @ggml_hrx_kv_load8_raw(%k_type, %k_noalias, %k_row, %d8) : (index, buffer, index, index) -> (vector<8xf32>)
+      %vr = index.mul %key_c, %v1 : index
+      %v_row = index.add %v_head, %vr : index
+      %vv8 = func.call @ggml_hrx_kv_load8_raw(%v_type, %v_noalias, %v_row, %d8) : (index, buffer, index, index) -> (vector<8xf32>)
       %kh8 = vector.fptrunc %kv8 : vector<8xf32> to vector<8xf16>
       %kl = index.assume %key_l [range(%key_l, 0, 15)] : index
       %dl = index.assume %d8 [range(%d8, 0, 504)] : index
       vector.store %kh8, %k_view[%kl, %dl] : vector<8xf16>, view<16x520xf16>
-      %vr = index.mul %key, %v1 : index
-      %v_row = index.add %v_head, %vr : index
-      %vv8 = func.call @ggml_hrx_kv_load8(%v_type, %key_ok, %v_noalias, %v_span, %v_row, %d8) : (index, i1, buffer, index, index, index) -> (vector<8xf32>)
       %vh8 = vector.fptrunc %vv8 : vector<8xf32> to vector<8xf16>
       scf.for %i = [%c0 to %c8 step %c1] unroll {
         %vi = vector.extract %vh8[%i] : vector<8xf16> -> f16
@@ -396,7 +401,26 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
       scf.yield %s_sum : vector<8xf32>
     }
 
-    // Mask: element e is key key0 + l / 16 + 2 e of the row. Keys past n_kv and rows past n_q are -inf.
+    // Mask: element e is key key0 + l / 16 + 2 e of the row. Keys past n_kv and rows past n_q are -inf. A tile
+    // whose flag is 2 (mask all 0 for this row tile) needs no mask loads.
+    %tf_row = index.add %tile_g0, %w_tile : index
+    %tf0 = index.mul %tf_row, %f_kt : index
+    %tf_raw = index.add %tf0, %kt : index
+    %tfi = index.assume %tf_raw [range(%tf_raw, 0, 2147483646)] : index
+    %tf_in0 = index.cmp ult, %tfi, %f_span : index
+    %tf_in = scalar.andi %has_flags, %tf_in0 : i1
+    %tfv = scf.if %tf_in -> (i32) {
+      %tfview = buffer.view %flags[%b0] : buffer -> view<[%f_span]xi32>
+      %x = view.load %tfview[%tfi] : view<[%f_span]xi32> -> i32
+      scf.yield %x : i32
+    } else {
+      %z1 = scalar.constant 1 : i32
+      scf.yield %z1 : i32
+    }
+    %two_i = scalar.constant 2 : i32
+    %all_zero = scalar.cmpi eq, %tfv, %two_i : i32
+    %no_zero_tile = scalar.cmpi ne, %tfv, %two_i : i32
+    %need_mask = scalar.andi %has_mask, %no_zero_tile : i1
     %key_lane = index.add %key0, %lhalf : index
     %mvec = scf.for %e = [%c0 to %c8 step %c1](%mv = %zero8 : vector<8xf32>) -> (vector<8xf32>) unroll {
       %e2 = index.mul %e, %c2 : index
@@ -404,7 +428,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
       %k_in = index.cmp ult, %kpos, %n_kv : index
       %k_ok = scf.select %row_ok, %k_in, %row_ok : i1
       %mval = scf.if %k_ok -> (f32) {
-        %mm = scf.if %has_mask -> (f32) {
+        %mm = scf.if %need_mask -> (f32) {
           %mi_raw = index.add %m_row, %kpos : index
           %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483646)] : index
           %m_ok = index.cmp ult, %mi, %m_span : index

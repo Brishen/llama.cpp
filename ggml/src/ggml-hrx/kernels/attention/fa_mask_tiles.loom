@@ -1,5 +1,7 @@
-// Live tiles of a FLASH_ATTN_EXT mask for attention/flash_attn_dsplit.loom: flags[qt * n_kt + kt] = 1 if some
-// mask value of rows 16 qt .. 16 qt + 15 (below n_q) and keys 16 kt .. 16 kt + 15 (below n_kv) is not -inf, else 0.
+// Live tiles of a FLASH_ATTN_EXT mask for attention/flash_attn_dsplit.loom: flags[qt * n_kt + kt] for rows
+// 16 qt .. 16 qt + 15 (below n_q) and keys 16 kt .. 16 kt + 15 (below n_kv): 0 if every mask value is -inf, 2 if
+// every one is 0 (the kernel skips the mask loads: causal and sliding-window masks are 0 for most live tiles),
+// else 1.
 // The kernel skips the key tiles that are masked for all rows of a workgroup (sliding-window layers: most of the
 // KV cache; causal layers: the keys after the last row).
 // One workgroup of 256 work items (16 x 16 values) for each tile.
@@ -42,17 +44,20 @@ kernel.def target(@ggml_wave32) export("ggml_fa_mask_tiles") @ggml_fa_mask_tiles
   %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483646)] : index
   %m_ok = index.cmp ult, %mi, %m_span : index
   %ok = scalar.andi %in, %m_ok : i1
-  %live_f = scf.if %ok -> (f32) {
+  %live_f, %nz_f = scf.if %ok -> (f32, f32) {
     %view = buffer.view %mask_noalias[%b0] : buffer -> view<[%m_span]xf16>
     %mh = view.load %view[%mi] : view<[%m_span]xf16> -> f16
     %mf = scalar.extf %mh : f16 to f32
     %live = scalar.cmpf ogt, %mf, %neg_half : f32
     %lf = scf.select %live, %one_f, %zero : f32
-    scf.yield %lf : f32
+    %nz = scalar.cmpf une, %mf, %zero : f32
+    %nf = scf.select %nz, %one_f, %zero : f32
+    scf.yield %lf, %nf : f32, f32
   } else {
-    scf.yield %zero : f32
+    scf.yield %zero, %zero : f32, f32
   }
   %any = kernel.workgroup.reduce<maxnumf> %live_f : f32
+  %any_nz = kernel.workgroup.reduce<maxnumf> %nz_f : f32
   %lead = index.cmp eq, %t, %c0 : index
   scf.if %lead {
     %fi0 = index.mul %qt, %n_kt : index
@@ -61,9 +66,12 @@ kernel.def target(@ggml_wave32) export("ggml_fa_mask_tiles") @ggml_fa_mask_tiles
     %f_ok = index.cmp ult, %fi, %f_span : index
     scf.if %f_ok {
       %flag_on = scalar.cmpf ogt, %any, %zero : f32
+      %has_nz = scalar.cmpf ogt, %any_nz, %zero : f32
       %one_i = scalar.constant 1 : i32
+      %two_i = scalar.constant 2 : i32
       %zero_i = scalar.constant 0 : i32
-      %flag = scf.select %flag_on, %one_i, %zero_i : i32
+      %live_flag = scf.select %has_nz, %one_i, %two_i : i32
+      %flag = scf.select %flag_on, %live_flag, %zero_i : i32
       %fview = buffer.view %flags_noalias[%b0] : buffer -> view<[%f_span]xi32>
       view.store %flag, %fview[%fi] : i32, view<[%f_span]xi32>
     }
