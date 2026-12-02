@@ -23,21 +23,27 @@ static int ggml_hrx_mul_mat_weight_type(ggml_type type) {
         case GGML_TYPE_Q6_K: return 4;
         case GGML_TYPE_Q4_K: return 5;
         case GGML_TYPE_Q5_K: return 6;
+        case GGML_TYPE_Q5_0: return 9;
         default:             return -1;
     }
 }
 
-// Weight type config value of the matrix-op kernels (@ggml.weight.wmma16): the quantized types above, 7 for F16 and
-// 8 for F32 (motifs/float.loom).
+// Weight type config value of the matrix-op kernels (@ggml.weight.wmma16): the quantized types above, 7 for F16,
+// 8 for F32 and 10 for BF16 (motifs/float.loom).
 static int ggml_hrx_mul_mat_wmma_weight_type(ggml_type type) {
     switch (type) {
-        case GGML_TYPE_F16: return 7;
-        case GGML_TYPE_F32: return 8;
-        default:            return ggml_hrx_mul_mat_weight_type(type);
+        case GGML_TYPE_F16:  return 7;
+        case GGML_TYPE_F32:  return 8;
+        case GGML_TYPE_BF16: return 10;
+        default:             return ggml_hrx_mul_mat_weight_type(type);
     }
 }
 
-// Weight strides and spans are in halves. Q4_0, Q8_0 and Q6_K blocks have only 2-byte alignment.
+static bool ggml_hrx_mul_mat_float_weights(ggml_type type) {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
+}
+
+// Weight strides and spans are in halves. Q4_0, Q8_0, Q5_0 and Q6_K blocks have only 2-byte alignment.
 static bool ggml_hrx_mul_mat_weight_strides(const ggml_tensor * w, int64_t s[GGML_MAX_DIMS]) {
     if (w->view_offs % 2 != 0) {
         return false;
@@ -95,11 +101,11 @@ static bool ggml_hrx_src1_allows(const ggml_tensor * node, ggml_prec prec) {
     return p == GGML_PREC_UNDEFINED || p >= prec;
 }
 
-// f32 weights (matmul/mul_mat_f32.loom), for small matrices such as the mixture-of-experts router.
+// f32, f16 and bf16 weights (matmul/mul_mat_f32.loom), for small matrices such as the mixture-of-experts router.
 static bool ggml_hrx_supports_mul_mat_f32(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
-    if ((w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16) || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+    if (!ggml_hrx_mul_mat_float_weights(w->type) || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
         ggml_is_empty(op)) {
         return false;
     }
@@ -131,7 +137,7 @@ static bool ggml_hrx_op_mul_mat_f32(ggml_backend_hrx_context * ctx, const ggml_t
     }
     desc.symbol = vec8 ? "ggml_mul_mat_f32_row8" : x->ne[1] <= 8 ? "ggml_mul_mat_f32_row" : "ggml_mul_mat_f32";
     desc.libs   = { "matmul/lib/mm_core.loom" };
-    desc.config = { { "ggml.mul_mat.f32_w16", w->type == GGML_TYPE_F16 ? "1" : "0" } };
+    desc.config = { { "ggml.mul_mat.f32_w16", w->type == GGML_TYPE_F16 ? "1" : w->type == GGML_TYPE_BF16 ? "2" : "0" } };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { w->ne[1], x->ne[1], x->ne[2] * x->ne[3] },
         {
             w->ne[0], w->ne[1], x->ne[1], x->ne[2], x->ne[2] / w->ne[2], x->ne[3] / w->ne[3],
@@ -152,7 +158,7 @@ bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_t
     if (ggml_hrx_mul_mat_is_fwht(op)) {
         return true;
     }
-    if (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16) {
+    if (ggml_hrx_mul_mat_float_weights(w->type)) {
         return ggml_hrx_supports_mul_mat_f32(dev, op);
     }
     if (ggml_hrx_mul_mat_weight_type(w->type) < 0 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
@@ -222,8 +228,9 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     ggml_hrx_elem_strides(node, ds);
 
     const ggml_hrx_mul_mat_vec_tune & mv = ctx->device->tune->mul_mat_vec[w->type];
-    // f32 and f16 weights: the matrix-op kernels (motifs/float.loom) for many columns, else matmul/mul_mat_f32.loom.
-    const bool float_w = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16;
+    // f32, f16 and bf16 weights: the matrix-op kernels (motifs/float.loom) for many columns, else
+    // matmul/mul_mat_f32.loom.
+    const bool float_w = ggml_hrx_mul_mat_float_weights(w->type);
     if (float_w && !(x->ne[1] > std::max<int64_t>(8, mv.max_cols) && w->ne[0] % 32 == 0 &&
                      ggml_hrx_mul_mat_wmma_arch(ctx->device) && ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
                      ggml_hrx_mul_mat_use_wmma(node, xs) && ggml_hrx_mul_mat_weight_strides(w, ws))) {
@@ -244,10 +251,8 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     const bool vec_xs  = !vec1 && !q8x && is_q4_0 && x->ne[1] <= mv.max_cols && w->ne[0] <= mv.xs_max_k && xs[0] == 1;
     const bool blocks  = !float_w && !vec1 && !q8x && !vec_xs && x->ne[1] <= 4 && xs[0] == 1 && w->ne[0] % 32 == 0;
     const bool vec     = vec_xs || blocks || q8x || vec1;
-    // The matrix-op kernels stage weights through @ggml.weight.wmma16 (Q4_0, Q8_0, Q4_K, Q6_K, F16, F32).
-    const bool wmma_type = is_q4_0 || w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
-                           w->type == GGML_TYPE_Q6_K || float_w;
-    const bool wmma    = !vec && wmma_type && x->ne[1] > mv.max_cols && ggml_hrx_mul_mat_wmma_arch(ctx->device) &&
+    // The matrix-op kernels stage weights through @ggml.weight.wmma16, which every weight type has.
+    const bool wmma    = !vec && x->ne[1] > mv.max_cols && ggml_hrx_mul_mat_wmma_arch(ctx->device) &&
                          ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
                          ggml_hrx_mul_mat_use_wmma(node, xs);
 
@@ -267,7 +272,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     const bool wmma256 = wmma128 && x->ne[1] > 128 && (!is_q4_0 || w->ne[0] < 8192);
     desc.file   = vec1 ? "matmul/mul_mat_vec1.loom" : q8x ? "matmul/mul_mat_vec_q8x.loom" : wmma256 ? "matmul/mul_mat_wmma256.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
     desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8x ? "ggml_mul_mat_vec_q8r" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
-    desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_decode.loom" };
+    desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom", "motifs/q5_0.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_decode.loom" };
     if (wmma) {
         desc.libs.push_back("matmul/lib/mm_wmma.loom");
         desc.libs.push_back("motifs/wmma.loom");
@@ -408,7 +413,7 @@ bool ggml_hrx_op_mul_mat_geglu(ggml_backend_hrx_context * ctx, const ggml_tensor
     ggml_hrx_kernel_desc desc;
     desc.file   = "matmul/mul_mat_vec1.loom";
     desc.symbol = "ggml_mul_mat_vec1_geglu";
-    desc.libs   = { "motifs/q4_k.loom", "motifs/math.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_decode.loom" };
+    desc.libs   = { "motifs/q4_k.loom", "motifs/q5_0.loom", "motifs/math.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_decode.loom" };
     desc.config = {
         { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(wg->type)) },
         { "ggml.mul_mat.vec1_rows", "1" },
@@ -465,7 +470,7 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     desc.file   = "matmul/mul_mat_vec1.loom";
     desc.symbol = "ggml_mul_mat_id_vec1";
     desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom",
-                    "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_decode.loom" };
+                    "motifs/q5_0.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_decode.loom" };
     desc.config = {
         { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(as->type)) },
         { "ggml.mul_mat.vec1_rows", "1" },
@@ -477,12 +482,10 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     const int64_t n_slots   = ids->ne[0];
     const int64_t n_tokens  = ids->ne[1];
     const int64_t n_entries = n_slots * n_tokens;
-    const bool    wmma_type = as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q8_0 || as->type == GGML_TYPE_Q4_K ||
-                              as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K;
     static constexpr int64_t grouped_min_tokens = 16;
     // The list kernel counts with workgroup-memory atomics (any number of entries); the tiles are workgroups in y.
     const int64_t t_max_64 = (n_entries + 63) / 64 + as->ne[2] + 1;
-    if (wmma_type && n_tokens >= grouped_min_tokens && n_tokens <= 65535 && n_slots <= 65535 && as->ne[2] <= 1023 &&
+    if (n_tokens >= grouped_min_tokens && n_tokens <= 65535 && n_slots <= 65535 && as->ne[2] <= 1023 &&
         t_max_64 <= ctx->device->arch->max_workgroups_yz &&
         ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
         ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && ctx->device->arch->wave32) {
@@ -517,7 +520,7 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         ggml_hrx_kernel_desc gdesc;
         gdesc.file   = "matmul/mul_mat_id_wmma.loom";
         gdesc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom",
-                         "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_wmma.loom", "motifs/wmma.loom" };
+                         "motifs/q5_0.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_wmma.loom", "motifs/wmma.loom" };
         gdesc.config = {
             { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(as->type)) },
             { "ggml.mul_mat.x_f16", "1" },
