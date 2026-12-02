@@ -312,6 +312,10 @@ bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tens
     if (ext_factor != 0.0f || n_dims < 0 || n_dims % 2 != 0 || n_dims > a->ne[0] || a->ne[0] % 2 != 0) {
         return false;
     }
+    // The kernels rotate the first n_dims values. An offset (ggml_rope_set_offset) is not supported.
+    if (ggml_get_op_params_i32(op, 15) != 0) {
+        return false;
+    }
     if (pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) || pos->ne[0] != a->ne[2]) {
         return false;
     }

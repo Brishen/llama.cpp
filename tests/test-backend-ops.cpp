@@ -14521,6 +14521,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rope(type, {128, 32, 2, 1}, 32, GGML_ROPE_TYPE_NEOX, 512, 1.4245f, 0.7465f, 1.4245f, false, 0, true, true, 32));
     }
 
+    // an offset without YaRN (ext_factor 0), for backends that do not support YaRN (e.g. gemma4v vision)
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+        test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, 32, 2, 1}, 32, mode, 512, 1.0f, 0.0f, 1.0f, false, 0, true, false, 32));
+    }
+
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_VISION}) {
             for (bool truncate : {false, true}) {
