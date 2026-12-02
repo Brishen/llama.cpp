@@ -462,7 +462,9 @@ bool ggml_hrx_can_fuse_mul_mat_geglu(const ggml_hrx_device_context * dev, const 
     if (!ggml_hrx_mul_mat_weight_strides(wg, s) || ggml_nbytes(wg) > INT_MAX) {
         return false;
     }
-    const bool one_col = ggml_is_contiguous(x) && ggml_nelements(x) == wg->ne[0] && ggml_nelements(glu) == wg->ne[1];
+    // The one-column kernel reads x while it writes the result. The tile kernel reads its f16 copy.
+    const bool one_col = ggml_is_contiguous(x) && ggml_nelements(x) == wg->ne[0] && ggml_nelements(glu) == wg->ne[1] &&
+                         !ggml_hrx_mem_overlap(glu, x);
     return one_col || ggml_hrx_mul_mat_geglu_tiles(dev, gate_mm, up_mm, glu);
 }
 

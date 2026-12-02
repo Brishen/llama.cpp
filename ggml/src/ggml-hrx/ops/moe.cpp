@@ -151,6 +151,10 @@ bool ggml_hrx_can_moe_combine(const ggml_hrx_device_context * dev, const ggml_te
     const ggml_tensor * a = mul->src[0];
     const ggml_tensor * w = mul->src[1];
     int64_t             s[GGML_MAX_DIMS];
+    // The kernel reads the experts and the weights while it writes out.
+    if (ggml_hrx_mem_overlap(out, a) || ggml_hrx_mem_overlap(out, w)) {
+        return false;
+    }
     return mul->op == GGML_OP_MUL && a->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
            out->type == GGML_TYPE_F32 && a->ne[3] == 1 && w->ne[0] == 1 && w->ne[1] == a->ne[1] &&
            w->ne[2] == a->ne[2] && w->ne[3] == 1 && a->nb[0] == sizeof(float) && out->nb[0] == sizeof(float) &&
