@@ -228,11 +228,11 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
                 { q_ref, q16_ref })) {
             return false;
         }
-        // 16 subgroups: row tiles x heads x parts. Part p owns head dims 128 p .. 128 p + 127, so S is computed once
-        // for all dims. The heads of a workgroup share a KV head (heads divides gqa).
+        // 8 subgroups for D <= 256 (LDS fits 2 WGs per CU for barrier/memory overlap), 16 for D == 512.
+        const int64_t max_waves = parts <= 2 ? 8 : 16;
         int64_t       heads = 1;
         for (int64_t hc : { 4, 2 }) {
-            if (!decode && gqa % hc == 0 && hc * parts <= 16) {
+            if (!decode && gqa % hc == 0 && hc * parts <= max_waves) {
                 heads = hc;
                 break;
             }
@@ -253,7 +253,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         desc.config = {
             { "ggml.fa.parts", std::to_string(parts) },
             { "ggml.fa.heads", std::to_string(heads) },
-            { "ggml.fa.tiles", std::to_string(decode ? d_tiles : std::min<int64_t>(8, 16 / (parts * heads))) },
+            { "ggml.fa.tiles", std::to_string(decode ? d_tiles : std::min<int64_t>(8, max_waves / (parts * heads))) },
             { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
             { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
             { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },

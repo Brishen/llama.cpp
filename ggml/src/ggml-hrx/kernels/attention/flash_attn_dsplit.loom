@@ -67,8 +67,85 @@ func.def inline @ggml_hrx_fad_q16(%q: buffer, %q_span: index, %q_row: index, %ro
   func.return %qh : vector<16xf16>
 }
 
+// K stage views specialized by parts so LDS is sized to D (136/264/520 halves per key row).
+template.decl @ggml.fad.k_store16(%parts: index, %k_tile: buffer, %kl: index, %dl: index, %v: vector<16xf16>)
+
+template.def<@ggml.fad.k_store16> device @ggml_hrx_fad_k_store16_p1(%parts: index, %k_tile: buffer, %kl: index, %dl: index, %v: vector<16xf16>) where [eq(%parts, 1)] {
+  %b0 = index.constant 0 : offset
+  %d = index.assume %dl [range(%dl, 0, 112)] : index
+  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x136xf16>
+  vector.store %v, %k_view[%kl, %d] : vector<16xf16>, view<16x136xf16>
+  template.return
+}
+
+template.def<@ggml.fad.k_store16> device @ggml_hrx_fad_k_store16_p2(%parts: index, %k_tile: buffer, %kl: index, %dl: index, %v: vector<16xf16>) where [eq(%parts, 2)] {
+  %b0 = index.constant 0 : offset
+  %d = index.assume %dl [range(%dl, 0, 240)] : index
+  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x264xf16>
+  vector.store %v, %k_view[%kl, %d] : vector<16xf16>, view<16x264xf16>
+  template.return
+}
+
+template.def<@ggml.fad.k_store16> device @ggml_hrx_fad_k_store16_p4(%parts: index, %k_tile: buffer, %kl: index, %dl: index, %v: vector<16xf16>) where [eq(%parts, 4)] {
+  %b0 = index.constant 0 : offset
+  %d = index.assume %dl [range(%dl, 0, 496)] : index
+  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x520xf16>
+  vector.store %v, %k_view[%kl, %d] : vector<16xf16>, view<16x520xf16>
+  template.return
+}
+
+template.decl @ggml.fad.k_store8(%parts: index, %k_tile: buffer, %kl: index, %dl: index, %v: vector<8xf16>)
+
+template.def<@ggml.fad.k_store8> device @ggml_hrx_fad_k_store8_p1(%parts: index, %k_tile: buffer, %kl: index, %dl: index, %v: vector<8xf16>) where [eq(%parts, 1)] {
+  %b0 = index.constant 0 : offset
+  %d = index.assume %dl [range(%dl, 0, 120)] : index
+  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x136xf16>
+  vector.store %v, %k_view[%kl, %d] : vector<8xf16>, view<16x136xf16>
+  template.return
+}
+
+template.def<@ggml.fad.k_store8> device @ggml_hrx_fad_k_store8_p2(%parts: index, %k_tile: buffer, %kl: index, %dl: index, %v: vector<8xf16>) where [eq(%parts, 2)] {
+  %b0 = index.constant 0 : offset
+  %d = index.assume %dl [range(%dl, 0, 248)] : index
+  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x264xf16>
+  vector.store %v, %k_view[%kl, %d] : vector<8xf16>, view<16x264xf16>
+  template.return
+}
+
+template.def<@ggml.fad.k_store8> device @ggml_hrx_fad_k_store8_p4(%parts: index, %k_tile: buffer, %kl: index, %dl: index, %v: vector<8xf16>) where [eq(%parts, 4)] {
+  %b0 = index.constant 0 : offset
+  %d = index.assume %dl [range(%dl, 0, 504)] : index
+  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x520xf16>
+  vector.store %v, %k_view[%kl, %d] : vector<8xf16>, view<16x520xf16>
+  template.return
+}
+
 // acc + K[0 .. 15][dim .. dim + 15] Q^T[dim .. dim + 15][rows]: one 16-dim step of S^T.
-func.def inline @ggml_hrx_fad_qk(%k_tile: buffer, %dim: index, %qh: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+template.decl @ggml.fad.qk(%parts: index, %k_tile: buffer, %dim: index, %qh: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>)
+
+template.def<@ggml.fad.qk> device @ggml_hrx_fad_qk_p1(%parts: index, %k_tile: buffer, %dim: index, %qh: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) where [eq(%parts, 1)] {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %b0 = index.constant 0 : offset
+  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x136xf16>
+  %kf = vector.fragment.load<lhs> %k_view[%c0, %dim] shape [%c16, %c16] : view<16x136xf16> -> vector<16xf16>
+  %qf = vector.fragment<rhs> %qh shape [%c16, %c16] : vector<16xf16>
+  %s = vector.mma %kf, %qf, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  template.return %s : vector<8xf32>
+}
+
+template.def<@ggml.fad.qk> device @ggml_hrx_fad_qk_p2(%parts: index, %k_tile: buffer, %dim: index, %qh: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) where [eq(%parts, 2)] {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %b0 = index.constant 0 : offset
+  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x264xf16>
+  %kf = vector.fragment.load<lhs> %k_view[%c0, %dim] shape [%c16, %c16] : view<16x264xf16> -> vector<16xf16>
+  %qf = vector.fragment<rhs> %qh shape [%c16, %c16] : vector<16xf16>
+  %s = vector.mma %kf, %qf, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  template.return %s : vector<8xf32>
+}
+
+template.def<@ggml.fad.qk> device @ggml_hrx_fad_qk_p4(%parts: index, %k_tile: buffer, %dim: index, %qh: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) where [eq(%parts, 4)] {
   %c0 = index.constant 0 : index
   %c16 = index.constant 16 : index
   %b0 = index.constant 0 : offset
@@ -76,11 +153,64 @@ func.def inline @ggml_hrx_fad_qk(%k_tile: buffer, %dim: index, %qh: vector<16xf1
   %kf = vector.fragment.load<lhs> %k_view[%c0, %dim] shape [%c16, %c16] : view<16x520xf16> -> vector<16xf16>
   %qf = vector.fragment<rhs> %qh shape [%c16, %c16] : vector<16xf16>
   %s = vector.mma %kf, %qf, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
-  func.return %s : vector<8xf32>
+  template.return %s : vector<8xf32>
+}
+
+// V^T scalar f16 stores specialized by parts (sized to D).
+template.decl @ggml.fad.vt_store1(%parts: index, %vt_tile: buffer, %dr: index, %kl: index, %v: f16)
+
+template.def<@ggml.fad.vt_store1> device @ggml_hrx_fad_vt_store1_p1(%parts: index, %vt_tile: buffer, %dr: index, %kl: index, %v: f16) where [eq(%parts, 1)] {
+  %b0 = index.constant 0 : offset
+  %r = index.assume %dr [range(%dr, 0, 127)] : index
+  %vt_view = buffer.view %vt_tile[%b0] : buffer -> view<128x24xf16>
+  view.store %v, %vt_view[%r, %kl] : f16, view<128x24xf16>
+  template.return
+}
+
+template.def<@ggml.fad.vt_store1> device @ggml_hrx_fad_vt_store1_p2(%parts: index, %vt_tile: buffer, %dr: index, %kl: index, %v: f16) where [eq(%parts, 2)] {
+  %b0 = index.constant 0 : offset
+  %r = index.assume %dr [range(%dr, 0, 255)] : index
+  %vt_view = buffer.view %vt_tile[%b0] : buffer -> view<256x24xf16>
+  view.store %v, %vt_view[%r, %kl] : f16, view<256x24xf16>
+  template.return
+}
+
+template.def<@ggml.fad.vt_store1> device @ggml_hrx_fad_vt_store1_p4(%parts: index, %vt_tile: buffer, %dr: index, %kl: index, %v: f16) where [eq(%parts, 4)] {
+  %b0 = index.constant 0 : offset
+  %r = index.assume %dr [range(%dr, 0, 511)] : index
+  %vt_view = buffer.view %vt_tile[%b0] : buffer -> view<512x24xf16>
+  view.store %v, %vt_view[%r, %kl] : f16, view<512x24xf16>
+  template.return
 }
 
 // alpha acc + V^T[dim .. dim + 15][keys] P^T: the output fragment of head dims dim .. dim + 15.
-func.def inline @ggml_hrx_fad_pv(%vt_tile: buffer, %dim: index, %pt: vector<16xf16>, %alpha: vector<8xf32>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+template.decl @ggml.fad.pv(%parts: index, %vt_tile: buffer, %dim: index, %pt: vector<16xf16>, %alpha: vector<8xf32>, %acc: vector<8xf32>) -> (vector<8xf32>)
+
+template.def<@ggml.fad.pv> device @ggml_hrx_fad_pv_p1(%parts: index, %vt_tile: buffer, %dim: index, %pt: vector<16xf16>, %alpha: vector<8xf32>, %acc: vector<8xf32>) -> (vector<8xf32>) where [eq(%parts, 1)] {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %b0 = index.constant 0 : offset
+  %vt_view = buffer.view %vt_tile[%b0] : buffer -> view<128x24xf16>
+  %vf = vector.fragment.load<lhs> %vt_view[%dim, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<16xf16>
+  %pf = vector.fragment<rhs> %pt shape [%c16, %c16] : vector<16xf16>
+  %scaled = vector.mulf %acc, %alpha : vector<8xf32>
+  %o = vector.mma %vf, %pf, %scaled : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  template.return %o : vector<8xf32>
+}
+
+template.def<@ggml.fad.pv> device @ggml_hrx_fad_pv_p2(%parts: index, %vt_tile: buffer, %dim: index, %pt: vector<16xf16>, %alpha: vector<8xf32>, %acc: vector<8xf32>) -> (vector<8xf32>) where [eq(%parts, 2)] {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %b0 = index.constant 0 : offset
+  %vt_view = buffer.view %vt_tile[%b0] : buffer -> view<256x24xf16>
+  %vf = vector.fragment.load<lhs> %vt_view[%dim, %c0] shape [%c16, %c16] : view<256x24xf16> -> vector<16xf16>
+  %pf = vector.fragment<rhs> %pt shape [%c16, %c16] : vector<16xf16>
+  %scaled = vector.mulf %acc, %alpha : vector<8xf32>
+  %o = vector.mma %vf, %pf, %scaled : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  template.return %o : vector<8xf32>
+}
+
+template.def<@ggml.fad.pv> device @ggml_hrx_fad_pv_p4(%parts: index, %vt_tile: buffer, %dim: index, %pt: vector<16xf16>, %alpha: vector<8xf32>, %acc: vector<8xf32>) -> (vector<8xf32>) where [eq(%parts, 4)] {
   %c0 = index.constant 0 : index
   %c16 = index.constant 16 : index
   %b0 = index.constant 0 : offset
@@ -89,7 +219,7 @@ func.def inline @ggml_hrx_fad_pv(%vt_tile: buffer, %dim: index, %pt: vector<16xf
   %pf = vector.fragment<rhs> %pt shape [%c16, %c16] : vector<16xf16>
   %scaled = vector.mulf %acc, %alpha : vector<8xf32>
   %o = vector.mma %vf, %pf, %scaled : vector<16xf16>, vector<16xf16>, vector<8xf32>
-  func.return %o : vector<8xf32>
+  template.return %o : vector<8xf32>
 }
 
 // Stores acc * inv_l: element e is head dim dim + lhalf + 2 e of the row at o_row.
@@ -222,17 +352,29 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %h = index.add %h01, %h_in : index
   %q_noalias, %k_noalias, %v_noalias, %dst_noalias = buffer.assume.noalias %q, %k, %v, %dst : buffer, buffer, buffer, buffer
 
-  // Workgroup memory: K [16 keys][520] f16 (16640 bytes), V^T [512 dims][24] f16 (24576 bytes),
-  // S^T parts [16 subgroups][16 x 16] f32 (16384 bytes).
-  %k_bytes = index.constant 16640 : offset
+  // Workgroup memory sized to parts (D) and waves:
+  // K [16][D + 8] f16, V^T [D][24] f16, S^T [waves * 16][16] f32 (unused when parts == 1).
+  %is_p1 = index.cmp eq, %parts, %c1 : index
+  %is_p2 = index.cmp eq, %parts, %c2 : index
+  %kb_1 = index.constant 4352 : offset
+  %kb_2 = index.constant 8448 : offset
+  %kb_4 = index.constant 16640 : offset
+  %kb_24 = scf.select %is_p2, %kb_2, %kb_4 : offset
+  %k_bytes = scf.select %is_p1, %kb_1, %kb_24 : offset
   %k_tile = buffer.alloca<workgroup> align(16) %k_bytes : buffer
-  %k_view = buffer.view %k_tile[%b0] : buffer -> view<16x520xf16>
-  %vt_bytes = index.constant 24576 : offset
+  %vtb_1 = index.constant 6144 : offset
+  %vtb_2 = index.constant 12288 : offset
+  %vtb_4 = index.constant 24576 : offset
+  %vtb_24 = scf.select %is_p2, %vtb_2, %vtb_4 : offset
+  %vt_bytes = scf.select %is_p1, %vtb_1, %vtb_24 : offset
   %vt_tile = buffer.alloca<workgroup> align(16) %vt_bytes : buffer
-  %vt_view = buffer.view %vt_tile[%b0] : buffer -> view<512x24xf16>
-  %s_bytes = index.constant 16384 : offset
+  %b1024 = index.constant 1024 : offset
+  %sb_min = index.constant 16 : offset
+  %sb_w = index.scale %waves, %b1024 : index, offset -> offset
+  %s_bytes = scf.select %is_p1, %sb_min, %sb_w : offset
   %s_tile = buffer.alloca<workgroup> align(16) %s_bytes : buffer
-  %s_view = buffer.view %s_tile[%b0] : buffer -> view<256x16xf32>
+  %s_rows = index.mul %waves, %c16 : index
+  %s_view = buffer.view %s_tile[%b0] : buffer -> view<[%s_rows]x16xf32>
 
   // The row of this lane, and the first S part of its row tile and head.
   %lrow = index.rem %l, %c16 : index
@@ -372,12 +514,11 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
         %vh16 = vector.load %v_src[%c0] : view<16xf16> -> vector<16xf16>
         %kl = index.assume %key_l [range(%key_l, 0, 15)] : index
         %dl = index.assume %d16 [range(%d16, 0, 496)] : index
-        vector.store %kh16, %k_view[%kl, %dl] : vector<16xf16>, view<16x520xf16>
+        template.apply<@ggml.fad.k_store16>(%parts, %k_tile, %kl, %dl, %kh16) : (index, buffer, index, index, vector<16xf16>) -> ()
         scf.for %i = [%c0 to %c16 step %c1] unroll {
           %vi = vector.extract %vh16[%i] : vector<16xf16> -> f16
           %dr_raw = index.add %d16, %i : index
-          %dr = index.assume %dr_raw [range(%dr_raw, 0, 511)] : index
-          view.store %vi, %vt_view[%dr, %kl] : f16, view<512x24xf16>
+          template.apply<@ggml.fad.vt_store1>(%parts, %vt_tile, %dr_raw, %kl, %vi) : (index, buffer, index, index, f16) -> ()
         }
       }
     } else {
@@ -398,36 +539,41 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
         %kh8 = vector.fptrunc %kv8 : vector<8xf32> to vector<8xf16>
         %kl = index.assume %key_l [range(%key_l, 0, 15)] : index
         %dl = index.assume %d8 [range(%d8, 0, 504)] : index
-        vector.store %kh8, %k_view[%kl, %dl] : vector<8xf16>, view<16x520xf16>
+        template.apply<@ggml.fad.k_store8>(%parts, %k_tile, %kl, %dl, %kh8) : (index, buffer, index, index, vector<8xf16>) -> ()
         %vh8 = vector.fptrunc %vv8 : vector<8xf32> to vector<8xf16>
         scf.for %i = [%c0 to %c8 step %c1] unroll {
           %vi = vector.extract %vh8[%i] : vector<8xf16> -> f16
           %dr_raw = index.add %d8, %i : index
-          %dr = index.assume %dr_raw [range(%dr_raw, 0, 511)] : index
-          view.store %vi, %vt_view[%dr, %kl] : f16, view<512x24xf16>
+          template.apply<@ggml.fad.vt_store1>(%parts, %vt_tile, %dr_raw, %kl, %vi) : (index, buffer, index, index, f16) -> ()
         }
       }
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
     // This subgroup's part of S^T (16 keys x 16 rows), then the sum of the parts of its row tile and head.
-    %sp0 = func.call @ggml_hrx_fad_qk(%k_tile, %dim0, %q0, %init) : (buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp1 = func.call @ggml_hrx_fad_qk(%k_tile, %dim1, %q1, %sp0) : (buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp2 = func.call @ggml_hrx_fad_qk(%k_tile, %dim2, %q2, %sp1) : (buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp3 = func.call @ggml_hrx_fad_qk(%k_tile, %dim3, %q3, %sp2) : (buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp4 = func.call @ggml_hrx_fad_qk(%k_tile, %dim4, %q4, %sp3) : (buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp5 = func.call @ggml_hrx_fad_qk(%k_tile, %dim5, %q5, %sp4) : (buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp6 = func.call @ggml_hrx_fad_qk(%k_tile, %dim6, %q6, %sp5) : (buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp7 = func.call @ggml_hrx_fad_qk(%k_tile, %dim7, %q7, %sp6) : (buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    vector.fragment.store<result> %sp7, %s_view[%my_s, %c0] shape [%c16, %c16] : vector<8xf32>, view<256x16xf32>
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %s_sum = scf.for %pi = [%c0 to %parts step %c1](%sacc = %zero8 : vector<8xf32>) -> (vector<8xf32>) {
-      %pso = index.mul %pi, %c16 : index
-      %ps = index.add %part_first, %pso : index
-      %psi = index.assume %ps [range(%ps, 0, 240)] : index
-      %sp = vector.fragment.load<result> %s_view[%psi, %c0] shape [%c16, %c16] : view<256x16xf32> -> vector<8xf32>
-      %sacc2 = vector.addf %sacc, %sp : vector<8xf32>
-      scf.yield %sacc2 : vector<8xf32>
+    %sp0 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim0, %q0, %init) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %sp1 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim1, %q1, %sp0) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %sp2 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim2, %q2, %sp1) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %sp3 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim3, %q3, %sp2) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %sp4 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim4, %q4, %sp3) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %sp5 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim5, %q5, %sp4) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %sp6 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim6, %q6, %sp5) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %sp7 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim7, %q7, %sp6) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %multi_part = index.cmp ugt, %parts, %c1 : index
+    %s_sum = scf.if %multi_part -> (vector<8xf32>) {
+      vector.fragment.store<result> %sp7, %s_view[%my_s, %c0] shape [%c16, %c16] : vector<8xf32>, view<[%s_rows]x16xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %sr = scf.for %pi = [%c0 to %parts step %c1](%sacc = %zero8 : vector<8xf32>) -> (vector<8xf32>) {
+        %pso = index.mul %pi, %c16 : index
+        %ps = index.add %part_first, %pso : index
+        %psi = index.assume %ps [range(%ps, 0, 240)] : index
+        %sp = vector.fragment.load<result> %s_view[%psi, %c0] shape [%c16, %c16] : view<[%s_rows]x16xf32> -> vector<8xf32>
+        %sacc2 = vector.addf %sacc, %sp : vector<8xf32>
+        scf.yield %sacc2 : vector<8xf32>
+      }
+      scf.yield %sr : vector<8xf32>
+    } else {
+      scf.yield %sp7 : vector<8xf32>
     }
     %s_capped = scf.if %has_softcap -> (vector<8xf32>) {
       %sd = vector.divf %s_sum, %softcap_v : vector<8xf32>
@@ -515,14 +661,14 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
     %pt_f = vector.interleave<0> %even, %odd : vector<8xf32>, vector<8xf32> -> vector<16xf32>
     %pt = vector.fptrunc %pt_f : vector<16xf32> to vector<16xf16>
     %alpha_v = vector.splat %alpha : vector<8xf32>
-    %on0 = func.call @ggml_hrx_fad_pv(%vt_tile, %dim0, %pt, %alpha_v, %a0) : (buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on1 = func.call @ggml_hrx_fad_pv(%vt_tile, %dim1, %pt, %alpha_v, %a1) : (buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on2 = func.call @ggml_hrx_fad_pv(%vt_tile, %dim2, %pt, %alpha_v, %a2) : (buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on3 = func.call @ggml_hrx_fad_pv(%vt_tile, %dim3, %pt, %alpha_v, %a3) : (buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on4 = func.call @ggml_hrx_fad_pv(%vt_tile, %dim4, %pt, %alpha_v, %a4) : (buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on5 = func.call @ggml_hrx_fad_pv(%vt_tile, %dim5, %pt, %alpha_v, %a5) : (buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on6 = func.call @ggml_hrx_fad_pv(%vt_tile, %dim6, %pt, %alpha_v, %a6) : (buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on7 = func.call @ggml_hrx_fad_pv(%vt_tile, %dim7, %pt, %alpha_v, %a7) : (buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on0 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim0, %pt, %alpha_v, %a0) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on1 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim1, %pt, %alpha_v, %a1) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on2 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim2, %pt, %alpha_v, %a2) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on3 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim3, %pt, %alpha_v, %a3) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on4 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim4, %pt, %alpha_v, %a4) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on5 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim5, %pt, %alpha_v, %a5) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on6 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim6, %pt, %alpha_v, %a6) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on7 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim7, %pt, %alpha_v, %a7) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
     // The next tile overwrites the stages and the S parts.
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.yield %m_new, %l_new, %on0, %on1, %on2, %on3, %on4, %on5, %on6, %on7 : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
