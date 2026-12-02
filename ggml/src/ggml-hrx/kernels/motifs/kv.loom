@@ -62,3 +62,44 @@ func.def inline @ggml_hrx_kv_load8(%kv_type: index, %use: i1, %buf: buffer, %spa
   }
   func.return %r : vector<8xf32>
 }
+
+// ggml_hrx_kv_load8 without the bounds check: the caller makes sure that the row is in the buffer, so the loads of
+// several rows can be in flight together.
+func.def inline @ggml_hrx_kv_load8_raw(%kv_type: index, %buf: buffer, %row: index, %d: index) -> (vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c17 = index.constant 17 : index
+  %c32 = index.constant 32 : index
+  %b2 = index.constant 2 : offset
+  %is_q8 = index.cmp eq, %kv_type, %c1 : index
+  %r = scf.if %is_q8 -> (vector<8xf32>) {
+    %blk = index.div %d, %c32 : index
+    %in_blk = index.rem %d, %c32 : index
+    %blk_half = index.mul %blk, %c17 : index
+    %base = index.add %row, %blk_half : index
+    %d_byte = index.scale %base, %b2 : index, offset -> offset
+    %q_half_rel = index.div %in_blk, %c2 : index
+    %q_half0 = index.add %base, %c1 : index
+    %q_half = index.add %q_half0, %q_half_rel : index
+    %q_byte = index.scale %q_half, %b2 : index, offset -> offset
+    %d_view = buffer.view %buf[%d_byte] : buffer -> view<1xf16>
+    %q_view = buffer.view %buf[%q_byte] : buffer -> view<4xi16>
+    %scale_h = view.load %d_view[%c0] : view<1xf16> -> f16
+    %scale = scalar.extf %scale_h : f16 to f32
+    %q16 = vector.load %q_view[%c0] : view<4xi16> -> vector<4xi16>
+    %q8 = vector.bitcast %q16 : vector<4xi16> to vector<8xi8>
+    %qf = vector.sitofp %q8 : vector<8xi8> to vector<8xf32>
+    %scale8 = vector.splat %scale : vector<8xf32>
+    %f = vector.mulf %qf, %scale8 : vector<8xf32>
+    scf.yield %f : vector<8xf32>
+  } else {
+    %idx = index.add %row, %d : index
+    %byte = index.scale %idx, %b2 : index, offset -> offset
+    %view = buffer.view %buf[%byte] : buffer -> view<8xf16>
+    %h = vector.load %view[%c0] : view<8xf16> -> vector<8xf16>
+    %f = vector.extf %h : vector<8xf16> to vector<8xf32>
+    scf.yield %f : vector<8xf32>
+  }
+  func.return %r : vector<8xf32>
+}

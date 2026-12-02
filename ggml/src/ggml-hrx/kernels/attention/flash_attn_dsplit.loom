@@ -32,6 +32,14 @@ config.decl @ggml.fa.v_type : %value: index where [range(%value, 0, 1)]
 // of the KV cache; causal layers: the keys up to the last row).
 config.decl @ggml.fa.has_flags : %value: index where [range(%value, 0, 1)]
 
+// 1 (decode: few query rows): the rows of a KV head are its dec_g query heads x dec_nq query rows (row
+// r = g * dec_nq + iq, the order of the Q copy), so a KV tile serves all its query heads; n_head is the number of
+// KV heads and gqa 1. The KV tiles are split into n_chunks chunks of ckt tiles (workgroup z = i3 * n_chunks +
+// chunk); with more than one chunk, the workgroup writes the record m, l, 0, 0, acc[D] (acc not divided by l) of
+// row iq, head h and its chunk at ((i3 * n_head_q + h) * dec_nq + iq) * n_chunks + chunk instead of the output
+// (attention/flash_attn_combine.loom).
+config.decl @ggml.fa.decode : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
 
 // motifs/kv.loom
@@ -121,10 +129,15 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %waves = index.mul %w0, %parts : index
   %lanes = index.mul %waves, %c32 : index
   kernel.launch.config workgroups(%row_groups, %n_groups, %ne3) workgroup_size(%lanes, %one, %one) : index
-} launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %n_q_in: index, %n_head_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %softcap_bits: index, %f_kt_in: index, %f_span_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %flags: buffer, %dst: buffer) {
+} launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %n_q_in: index, %n_head_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %softcap_bits: index, %f_kt_in: index, %f_span_in: index, %n_chunks_in: index, %ckt_in: index, %dec_nq_in: index, %dec_g_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %flags: buffer, %dst: buffer) {
   %f_kt = index.assume %f_kt_in [range(%f_kt_in, 1, 2147483647)] : index
   %f_span = index.assume %f_span_in [range(%f_span_in, 1, 2147483647)] : index
   %has_flags_i = config.get @ggml.fa.has_flags : index
+  %decode_i = config.get @ggml.fa.decode : index
+  %n_chunks = index.assume %n_chunks_in [range(%n_chunks_in, 1, 65535)] : index
+  %ckt = index.assume %ckt_in [range(%ckt_in, 1, 2147483647)] : index
+  %dec_nq = index.assume %dec_nq_in [range(%dec_nq_in, 1, 64)] : index
+  %dec_g = index.assume %dec_g_in [range(%dec_g_in, 1, 64)] : index
   %d_size = index.assume %d_size_in [range(%d_size_in, 256, 512)] : index
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483647)] : index
   %gqa = index.assume %gqa_in [range(%gqa_in, 1, 64)] : index
@@ -164,6 +177,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %zero = scalar.constant 0.0 : f32
   %one_f = scalar.constant 1.0 : f32
   %neg_big = scalar.constant -3.0e38 : f32
+  %ninf_bits_r = scalar.constant -8388608 : i32
   %neg_half = scalar.constant -1.0e38 : f32
   %ninf_bits = scalar.constant -8388608 : i32
   %ninf = scalar.bitcast %ninf_bits : i32 to f32
@@ -193,7 +207,9 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %w_tile = index.div %wh0, %heads : index
   %rg = kernel.workgroup.id<x> : index
   %gy = kernel.workgroup.id<y> : index
-  %i3 = kernel.workgroup.id<z> : index
+  %gz = kernel.workgroup.id<z> : index
+  %i3 = index.div %gz, %n_chunks : index
+  %chunk = index.rem %gz, %n_chunks : index
   %groups_kv0 = index.div %gqa, %heads : index
   %groups_kv = index.assume %groups_kv0 [range(%groups_kv0, 1, 8)] : index
   %h_kv = index.div %gy, %groups_kv : index
@@ -225,6 +241,13 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %row0 = index.mul %tile_g, %c16 : index
   %row = index.add %row0, %lrow : index
   %row_ok = index.cmp ult, %row, %n_q : index
+  %is_decode = index.cmp ne, %decode_i, %c0 : index
+  %dec_iq = index.rem %row, %dec_nq : index
+  %dec_gi = index.div %row, %dec_nq : index
+  %row_q = scf.select %is_decode, %dec_iq, %row : index
+  %h_dg = index.mul %h, %dec_g : index
+  %h_dec = index.add %h_dg, %dec_gi : index
+  %h_out = scf.select %is_decode, %h_dec, %h : index
   %my_s = index.mul %wv, %c16 : index
   %part_first0 = index.mul %wh0, %parts : index
   %part_first = index.mul %part_first0, %c16 : index
@@ -259,7 +282,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %vo2 = index.mul %h_kv, %v2 : index
   %vo3 = index.mul %i3, %v3 : index
   %v_head = index.add %vo2, %vo3 : index
-  %m_row = index.mul %row, %m1 : index
+  %m_row = index.mul %row_q, %m1 : index
   %kv_round = index.add %n_kv, %c15 : index
   %n_kt = index.div %kv_round, %c16 : index
   %d_chunks = index.div %d_size, %c8 : index
@@ -308,8 +331,13 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %hi_x = index.cast %hi_i : i32 to index
   %kt_lo0 = scf.select %has_flags, %lo_x, %c0 : index
   %kt_hi0 = scf.select %has_flags, %hi_x, %n_kt : index
-  %kt_hi = index.min %kt_hi0, %n_kt : index
-  %kt_lo = index.min %kt_lo0, %kt_hi : index
+  %kt_hi1 = index.min %kt_hi0, %n_kt : index
+  // This workgroup's chunk of KV tiles.
+  %ch_lo = index.mul %chunk, %ckt : index
+  %ch_hi = index.add %ch_lo, %ckt : index
+  %kt_lo1 = index.max %kt_lo0, %ch_lo : index
+  %kt_hi = index.min %kt_hi1, %ch_hi : index
+  %kt_lo = index.min %kt_lo1, %kt_hi : index
   %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
   %m_f, %l_f, %of0, %of1, %of2, %of3, %of4, %of5, %of6, %of7 = scf.for %kt = [%kt_lo to %kt_hi step %c1](%m = %neg_big : f32, %ls = %zero : f32, %a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>, %a4 = %init : vector<8xf32>, %a5 = %init : vector<8xf32>, %a6 = %init : vector<8xf32>, %a7 = %init : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
     %key0 = index.mul %kt, %c16 : index
@@ -444,12 +472,56 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %l_safe = scf.select %l_zero, %one_f, %l_f : f32
   %inv_l = scalar.divf %one_f, %l_safe : f32
   %inv_v = vector.splat %inv_l : vector<8xf32>
-  %oo1 = index.mul %h, %o1 : index
-  %oo2 = index.mul %row, %o2 : index
+  %oo1 = index.mul %h_out, %o1 : index
+  %oo2 = index.mul %row_q, %o2 : index
   %oo3 = index.mul %i3, %o3 : index
   %oo12 = index.add %oo1, %oo2 : index
   %o_row = index.add %oo12, %oo3 : index
-  scf.if %row_ok {
+  %split = index.cmp ugt, %n_chunks, %c1 : index
+  %not_split = index.cmp ule, %n_chunks, %c1 : index
+  // Split: the record of this row and chunk (l = 0: no live key, m = -inf for the combine).
+  %rec_ok = scalar.andi %row_ok, %split : i1
+  scf.if %rec_ok {
+    %nhq = index.mul %n_head, %dec_g : index
+    %rh0 = index.mul %i3, %nhq : index
+    %rh = index.add %rh0, %h_out : index
+    %rq0 = index.mul %rh, %dec_nq : index
+    %rq = index.add %rq0, %row_q : index
+    %rc0 = index.mul %rq, %n_chunks : index
+    %rec = index.add %rc0, %chunk : index
+    %c4r = index.constant 4 : index
+    %rec_len = index.add %d_size, %c4r : index
+    %rec_base = index.mul %rec, %rec_len : index
+    %acc_base = index.add %rec_base, %c4r : index
+    %one_v = vector.splat %one_f : vector<8xf32>
+    func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %acc_base, %dim0, %lhalf, %of0, %one_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
+    func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %acc_base, %dim1, %lhalf, %of1, %one_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
+    func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %acc_base, %dim2, %lhalf, %of2, %one_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
+    func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %acc_base, %dim3, %lhalf, %of3, %one_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
+    func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %acc_base, %dim4, %lhalf, %of4, %one_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
+    func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %acc_base, %dim5, %lhalf, %of5, %one_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
+    func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %acc_base, %dim6, %lhalf, %of6, %one_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
+    func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %acc_base, %dim7, %lhalf, %of7, %one_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
+    %part0 = index.cmp eq, %part, %c0 : index
+    %lead_l = index.cmp eq, %lhalf, %c0 : index
+    %lead = scalar.andi %part0, %lead_l : i1
+    scf.if %lead {
+      %ninf_r = scalar.bitcast %ninf_bits_r : i32 to f32
+      %no_live = scalar.cmpf oeq, %l_f, %zero : f32
+      %m_rec = scf.select %no_live, %ninf_r, %m_f : f32
+      %r_view = buffer.view %dst_noalias[%b0] : buffer -> view<[%o_span]xf32>
+      %ri0 = index.assume %rec_base [range(%rec_base, 0, 2147483640)] : index
+      %ri1_raw = index.add %ri0, %c1 : index
+      %ri1 = index.assume %ri1_raw [range(%ri1_raw, 0, 2147483640)] : index
+      %r_ok = index.cmp ult, %ri1, %o_span : index
+      scf.if %r_ok {
+        view.store %m_rec, %r_view[%ri0] : f32, view<[%o_span]xf32>
+        view.store %l_f, %r_view[%ri1] : f32, view<[%o_span]xf32>
+      }
+    }
+  }
+  %out_ok = scalar.andi %row_ok, %not_split : i1
+  scf.if %out_ok {
     func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %o_row, %dim0, %lhalf, %of0, %inv_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
     func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %o_row, %dim1, %lhalf, %of1, %inv_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
     func.call @ggml_hrx_fad_store(%dst_noalias, %o_span, %o_row, %dim2, %lhalf, %of2, %inv_v) : (buffer, index, index, index, index, vector<8xf32>, vector<8xf32>)
