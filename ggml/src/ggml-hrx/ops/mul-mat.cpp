@@ -213,6 +213,42 @@ static bool ggml_hrx_mul_mat_use_wmma(const ggml_tensor * node, const int64_t xs
     return xs[0] == 1;
 }
 
+// Row stride of the f16 input copy: K rounded up to 64, plus 64 (see matmul/x_f16.loom).
+static int64_t ggml_hrx_mul_mat_x16_stride(int64_t k_size) {
+    return (k_size + 63) / 64 * 64 + 64;
+}
+
+// Makes the f16 copy of x (matmul/x_f16.loom) at the start of a scratch buffer of at least scratch_bytes: n_batch
+// batches of n_cols rows. A matmul that follows with the same input reuses the copy (attn_q, attn_k and attn_v;
+// ffn_gate and ffn_up). Returns nullptr on failure.
+static hrx_buffer_t ggml_hrx_mul_mat_x16(ggml_backend_hrx_context * ctx, const ggml_tensor * x, int64_t n_cols,
+                                         int64_t n_batch, int64_t ne12, const int64_t xs[GGML_MAX_DIMS],
+                                         size_t scratch_bytes) {
+    const int64_t k_size     = x->ne[0];
+    const int64_t x16_stride = ggml_hrx_mul_mat_x16_stride(k_size);
+    const int64_t x16_n      = n_batch * n_cols * x16_stride;
+    if (ctx->x16_src == x && ctx->x16_stride == x16_stride && scratch_bytes <= ctx->scratch_size) {
+        return ctx->scratch;
+    }
+    hrx_buffer_t     scratch = ggml_hrx_scratch(ctx, scratch_bytes);
+    hrx_buffer_ref_t x_ref;
+    if (scratch == nullptr || !ggml_hrx_tensor_ref(x, &x_ref)) {
+        return nullptr;
+    }
+    const hrx_buffer_ref_t x16_ref = { scratch, 0, (size_t) x16_n * sizeof(ggml_fp16_t) };
+    ggml_hrx_kernel_desc   desc;
+    desc.file   = "matmul/x_f16.loom";
+    desc.symbol = "ggml_mul_mat_x_f16";
+    if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc), { x16_stride / 8, n_cols, n_batch },
+            { k_size, x16_stride, n_cols, ne12, xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(float)), x16_n },
+            { x_ref, x16_ref })) {
+        return nullptr;
+    }
+    ctx->x16_src    = x;
+    ctx->x16_stride = x16_stride;
+    return scratch;
+}
+
 bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     if (ggml_hrx_mul_mat_is_fwht(node)) {
         return ggml_hrx_op_fwht(ctx, node);
@@ -335,26 +371,16 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     }
 
     if (wmma128) {
-        const int64_t k_size     = w->ne[0];
-        const int64_t x16_stride = (k_size + 63) / 64 * 64 + 64;
+        const int64_t x16_stride = ggml_hrx_mul_mat_x16_stride(w->ne[0]);
         const int64_t n_cols     = x->ne[1];
         const int64_t x16_n      = n_batch * n_cols * x16_stride;
-        hrx_buffer_t  scratch    = ggml_hrx_scratch(ctx, (size_t) x16_n * sizeof(ggml_fp16_t));
-        hrx_buffer_ref_t w_ref, x_ref, d_ref;
-        if (scratch == nullptr || !ggml_hrx_tensor_ref(w, &w_ref) || !ggml_hrx_tensor_ref(x, &x_ref) ||
-            !ggml_hrx_tensor_ref(node, &d_ref)) {
+        const size_t  x16_bytes  = (size_t) x16_n * sizeof(ggml_fp16_t);
+        hrx_buffer_t  scratch    = ggml_hrx_mul_mat_x16(ctx, x, n_cols, n_batch, x->ne[2], xs, x16_bytes);
+        hrx_buffer_ref_t w_ref, d_ref;
+        if (scratch == nullptr || !ggml_hrx_tensor_ref(w, &w_ref) || !ggml_hrx_tensor_ref(node, &d_ref)) {
             return false;
         }
-        const hrx_buffer_ref_t x16_ref = { scratch, 0, (size_t) x16_n * sizeof(ggml_fp16_t) };
-
-        ggml_hrx_kernel_desc cdesc;
-        cdesc.file   = "matmul/x_f16.loom";
-        cdesc.symbol = "ggml_mul_mat_x_f16";
-        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, cdesc), { x16_stride / 8, n_cols, n_batch },
-                { k_size, x16_stride, n_cols, x->ne[2], xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(float)), x16_n },
-                { x_ref, x16_ref })) {
-            return false;
-        }
+        const hrx_buffer_ref_t x16_ref = { scratch, 0, x16_bytes };
         return ggml_hrx_dispatch_refs(ctx, kernel, workload,
             {
                 w->ne[0], w->ne[1], x->ne[1], x->ne[2], x->ne[2] / w->ne[2], x->ne[3] / w->ne[3],
@@ -491,7 +517,7 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && ctx->device->arch->wave32) {
         const int64_t k_size     = as->ne[0];
         const int64_t ne11       = b->ne[1];
-        const int64_t x16_stride = (k_size + 63) / 64 * 64 + 64;
+        const int64_t x16_stride = ggml_hrx_mul_mat_x16_stride(k_size);
         const int64_t x16_n      = n_tokens * ne11 * x16_stride;
         const size_t  x16_bytes  = ((size_t) x16_n * sizeof(ggml_fp16_t) + 255) / 256 * 256;
         // Tiles of 64 entries when an expert has fewer than 192 on average (gemma-4-26B-A4B, 512 / 2048 tokens: 32 / 128), else 128.
@@ -499,9 +525,11 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         const int64_t t_max      = (n_entries + tile_w - 1) / tile_w + as->ne[2] + 1;
         const int64_t list_n     = 1 + 3 * t_max + n_entries;
         const size_t  list_bytes = (size_t) list_n * sizeof(int32_t);
-        hrx_buffer_t  scratch    = ggml_hrx_scratch(ctx, x16_bytes + list_bytes);
-        hrx_buffer_ref_t w_ref, x_ref, i_ref, s_ref, d_ref;
-        if (scratch == nullptr || !ggml_hrx_tensor_ref(as, &w_ref) || !ggml_hrx_tensor_ref(b, &x_ref) ||
+        // The copy has one batch for each token (b has 3 dims).
+        const int64_t xs_copy[GGML_MAX_DIMS] = { xs[0], xs[1], xs[2], 0 };
+        hrx_buffer_t  scratch    = ggml_hrx_mul_mat_x16(ctx, b, ne11, n_tokens, n_tokens, xs_copy, x16_bytes + list_bytes);
+        hrx_buffer_ref_t w_ref, i_ref, s_ref, d_ref;
+        if (scratch == nullptr || !ggml_hrx_tensor_ref(as, &w_ref) ||
             !ggml_hrx_tensor_ref(ids, &i_ref) || !ggml_hrx_tensor_ref(sc != nullptr ? sc : as, &s_ref) ||
             !ggml_hrx_tensor_ref(node, &d_ref)) {
             return false;
@@ -509,14 +537,6 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         const hrx_buffer_ref_t x16_ref  = { scratch, 0, (size_t) x16_n * sizeof(ggml_fp16_t) };
         const hrx_buffer_ref_t list_ref = { scratch, x16_bytes, list_bytes };
 
-        ggml_hrx_kernel_desc cdesc;
-        cdesc.file   = "matmul/x_f16.loom";
-        cdesc.symbol = "ggml_mul_mat_x_f16";
-        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, cdesc), { x16_stride / 8, ne11, n_tokens },
-                { k_size, x16_stride, ne11, n_tokens, xs[1], xs[2], 0, (int64_t) (ggml_nbytes(b) / sizeof(float)), x16_n },
-                { x_ref, x16_ref })) {
-            return false;
-        }
         ggml_hrx_kernel_desc gdesc;
         gdesc.file   = "matmul/mul_mat_id_wmma.loom";
         gdesc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom",
