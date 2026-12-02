@@ -290,6 +290,12 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %n_kt = index.div %kv_round, %c16 : index
   %d_chunks = index.div %d_size, %c8 : index
   %st_chunks = index.mul %d_chunks, %c16 : index
+  %c512_d = index.constant 512 : index
+  %b2_kv = index.constant 2 : offset
+  %d_is_512 = index.cmp eq, %d_size, %c512_d : index
+  %k_f16 = index.cmp eq, %k_type, %c0 : index
+  %v_f16 = index.cmp eq, %v_type, %c0 : index
+  %kv_f16 = scalar.andi %k_f16, %v_f16 : i1
   %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
 
   // Key tiles kt_lo .. kt_hi - 1: the range of the tiles that are live for a row tile of this workgroup.
@@ -344,31 +350,67 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
   %m_f, %l_f, %of0, %of1, %of2, %of3, %of4, %of5, %of6, %of7 = scf.for %kt = [%kt_lo to %kt_hi step %c1](%m = %neg_big : f32, %ls = %zero : f32, %a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>, %a4 = %init : vector<8xf32>, %a5 = %init : vector<8xf32>, %a6 = %init : vector<8xf32>, %a7 = %init : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
     %key0 = index.mul %kt, %c16 : index
-    // Stage K and V^T: chunk c is key c / (D / 8), dims (c % (D / 8)) * 8.
-    scf.for %ck = [%t to %st_chunks step %lanes] {
-      %key_l = index.div %ck, %d_chunks : index
-      %dc = index.rem %ck, %d_chunks : index
-      %d8 = index.mul %dc, %c8 : index
-      %key = index.add %key0, %key_l : index
-      // Keys past n_kv load key n_kv - 1 (finite values; the mask gives them no weight), so the K and V loads are in
-      // flight together.
-      %key_c = index.min %key, %n_kv1 : index
-      %kr = index.mul %key_c, %k1 : index
-      %k_row = index.add %k_head, %kr : index
-      %kv8 = func.call @ggml_hrx_kv_load8_raw(%k_type, %k_noalias, %k_row, %d8) : (index, buffer, index, index) -> (vector<8xf32>)
-      %vr = index.mul %key_c, %v1 : index
-      %v_row = index.add %v_head, %vr : index
-      %vv8 = func.call @ggml_hrx_kv_load8_raw(%v_type, %v_noalias, %v_row, %d8) : (index, buffer, index, index) -> (vector<8xf32>)
-      %kh8 = vector.fptrunc %kv8 : vector<8xf32> to vector<8xf16>
-      %kl = index.assume %key_l [range(%key_l, 0, 15)] : index
-      %dl = index.assume %d8 [range(%d8, 0, 504)] : index
-      vector.store %kh8, %k_view[%kl, %dl] : vector<8xf16>, view<16x520xf16>
-      %vh8 = vector.fptrunc %vv8 : vector<8xf32> to vector<8xf16>
-      scf.for %i = [%c0 to %c8 step %c1] unroll {
-        %vi = vector.extract %vh8[%i] : vector<8xf16> -> f16
-        %dr_raw = index.add %d8, %i : index
-        %dr = index.assume %dr_raw [range(%dr_raw, 0, 511)] : index
-        view.store %vi, %vt_view[%dr, %kl] : f16, view<512x24xf16>
+    // Stage K and V^T. f16 K and V: chunk c is key c / (D / 16), dims (c % (D / 16)) * 16, copied as halves.
+    // Else: chunk c is key c / (D / 8), dims (c % (D / 8)) * 8, through f32.
+    scf.if %kv_f16 {
+      scf.for %ck = [%t to %d_size step %lanes] {
+        %key_l5 = index.div %ck, %c32 : index
+        %dc5 = index.rem %ck, %c32 : index
+        %key_l4 = index.div %ck, %c16 : index
+        %dc4 = index.rem %ck, %c16 : index
+        %key_l = scf.select %d_is_512, %key_l5, %key_l4 : index
+        %dc = scf.select %d_is_512, %dc5, %dc4 : index
+        %d16 = index.mul %dc, %c16 : index
+        %key = index.add %key0, %key_l : index
+        %key_c = index.min %key, %n_kv1 : index
+        %kr = index.mul %key_c, %k1 : index
+        %k_row = index.add %k_head, %kr : index
+        %k_idx = index.add %k_row, %d16 : index
+        %k_byte = index.scale %k_idx, %b2_kv : index, offset -> offset
+        %k_src = buffer.view %k_noalias[%k_byte] : buffer -> view<16xf16>
+        %kh16 = vector.load %k_src[%c0] : view<16xf16> -> vector<16xf16>
+        %vr = index.mul %key_c, %v1 : index
+        %v_row = index.add %v_head, %vr : index
+        %v_idx = index.add %v_row, %d16 : index
+        %v_byte = index.scale %v_idx, %b2_kv : index, offset -> offset
+        %v_src = buffer.view %v_noalias[%v_byte] : buffer -> view<16xf16>
+        %vh16 = vector.load %v_src[%c0] : view<16xf16> -> vector<16xf16>
+        %kl = index.assume %key_l [range(%key_l, 0, 15)] : index
+        %dl = index.assume %d16 [range(%d16, 0, 496)] : index
+        vector.store %kh16, %k_view[%kl, %dl] : vector<16xf16>, view<16x520xf16>
+        scf.for %i = [%c0 to %c16 step %c1] unroll {
+          %vi = vector.extract %vh16[%i] : vector<16xf16> -> f16
+          %dr_raw = index.add %d16, %i : index
+          %dr = index.assume %dr_raw [range(%dr_raw, 0, 511)] : index
+          view.store %vi, %vt_view[%dr, %kl] : f16, view<512x24xf16>
+        }
+      }
+    } else {
+      scf.for %ck = [%t to %st_chunks step %lanes] {
+        %key_l = index.div %ck, %d_chunks : index
+        %dc = index.rem %ck, %d_chunks : index
+        %d8 = index.mul %dc, %c8 : index
+        %key = index.add %key0, %key_l : index
+        // Keys past n_kv load key n_kv - 1 (finite values; the mask gives them no weight), so the K and V loads are in
+        // flight together.
+        %key_c = index.min %key, %n_kv1 : index
+        %kr = index.mul %key_c, %k1 : index
+        %k_row = index.add %k_head, %kr : index
+        %kv8 = func.call @ggml_hrx_kv_load8_raw(%k_type, %k_noalias, %k_row, %d8) : (index, buffer, index, index) -> (vector<8xf32>)
+        %vr = index.mul %key_c, %v1 : index
+        %v_row = index.add %v_head, %vr : index
+        %vv8 = func.call @ggml_hrx_kv_load8_raw(%v_type, %v_noalias, %v_row, %d8) : (index, buffer, index, index) -> (vector<8xf32>)
+        %kh8 = vector.fptrunc %kv8 : vector<8xf32> to vector<8xf16>
+        %kl = index.assume %key_l [range(%key_l, 0, 15)] : index
+        %dl = index.assume %d8 [range(%d8, 0, 504)] : index
+        vector.store %kh8, %k_view[%kl, %dl] : vector<8xf16>, view<16x520xf16>
+        %vh8 = vector.fptrunc %vv8 : vector<8xf32> to vector<8xf16>
+        scf.for %i = [%c0 to %c8 step %c1] unroll {
+          %vi = vector.extract %vh8[%i] : vector<8xf16> -> f16
+          %dr_raw = index.add %d8, %i : index
+          %dr = index.assume %dr_raw [range(%dr_raw, 0, 511)] : index
+          view.store %vi, %vt_view[%dr, %kl] : f16, view<512x24xf16>
+        }
       }
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
