@@ -136,7 +136,15 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     const bool    decode_1kv = decode && k->ne[2] == 1 && q->ne[1] > 1;
     if (!rows && !decode_1kv && ctx->device->arch->wave32 && gqa_waves > 0) {
         const int64_t d          = q->ne[0];
-        const int64_t max_chunks = k->ne[2] == 1 ? 32 : 16;
+        // Head size 512, 8 subgroups and 16384 or more keys: attention/flash_attn_gqa_wg.loom loads each K and V row
+        // once for the workgroup and shares it through workgroup memory. With flash_attn_gqa.loom each subgroup
+        // loads each row, and the loads stay under the memory bandwidth. 32768 positions, Q8_0: gemma-4-31B global
+        // layer 1137 -> 829 us, gemma-4-26B-A4B 540 -> 407 us, gemma-4-E2B 262 -> 241 us.
+        // It is not used where llama-bench decode did not gain, whatever the time of the kernel alone:
+        // - fewer keys: gemma-4-26B-A4B at 8192 positions 58.7 -> 56.9 t/s (kernel 119 -> 116 us), gemma-4-31B equal;
+        // - 16 subgroups (gemma-4-12B global layer, 32768 positions): 25.2 -> 24.7 t/s (kernel 413 -> 411 us).
+        const bool    shared     = d == 512 && gqa_waves == 8 && k->ne[1] >= 16384;
+        const int64_t max_chunks = k->ne[2] == 1 || (shared && k->ne[2] < 4 && k->type == GGML_TYPE_Q8_0) ? 32 : 16;
         const int64_t few        = std::max<int64_t>(1, std::min<int64_t>(max_chunks, (k->ne[1] + 31) / 32));
         const int64_t n_chunks   = k->ne[2] >= 4 ? std::max<int64_t>(few, (k->ne[1] + 511) / 512) : few;
         const int64_t kv_chunk   = (k->ne[1] + n_chunks - 1) / n_chunks;
@@ -146,6 +154,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         ggml_hrx_kernel_desc gdesc;
         gdesc.file   = "attention/flash_attn_gqa.loom";
         gdesc.symbol = "ggml_flash_attn_gqa";
+        gdesc.libs   = { "attention/lib/fa_keys.loom" };
         gdesc.config = {
             { "ggml.fa.wide", d == 512 ? "1" : "0" },
             { "ggml.fa.lanes", d == 128 ? "16" : "32" },
@@ -164,6 +173,17 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         };
         // Head size 128: 2 query rows per workgroup.
         const std::vector<int64_t> gw = { d == 128 ? (q->ne[1] + 1) / 2 : q->ne[1], k->ne[2] * (gqa / gqa_waves), q->ne[3] * chunks };
+        if (shared) {
+            gdesc.file   = "attention/flash_attn_gqa_wg.loom";
+            gdesc.symbol = "ggml_flash_attn_gqa_wg";
+            gdesc.config = {
+                { "ggml.fa.waves", std::to_string(gqa_waves) },
+                { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
+                { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
+                { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },
+                { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
+            };
+        }
         if (!split) {
             return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), gw, gs,
                                      { q, k, v, mask != nullptr ? mask : k, node });

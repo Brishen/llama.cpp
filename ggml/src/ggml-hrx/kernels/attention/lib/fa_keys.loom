@@ -1,0 +1,124 @@
+// Helpers of the decode attention kernels attention/flash_attn_gqa.loom and attention/flash_attn_gqa_wg.loom: the
+// work on one key of a step. K and V values come as stored: 8 Q8_0 codes (vector<4xi16>) or 8 f16 values.
+
+func.def inline @ggml_hrx_fag_bits(%bits: index) -> (f32) {
+  %b = index.cast %bits : index to i32
+  %f = scalar.bitcast %b : i32 to f32
+  func.return %f : f32
+}
+
+// 8 Q8_0 codes as the floats code + 128.
+func.def inline @ggml_hrx_fag_q8f(%q16: vector<4xi16>) -> (vector<8xf32>) {
+  %q32 = vector.bitcast %q16 : vector<4xi16> to vector<2xi32>
+  %bias = vector.splati -2139062144 : vector<2xi32>
+  %u32 = vector.xori %q32, %bias : vector<2xi32>
+  %u8 = vector.bitcast %u32 : vector<2xi32> to vector<8xi8>
+  %uf = vector.uitofp %u8 : vector<8xi8> to vector<8xf32>
+  func.return %uf : vector<8xf32>
+}
+
+// The floats of ggml_hrx_fag_raw8's result: f16 values, or Q8_0 code + 128 (not scaled).
+func.def inline @ggml_hrx_fag_f32(%kv_type: index, %q: vector<4xi16>, %h: vector<8xf16>) -> (vector<8xf32>) {
+  %c1 = index.constant 1 : index
+  %is_q8 = index.cmp eq, %kv_type, %c1 : index
+  %r = scf.if %is_q8 -> (vector<8xf32>) {
+    %uf = func.call @ggml_hrx_fag_q8f(%q) : (vector<4xi16>) -> (vector<8xf32>)
+    scf.yield %uf : vector<8xf32>
+  } else {
+    %f = vector.extf %h : vector<8xf16> to vector<8xf32>
+    scf.yield %f : vector<8xf32>
+  }
+  func.return %r : vector<8xf32>
+}
+
+// The products Q x K of this lane's head values for one key, to be summed: pk, or dk for the packed f16 dot
+// product. nq: -128 x the lane's Q values (Q8_0 K, both halves added), or 0.
+// f16 K with 8 values per lane: the packed dot product of the f16 query (qah) and K as stored, 2 products per
+// instruction. With 16 values per lane it was slower (head size 512, 32768 keys: 2 to 5 %).
+func.def inline @ggml_hrx_fag_prod(%k_type: index, %wide: i1, %dot2: i1, %kqa: vector<4xi16>, %kqb: vector<4xi16>, %kha: vector<8xf16>, %khb: vector<8xf16>, %qa: vector<8xf32>, %qb: vector<8xf32>, %qah: vector<8xf16>, %nq: vector<8xf32>) -> (vector<8xf32>, vector<4xf32>) {
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %pk, %dk = scf.if %dot2 -> (vector<8xf32>, vector<4xf32>) {
+    %da = vector.dot2f %qah, %kha, %zero4 : vector<8xf16>, vector<8xf16>, vector<4xf32>
+    scf.yield %zero8, %da : vector<8xf32>, vector<4xf32>
+  } else {
+    %ka = func.call @ggml_hrx_fag_f32(%k_type, %kqa, %kha) : (index, vector<4xi16>, vector<8xf16>) -> (vector<8xf32>)
+    %pa = vector.fmaf %qa, %ka, %nq : vector<8xf32>
+    %pb = scf.if %wide -> (vector<8xf32>) {
+      %kb = func.call @ggml_hrx_fag_f32(%k_type, %kqb, %khb) : (index, vector<4xi16>, vector<8xf16>) -> (vector<8xf32>)
+      %p1 = vector.fmaf %qb, %kb, %pa : vector<8xf32>
+      scf.yield %p1 : vector<8xf32>
+    } else {
+      scf.yield %pa : vector<8xf32>
+    }
+    scf.yield %pb, %zero4 : vector<8xf32>, vector<4xf32>
+  }
+  func.return %pk, %dk : vector<8xf32>, vector<4xf32>
+}
+
+// The sum of a key's products in 3 levels: 8 (or the 4 packed f16 dot products) -> 4 -> 2 -> 1, with the K scale.
+func.def inline @ggml_hrx_fag_sum4(%dot2: i1, %pk: vector<8xf32>, %dk: vector<4xf32>) -> (vector<4xf32>) {
+  %r = scf.if %dot2 -> (vector<4xf32>) {
+    scf.yield %dk : vector<4xf32>
+  } else {
+    %lo = vector.slice %pk[0] : vector<8xf32> -> vector<4xf32>
+    %hi = vector.slice %pk[4] : vector<8xf32> -> vector<4xf32>
+    %s = vector.addf %lo, %hi : vector<4xf32>
+    scf.yield %s : vector<4xf32>
+  }
+  func.return %r : vector<4xf32>
+}
+
+func.def inline @ggml_hrx_fag_sum2(%x: vector<4xf32>) -> (vector<2xf32>) {
+  %lo = vector.slice %x[0] : vector<4xf32> -> vector<2xf32>
+  %hi = vector.slice %x[2] : vector<4xf32> -> vector<2xf32>
+  %s = vector.addf %lo, %hi : vector<2xf32>
+  func.return %s : vector<2xf32>
+}
+
+func.def inline @ggml_hrx_fag_sum1(%k_q8: i1, %x: vector<2xf32>, %k_scale: f32) -> (f32) {
+  %lo = vector.extract %x[0] : vector<2xf32> -> f32
+  %hi = vector.extract %x[1] : vector<2xf32> -> f32
+  %s = scalar.addf %lo, %hi : f32
+  %r = scf.if %k_q8 -> (f32) {
+    %sc = scalar.mulf %s, %k_scale : f32
+    scf.yield %sc : f32
+  } else {
+    scf.yield %s : f32
+  }
+  func.return %r : f32
+}
+
+// acc + p x the key's V values (ggml_hrx_fag_key's results; Q8_0: code + 128, p has the scale).
+func.def inline @ggml_hrx_fag_acc(%v_type: index, %wide: i1, %vqa: vector<4xi16>, %vqb: vector<4xi16>, %vha: vector<8xf16>, %vhb: vector<8xf16>, %p: f32, %aa: vector<8xf32>, %ab: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+  %p8 = vector.splat %p : vector<8xf32>
+  %va = func.call @ggml_hrx_fag_f32(%v_type, %vqa, %vha) : (index, vector<4xi16>, vector<8xf16>) -> (vector<8xf32>)
+  %ra = vector.fmaf %va, %p8, %aa : vector<8xf32>
+  %rb = scf.if %wide -> (vector<8xf32>) {
+    %vb = func.call @ggml_hrx_fag_f32(%v_type, %vqb, %vhb) : (index, vector<4xi16>, vector<8xf16>) -> (vector<8xf32>)
+    %r1 = vector.fmaf %vb, %p8, %ab : vector<8xf32>
+    scf.yield %r1 : vector<8xf32>
+  } else {
+    scf.yield %ab : vector<8xf32>
+  }
+  func.return %ra, %rb : vector<8xf32>, vector<8xf32>
+}
+
+// x of the lane at lane id xor dist.
+func.def inline @ggml_hrx_fag_xor(%x: f32, %dist: i32) -> (f32) {
+  %w = scalar.constant 32 : i32
+  %o, %u = kernel.subgroup.shuffle<xor> %x, %dist, %w : f32, i32, i32
+  func.return %o : f32
+}
+
+// Bit of the lane id that dist flips.
+func.def inline @ggml_hrx_fag_bit(%lane: index, %dist: i32) -> (i1) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %d = index.cast %dist : i32 to index
+  %da = index.assume %d [range(%d, 1, 16)] : index
+  %q = index.div %lane, %da : index
+  %r = index.rem %q, %c2 : index
+  %b = index.cmp ne, %r, %c0 : index
+  func.return %b : i1
+}
