@@ -9,6 +9,7 @@ config.decl @ggml.glu.op : %value: index where [range(%value, 0, 1)]
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
 target.decl @ggml_wave64
+target.decl @ggml_wave32
 
 func.def inline @ggml_hrx_un_coords(%i: index, %ne0: index, %ne1: index, %ne2: index) -> (index, index, index, index) {
   %i0 = index.rem %i, %ne0 : index
@@ -227,6 +228,154 @@ kernel.def target(@ggml_wave64) export("ggml_glu_f32") @ggml_glu_f32(%n: index) 
         }
       }
     }
+  }
+  kernel.return
+}
+
+// The 4-value forms of the helpers above. They give the same values.
+func.def inline @ggml_hrx_gelu4(%x: vector<4xf32>) -> (vector<4xf32>) {
+  %half = vector.splatf 0.5 : vector<4xf32>
+  %one = vector.splatf 1.0 : vector<4xf32>
+  %coef_a = vector.splatf 0.044715 : vector<4xf32>
+  %sqrt_2_over_pi = vector.splatf 0.7978845608028654 : vector<4xf32>
+  %x2 = vector.mulf %x, %x : vector<4xf32>
+  %inner0 = vector.fmaf %coef_a, %x2, %one : vector<4xf32>
+  %inner1 = vector.mulf %x, %inner0 : vector<4xf32>
+  %inner = vector.mulf %sqrt_2_over_pi, %inner1 : vector<4xf32>
+  %t = vector.tanhf<afn> %inner : vector<4xf32>
+  %one_t = vector.addf %one, %t : vector<4xf32>
+  %hx = vector.mulf %half, %x : vector<4xf32>
+  %r = vector.mulf %hx, %one_t : vector<4xf32>
+  func.return %r : vector<4xf32>
+}
+
+func.def inline @ggml_hrx_silu4(%x: vector<4xf32>) -> (vector<4xf32>) {
+  %one = vector.splatf 1.0 : vector<4xf32>
+  %nx = vector.negf %x : vector<4xf32>
+  %e = vector.expf<afn> %nx : vector<4xf32>
+  %den = vector.addf %one, %e : vector<4xf32>
+  %r = vector.divf %x, %den : vector<4xf32>
+  func.return %r : vector<4xf32>
+}
+
+// Contiguous form of ggml_unary_f32: src0 and dst hold n values in order. n is a multiple of 4.
+// One work item computes 4 values.
+kernel.def target(@ggml_wave32) export("ggml_unary_f32_vec") @ggml_unary_f32_vec(%n: index) {
+  %one = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %per_group = index.mul %wg_size, %c4 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %p0_bits: index, %p1_bits: index, %src0: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %op = config.get @ggml.unary.op : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %i_raw = index.mul %lane, %c4 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_bounds = index.cmp ult, %i_last, %n : index
+  %zero = index.constant 0 : offset
+  %a_view = buffer.view %src0[%zero] : buffer -> view<[%n]xf32>
+  %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %x = vector.load %a_view[%i] : view<[%n]xf32> -> vector<4xf32>
+    %is_scale = index.cmp eq, %op, %c0 : index
+    %r = scf.if %is_scale -> (vector<4xf32>) {
+      %s = func.call @ggml_hrx_bits_f32(%p0_bits) : (index) -> (f32)
+      %b = func.call @ggml_hrx_bits_f32(%p1_bits) : (index) -> (f32)
+      %s4 = vector.splat %s : vector<4xf32>
+      %b4 = vector.splat %b : vector<4xf32>
+      %v = vector.fmaf %x, %s4, %b4 : vector<4xf32>
+      scf.yield %v : vector<4xf32>
+    } else {
+      %is_tanh = index.cmp eq, %op, %c1 : index
+      %r1 = scf.if %is_tanh -> (vector<4xf32>) {
+        %v = vector.tanhf<afn> %x : vector<4xf32>
+        scf.yield %v : vector<4xf32>
+      } else {
+        %is_gelu = index.cmp eq, %op, %c2 : index
+        %r2 = scf.if %is_gelu -> (vector<4xf32>) {
+          %v = func.call @ggml_hrx_gelu4(%x) : (vector<4xf32>) -> (vector<4xf32>)
+          scf.yield %v : vector<4xf32>
+        } else {
+          %is_silu = index.cmp eq, %op, %c3 : index
+          %r3 = scf.if %is_silu -> (vector<4xf32>) {
+            %v = func.call @ggml_hrx_silu4(%x) : (vector<4xf32>) -> (vector<4xf32>)
+            scf.yield %v : vector<4xf32>
+          } else {
+            %lo = func.call @ggml_hrx_bits_f32(%p0_bits) : (index) -> (f32)
+            %hi = func.call @ggml_hrx_bits_f32(%p1_bits) : (index) -> (f32)
+            %lo4 = vector.splat %lo : vector<4xf32>
+            %hi4 = vector.splat %hi : vector<4xf32>
+            %v0 = vector.maxnumf %x, %lo4 : vector<4xf32>
+            %v = vector.minnumf %v0, %hi4 : vector<4xf32>
+            scf.yield %v : vector<4xf32>
+          }
+          scf.yield %r3 : vector<4xf32>
+        }
+        scf.yield %r2 : vector<4xf32>
+      }
+      scf.yield %r1 : vector<4xf32>
+    }
+    vector.store %r, %d_view[%i] : vector<4xf32>, view<[%n]xf32>
+  }
+  kernel.return
+}
+
+// Contiguous form of ggml_glu_f32: the three tensors hold n values in order. n is a multiple of 4.
+kernel.def target(@ggml_wave32) export("ggml_glu_f32_vec") @ggml_glu_f32_vec(%n: index) {
+  %one = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %per_group = index.mul %wg_size, %c4 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %src0: buffer, %src1: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %op = config.get @ggml.glu.op : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %i_raw = index.mul %lane, %c4 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_bounds = index.cmp ult, %i_last, %n : index
+  %zero = index.constant 0 : offset
+  %a_view = buffer.view %src0[%zero] : buffer -> view<[%n]xf32>
+  %b_view = buffer.view %src1[%zero] : buffer -> view<[%n]xf32>
+  %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %x = vector.load %a_view[%i] : view<[%n]xf32> -> vector<4xf32>
+    %y = vector.load %b_view[%i] : view<[%n]xf32> -> vector<4xf32>
+    %is_geglu = index.cmp eq, %op, %c0 : index
+    %act = scf.if %is_geglu -> (vector<4xf32>) {
+      %v = func.call @ggml_hrx_gelu4(%x) : (vector<4xf32>) -> (vector<4xf32>)
+      scf.yield %v : vector<4xf32>
+    } else {
+      %v = func.call @ggml_hrx_silu4(%x) : (vector<4xf32>) -> (vector<4xf32>)
+      scf.yield %v : vector<4xf32>
+    }
+    %r = vector.mulf %act, %y : vector<4xf32>
+    vector.store %r, %d_view[%i] : vector<4xf32>, view<[%n]xf32>
   }
   kernel.return
 }
