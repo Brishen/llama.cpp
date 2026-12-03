@@ -94,7 +94,7 @@ static bool ggml_hrx_op_fwht(ggml_backend_hrx_context * ctx, const ggml_tensor *
 }
 
 // Whether the precision hint of src[1] (ggml_prec_set_src) allows converting it to prec: the WMMA kernels round the
-// input to f16 (GGML_PREC_F16), the 2 to 8 column kernel quantizes it to 8 bits (GGML_PREC_Q8). The other kernels
+// input to f16 (GGML_PREC_F16), the 2 to 16 column kernels quantize it to 8 bits (GGML_PREC_Q8). The other kernels
 // keep it in f32.
 static bool ggml_hrx_src1_allows(const ggml_tensor * node, ggml_prec prec) {
     const ggml_prec p = ggml_prec_get_src(node, 1);
@@ -387,6 +387,52 @@ static int64_t ggml_hrx_mul_mat_ksplit(const ggml_tensor * w, const ggml_tensor 
     return (w->ne[0] + *seg_len - 1) / *seg_len;
 }
 
+// 2 to 16 columns (speculative decoding verify, short turns, parallel streams): mul_mat_vec_q8x.loom reads each
+// weight block once for all columns with 8-bit input codes.
+// 9 to 16 columns (ggml_mul_mat_vec_q8r16) need up to 215 registers for each lane, and the subgroups of a workgroup
+// must all be on the device at one time: gfx1151 has 6144 registers for a workgroup (28 subgroups run, 29 do not
+// return from the barrier). The limit is 24 subgroups (K = 24576).
+static bool ggml_hrx_mul_mat_use_q8x(const ggml_tensor * node, const int64_t xs[GGML_MAX_DIMS]) {
+    const ggml_tensor * w        = node->src[0];
+    const ggml_tensor * x        = node->src[1];
+    const int64_t       max_cols = w->ne[0] <= 24576 ? 16 : 8;
+    return !ggml_hrx_mul_mat_float_weights(w->type) && ggml_hrx_src1_allows(node, GGML_PREC_Q8) && x->ne[1] >= 2 &&
+           x->ne[1] <= max_cols && xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
+}
+
+// More than 16 columns: ggml_mul_mat_vec_q8r16 for runs of at most 16 columns.
+// At most 512 output rows and K of 4096 or more, up to 128 columns: the matrix-op kernels have few workgroups for
+// such a product and a cost that does not depend on the column count. Qwen4-35B-A3B, Q8_0 8192 -> 260 (80 for a batch), us with a synchronize after each node: 16 columns
+// 59, 17 columns 238 with the matrix-op kernel. Tokens / s of a batch, the matrix-op kernel / the runs: 17 tokens
+// 167 / 192, 33 tokens 287 / 321, 64 tokens 466 / 507, 128 tokens 755 / 787, 192 tokens 1063 / 1024.
+// Other products: 2 runs for 17 to 24 columns, and for 25 to 32 columns of a weight of 32M values or more. Tokens / s
+// of a batch, the matrix-op kernels / runs for all products: gemma-4-31B Q4_K_M 24 tokens 75 / 113, 32 tokens
+// 100 / 126, 48 tokens 143 / 128; gemma-4-12B 232 / 292, 307 / 342, 442 / 362; gemma-4-E2B 1534 / 1566,
+// 2020 / 1827, 2926 / 2338; Qwen4-35B-A3B 247 / 250, 308 / 303, 397 / 363.
+#define GGML_HRX_Q8X_RUNS_MAX_COLS 128
+#define GGML_HRX_Q8X_RUNS_LARGE    (32 * 1024 * 1024)
+
+static bool ggml_hrx_mul_mat_q8x_runs(const ggml_tensor * node, const int64_t xs[GGML_MAX_DIMS]) {
+    const ggml_tensor * w = node->src[0];
+    const ggml_tensor * x = node->src[1];
+    // Few rows and a long K, any product with up to 24 columns, a large weight with up to 32.
+    const bool few   = w->ne[1] <= 512 && w->ne[0] >= 4096 && x->ne[1] <= GGML_HRX_Q8X_RUNS_MAX_COLS;
+    const bool two   = x->ne[1] <= 24;
+    const bool large = x->ne[1] <= 32 && w->ne[0] * w->ne[1] >= GGML_HRX_Q8X_RUNS_LARGE;
+    if (x->ne[1] <= 16 || !(few || two || large) || x->ne[2] * x->ne[3] != 1) {
+        return false;
+    }
+    ggml_tensor xh = *x;
+    ggml_tensor nh = *node;
+    xh.ne[1]  = 16;
+    nh.ne[1]  = 16;
+    nh.src[1] = &xh;
+    return ggml_hrx_mul_mat_use_q8x(&nh, xs);
+}
+
+// f32, f16 and bf16 weights take the matrix-op kernels with more input columns than this.
+#define GGML_HRX_FLOAT_VEC_MAX_COLS 64
+
 // The float weights are not included: they can take the bf16 copy or another kernel.
 bool ggml_hrx_mul_mat_reads_x16(const ggml_hrx_device_context * dev, const ggml_tensor * node) {
     const ggml_tensor * w = node->src[0];
@@ -396,10 +442,10 @@ bool ggml_hrx_mul_mat_reads_x16(const ggml_hrx_device_context * dev, const ggml_
         ggml_hrx_mul_mat_float_weights(w->type) || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_hrx_elem_strides(x, xs)) {
         return false;
     }
-    // More than 8 columns: no vector kernel takes the product (see ggml_hrx_op_mul_mat).
+    // More than 8 columns and not q8x: no vector kernel takes the product (see ggml_hrx_op_mul_mat).
     const ggml_hrx_mul_mat_vec_tune & mv = dev->tune->mul_mat_vec[w->type];
-    return x->ne[1] > std::max<int64_t>(8, mv.max_cols) && ggml_hrx_mul_mat_wmma_arch(dev) &&
-           ggml_hrx_mul_mat_use_wmma(node, xs) &&
+    return x->ne[1] > std::max<int64_t>(8, mv.max_cols) && !ggml_hrx_mul_mat_use_q8x(node, xs) &&
+           !ggml_hrx_mul_mat_q8x_runs(node, xs) && ggml_hrx_mul_mat_wmma_arch(dev) && ggml_hrx_mul_mat_use_wmma(node, xs) &&
            (ggml_hrx_mul_mat_tiles128(dev, w, x) || ggml_hrx_mul_mat_ksplit_route(dev, node));
 }
 
@@ -417,6 +463,24 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     ggml_hrx_elem_strides(x, xs);
     ggml_hrx_elem_strides(node, ds);
 
+    if (ggml_hrx_mul_mat_q8x_runs(node, xs)) {
+        // The parts as tensors of their own: runs of columns of about the same size, at most 16.
+        const int64_t n_parts = (x->ne[1] + 15) / 16;
+        const int64_t per     = (x->ne[1] + n_parts - 1) / n_parts;
+        for (int64_t c0 = 0; c0 < x->ne[1]; c0 += per) {
+            ggml_tensor xp = *x, np = *node;
+            xp.ne[1]  = std::min<int64_t>(per, x->ne[1] - c0);
+            xp.data   = (char *) x->data + c0 * x->nb[1];
+            np.ne[1]  = xp.ne[1];
+            np.data   = (char *) node->data + c0 * node->nb[1];
+            np.src[1] = &xp;
+            if (!ggml_hrx_op_mul_mat(ctx, &np)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     const ggml_hrx_mul_mat_vec_tune & mv = ctx->device->tune->mul_mat_vec[w->type];
     // f32, f16 and bf16 weights: the matrix-op kernels (motifs/float.loom) for many columns, else the packed dot
     // product (matmul/mul_mat_dot2.loom, f16 and bf16) or matmul/mul_mat_f32.loom.
@@ -424,8 +488,12 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // 8 columns 685 -> 106 us. 8192 x 8192 (not cached): 1 column 572 -> 564 us, 8 columns 2634 -> 601 us.
     // The matrix-op kernels load float weights 8 at a time and give zeros past K, so K is a multiple of 8
     // (Qwen4 vision tower ffn_down, bf16, K = 4304, 8464 columns: 39 ms with mul_mat_dot2, 3.6 ms with these).
+    // With few columns the matrix-op kernels have a cost that does not depend on the column count (the input copy,
+    // the K split and its sum). Qwen4-35B-A3B, the float products of a batch (router f32 2048 -> 256, bf16 2048 -> 128,
+    // 512, 2048 and 8192), ms with the matrix-op kernels / these: 16 columns 16.6 / 8.0, 32 columns 25.2 / 12.5,
+    // 64 columns 26.8 / 17.2, 128 columns 27.3 / 25.4.
     const bool float_w = ggml_hrx_mul_mat_float_weights(w->type);
-    if (float_w && !(x->ne[1] > std::max<int64_t>(8, mv.max_cols) && w->ne[0] % 8 == 0 &&
+    if (float_w && !(x->ne[1] > GGML_HRX_FLOAT_VEC_MAX_COLS && w->ne[0] % 8 == 0 &&
                      ggml_hrx_mul_mat_wmma_arch(ctx->device) && ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
                      ggml_hrx_mul_mat_use_wmma(node, xs) && ggml_hrx_mul_mat_weight_strides(w, ws))) {
         if (ggml_hrx_mul_mat_use_dot2(node, xs)) {
@@ -436,13 +504,14 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // The vector kernel reads K in 256-value superblocks with 4-wide activation loads.
     // The choice does not depend on the column count. Thus a column gets the same result for each batch size.
     const bool k_tail = w->ne[0] % 256 != 0;
-    // vec1 (1 column) and q8x (2 to 8 columns) take the small batches. vec_xs (Q4_0) and vec_blocks remain for the
+    // vec1 (1 column) and q8x (2 to 16 columns) take the small batches. vec_xs (Q4_0) and vec_blocks remain for the
     // inputs those do not take (K not a multiple of 32, x not contiguous, K above 32768).
     const bool is_q4_0 = w->type == GGML_TYPE_Q4_0;
-    // 2 to 8 columns (speculative decoding verify): q8x reads each weight block once for all columns with 8-bit
-    // input codes (mul_mat_vec_q8x.loom). gemma-4-31B, 4 columns: ffn_gate 0.30 ms against 0.53 ms (vec_blocks).
-    const bool q8x     = !float_w && ggml_hrx_src1_allows(node, GGML_PREC_Q8) && x->ne[1] >= 2 && x->ne[1] <= 8 &&
-                         xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
+    // gemma-4-31B, 4 columns: ffn_gate 0.30 ms against 0.53 ms (vec_blocks).
+    const bool q8x     = ggml_hrx_mul_mat_use_q8x(node, xs);
+    // 9 to 16 columns: ggml_mul_mat_vec_q8r16. With 2 to 8 columns it is slower than ggml_mul_mat_vec_q8r on
+    // gemma-4-12B and gemma-4-E2B (0.88 to 0.98 times the speed) and faster only on gemma-4-31B from 6 columns.
+    const bool q8r16   = q8x && x->ne[1] > 8;
     // 1 column (decode): q8r1 quantizes x in-kernel and uses integer dot4i; vec1 stays as fallback for K > 32768
     // or when src1 precision forbids 8-bit quantization.
     // In a model every layer reads a different matrix, so decode runs at memory bandwidth and the row width K
@@ -486,7 +555,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // (gemma-4-31B, 512 columns: Q4_K/Q6_K ffn_gate 1.3-2.1x faster, Q4_0 K = 5376 1.0-1.25x, Q4_0 K >= 8192 0.86-0.95x).
     const bool wmma256 = wmma128 && ggml_hrx_mul_mat_tiles256(w, x);
     desc.file   = vec1 ? "matmul/mul_mat_vec1.loom" : (q8x || q8r1) ? "matmul/mul_mat_vec_q8x.loom" : wmma256 ? "matmul/mul_mat_wmma256.loom" : wmma128 ? "matmul/mul_mat_wmma128.loom" : wmma ? "matmul/mul_mat_wmma.loom" : "matmul/mul_mat.loom";
-    desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8r1 ? "ggml_mul_mat_vec_q8r1" : q8x ? "ggml_mul_mat_vec_q8r" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
+    desc.symbol = vec1 ? "ggml_mul_mat_vec1" : q8r1 ? "ggml_mul_mat_vec_q8r1" : q8r16 ? "ggml_mul_mat_vec_q8r16" : q8x ? "ggml_mul_mat_vec_q8r" : wmma256 ? "ggml_mul_mat_wmma256" : wmma128 ? "ggml_mul_mat_wmma128" : wmma ? "ggml_mul_mat_wmma" : blocks ? "ggml_mul_mat_vec_blocks" : vec ? "ggml_mul_mat_vec_xs" : "ggml_mul_mat_tiled";
     desc.libs   = { "motifs/common.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/q6_k.loom", "motifs/q4_k.loom", "motifs/q5_0.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom", "matmul/lib/mm_decode.loom" };
     if (wmma) {
         desc.libs.push_back("matmul/lib/mm_wmma.loom");
