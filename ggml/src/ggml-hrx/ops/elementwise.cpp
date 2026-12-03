@@ -33,6 +33,30 @@ static void ggml_hrx_ew_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS])
     }
 }
 
+// The 4-value kernels read a tensor as one run of values.
+static bool ggml_hrx_ew_vec4(const ggml_tensor * t) {
+    return ggml_is_contiguous(t) && ggml_nelements(t) % 4 == 0;
+}
+
+// Values of b if b is a run of values that repeats over a: 1, or a multiple of 4. 0 if not.
+static int64_t ggml_hrx_ew_repeat_n(const ggml_tensor * a, const ggml_tensor * b) {
+    const int64_t n = ggml_nelements(b);
+    if (!ggml_is_contiguous(b) || (n != 1 && n % 4 != 0)) {
+        return 0;
+    }
+    // The dims of b are the first dims of a.
+    bool rest = false;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (b->ne[i] != a->ne[i]) {
+            rest = true;
+        }
+        if (rest && b->ne[i] != 1) {
+            return 0;
+        }
+    }
+    return n;
+}
+
 static int64_t ggml_hrx_f32_bits(float f) {
     uint32_t u;
     std::memcpy(&u, &f, sizeof(u));
@@ -73,9 +97,15 @@ bool ggml_hrx_op_binary(ggml_backend_hrx_context * ctx, const ggml_tensor * node
 
     ggml_hrx_kernel_desc desc;
     desc.file   = "elementwise/binary.loom";
-    desc.symbol = "ggml_binary_f32";
     desc.config = { { "ggml.binary.op", std::to_string(ggml_hrx_binary_code(node->op)) } };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    const int64_t b_n = ggml_hrx_ew_vec4(a) && ggml_hrx_ew_vec4(node) ? ggml_hrx_ew_repeat_n(a, b) : 0;
+    if (b_n > 0) {
+        desc.symbol = "ggml_binary_f32_vec";
+        desc.config.push_back({ "ggml.binary.b_mode", b_n == n ? "0" : (b_n == 1 ? "2" : "1") });
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n }, { n, b_n }, { a, b, node });
+    }
+    desc.symbol = "ggml_binary_f32";
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
         {
             n, node->ne[0], node->ne[1], node->ne[2],
@@ -133,6 +163,11 @@ bool ggml_hrx_op_unary(ggml_backend_hrx_context * ctx, const ggml_tensor * node)
     desc.libs   = { "motifs/math.loom" };
     desc.config = { { "ggml.unary.op", std::to_string(ggml_hrx_unary_code(node)) } };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    if (ggml_hrx_ew_vec4(a) && ggml_hrx_ew_vec4(node)) {
+        desc.symbol = "ggml_unary_f32_vec";
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+                                 { n, ggml_hrx_f32_bits(s), ggml_hrx_f32_bits(b) }, { a, node });
+    }
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
         {
             n, node->ne[0], node->ne[1], node->ne[2],
@@ -180,6 +215,10 @@ bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     desc.libs   = { "motifs/math.loom" };
     desc.config = { { "ggml.glu.op", std::to_string(ggml_hrx_glu_code(node)) } };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    if (ggml_hrx_ew_vec4(a) && ggml_hrx_ew_vec4(b) && ggml_hrx_ew_vec4(node)) {
+        desc.symbol = "ggml_glu_f32_vec";
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n }, { n }, { a, b, node });
+    }
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
         {
             n, node->ne[0], node->ne[1], node->ne[2],
@@ -188,6 +227,12 @@ bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
             ds[0], ds[1], ds[2], ds[3], ggml_hrx_ew_span(node),
         },
         { a, b, node });
+}
+
+// Work items of the workgroup of a row. vec: a work item takes 4 values in each step, and one step covers the row
+// if the row has at most 4 * max values.
+static int64_t ggml_hrx_row_wg(int64_t ne0, bool vec, int64_t max) {
+    return vec ? std::min<int64_t>(GGML_PAD(ne0 / 4, 64), max) : max;
 }
 
 // RMS_NORM, optionally fused with the MUL that follows it
@@ -240,9 +285,11 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     if (!x16) {
         x16_ref = d_ref;
     }
+    const bool vec = node->ne[0] % 4 == 0;
     desc.config = { { "ggml.norm.fuse_mul", mul != nullptr ? "1" : "0" },
+                    { "ggml.norm.vec", vec ? "1" : "0" },
                     { "ggml.norm.x16", x16 ? "1" : "0" },
-                    { "ggml.norm.wg_size", wide ? "1024" : "256" } };
+                    { "ggml.norm.wg_size", std::to_string(ggml_hrx_row_wg(node->ne[0], vec, wide ? 1024 : 256)) } };
     return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(node) },
         {
             node->ne[0], node->ne[1], node->ne[2],
@@ -313,10 +360,12 @@ bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_
     if (!x16) {
         refs.back() = refs[tensors.size() - 1];
     }
+    const bool vec = a->ne[0] % 4 == 0;
     desc.config = { { "ggml.nc.scale", c.s != nullptr ? "1" : "0" },
                     { "ggml.nc.norm2", norm2 ? "1" : "0" },
+                    { "ggml.nc.vec", vec ? "1" : "0" },
                     { "ggml.nc.x16", x16 ? "1" : "0" },
-                    { "ggml.nc.wg_size", wide ? "1024" : "256" } };
+                    { "ggml.nc.wg_size", std::to_string(ggml_hrx_row_wg(a->ne[0], vec, wide ? 1024 : 256)) } };
     return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(a) },
         {
             a->ne[0], (int64_t) (a->nb[1] / sizeof(float)), ggml_hrx_ew_span(a), a->ne[0],
@@ -398,9 +447,13 @@ bool ggml_hrx_op_rope_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * n
     desc.file   = "elementwise/rope_norm.loom";
     desc.symbol = "ggml_rope_norm_f32";
     desc.libs   = { "motifs/math.loom" };
+    // The 4-pair form takes the pairs (j, j + ne0 / 2) from two runs of 4 values.
+    const bool vec = mode == GGML_ROPE_TYPE_NEOX && n_dims == a->ne[0] && a->ne[0] % 8 == 0;
     desc.config = {
         { "ggml.rope.neox", mode == GGML_ROPE_TYPE_NEOX ? "1" : "0" },
         { "ggml.rope.freq_factors", ff != nullptr ? "1" : "0" },
+        { "ggml.rope_norm.vec", vec ? "1" : "0" },
+        { "ggml.rope_norm.wg_size", std::to_string(ggml_hrx_row_wg(a->ne[0], vec, 256)) },
     };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(a) },
         {
@@ -442,6 +495,17 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
         { "ggml.rope.freq_factors", ff != nullptr ? "1" : "0" },
     };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    // The 4-pair kernel rotates all values of contiguous rows.
+    if (n_dims == node->ne[0] && node->ne[0] % 8 == 0 && ggml_is_contiguous(a) && ggml_is_contiguous(node)) {
+        desc.symbol = "ggml_rope_f32_vec";
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n / 4 },
+            {
+                n / 4, node->ne[0] / 8, node->ne[1], node->ne[2], ggml_nelements(node),
+                pos->ne[0], ff != nullptr ? ff->ne[0] : 1,
+                ggml_hrx_f32_bits((float) std::log((double) freq_base)), ggml_hrx_f32_bits(freq_scale), ggml_hrx_f32_bits(attn_factor),
+            },
+            { a, pos, ff != nullptr ? ff : a, node });
+    }
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
         {
             n, node->ne[0] / 2, node->ne[1], node->ne[2], n_dims,

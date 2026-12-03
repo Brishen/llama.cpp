@@ -6,6 +6,7 @@ config.decl @ggml.binary.op : %value: index where [range(%value, 0, 3)]
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
 target.decl @ggml_wave64
+target.decl @ggml_wave32
 
 func.def inline @ggml_hrx_bin_coords(%i: index, %ne0: index, %ne1: index, %ne2: index) -> (index, index, index, index) {
   %i0 = index.rem %i, %ne0 : index
@@ -107,6 +108,97 @@ kernel.def target(@ggml_wave64) export("ggml_binary_f32") @ggml_binary_f32(%n: i
         }
       }
     }
+  }
+  kernel.return
+}
+
+// 0: src1 has the dst size, 1: src1 repeats (b_n is a multiple of 4), 2: src1 is one value.
+config.decl @ggml.binary.b_mode : %value: index where [range(%value, 0, 2)]
+
+// Contiguous form: src0 and dst hold n values in order, src1 holds b_n values in order. n is a multiple of 4.
+// One work item computes 4 values.
+kernel.def target(@ggml_wave32) export("ggml_binary_f32_vec") @ggml_binary_f32_vec(%n: index) {
+  %one = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %per_group = index.mul %wg_size, %c4 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %b_n_in: index, %src0: buffer, %src1: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %b_n = index.assume %b_n_in [range(%b_n_in, 1, 2147483644)] : index
+  %op = config.get @ggml.binary.op : index
+  %b_mode = config.get @ggml.binary.b_mode : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %i_raw = index.mul %lane, %c4 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_bounds = index.cmp ult, %i_last, %n : index
+  %zero = index.constant 0 : offset
+  %a_view = buffer.view %src0[%zero] : buffer -> view<[%n]xf32>
+  %b_view = buffer.view %src1[%zero] : buffer -> view<[%b_n]xf32>
+  %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %x = vector.load %a_view[%i] : view<[%n]xf32> -> vector<4xf32>
+    %b_one = index.cmp eq, %b_mode, %c2 : index
+    %y = scf.if %b_one -> (vector<4xf32>) {
+      %s = view.load %b_view[%c0] : view<[%b_n]xf32> -> f32
+      %v = vector.splat %s : vector<4xf32>
+      scf.yield %v : vector<4xf32>
+    } else {
+      %b_same = index.cmp eq, %b_mode, %c0 : index
+      %j_raw = scf.if %b_same -> (index) {
+        scf.yield %i : index
+      } else {
+        %j_rep = index.rem %i, %b_n : index
+        scf.yield %j_rep : index
+      }
+      %j = index.assume %j_raw [range(%j_raw, 0, 2147483640)] : index
+      %j_last = index.add %j, %c3 : index
+      %b_ok = index.cmp ult, %j_last, %b_n : index
+      %v = scf.if %b_ok -> (vector<4xf32>) {
+        %l = vector.load %b_view[%j] : view<[%b_n]xf32> -> vector<4xf32>
+        scf.yield %l : vector<4xf32>
+      } else {
+        %z = vector.splatf 0.0 : vector<4xf32>
+        scf.yield %z : vector<4xf32>
+      }
+      scf.yield %v : vector<4xf32>
+    }
+    %is_add = index.cmp eq, %op, %c0 : index
+    %r = scf.if %is_add -> (vector<4xf32>) {
+      %v = vector.addf %x, %y : vector<4xf32>
+      scf.yield %v : vector<4xf32>
+    } else {
+      %is_sub = index.cmp eq, %op, %c1 : index
+      %r1 = scf.if %is_sub -> (vector<4xf32>) {
+        %v = vector.subf %x, %y : vector<4xf32>
+        scf.yield %v : vector<4xf32>
+      } else {
+        %is_mul = index.cmp eq, %op, %c2 : index
+        %r2 = scf.if %is_mul -> (vector<4xf32>) {
+          %v = vector.mulf %x, %y : vector<4xf32>
+          scf.yield %v : vector<4xf32>
+        } else {
+          %v = vector.divf %x, %y : vector<4xf32>
+          scf.yield %v : vector<4xf32>
+        }
+        scf.yield %r2 : vector<4xf32>
+      }
+      scf.yield %r1 : vector<4xf32>
+    }
+    vector.store %r, %d_view[%i] : vector<4xf32>, view<[%n]xf32>
   }
   kernel.return
 }

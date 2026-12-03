@@ -1,6 +1,10 @@
 // Row ids are i64. Strides are in elements. A row id out of range is skipped.
+// A work item moves one value, or 4 values with vec. n and ne0 count work items.
 
 config.decl @ggml.set_rows.dst_type : %value: index where [range(%value, 0, 1)]
+
+// 1: a work item moves 4 values of a row. Dim 0 of src and dst is contiguous, with a multiple of 4 values.
+config.decl @ggml.set_rows.vec : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
@@ -38,8 +42,13 @@ kernel.def target(@ggml_wave64) export("ggml_set_rows_f32") @ggml_set_rows_f32(%
   %dst_span = index.assume %dst_span_in [range(%dst_span_in, 1, 2147483647)] : index
   // dst_type: 0 is f32, 1 is f16.
   %dst_type = config.get @ggml.set_rows.dst_type : index
+  %vec_cfg = config.get @ggml.set_rows.vec : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %vec = index.cmp ne, %vec_cfg, %c0 : index
+  %width = scf.select %vec, %c4, %c1 : index
   %wg_size = config.get @ggml.elementwise.wg_size : index
   %group = kernel.workgroup.id<x> : index
   %item = kernel.workitem.id<x> : index
@@ -49,7 +58,8 @@ kernel.def target(@ggml_wave64) export("ggml_set_rows_f32") @ggml_set_rows_f32(%
   %zero = index.constant 0 : offset
   %src_view = buffer.view %src[%zero] : buffer -> view<[%src_span]xf32>
   scf.if %in_bounds {
-    %i0 = index.rem %i, %ne0 : index
+    %item0 = index.rem %i, %ne0 : index
+    %i0 = index.mul %item0, %width : index
     %t0 = index.div %i, %ne0 : index
     %i1 = index.rem %t0, %ne1 : index
     %t1 = index.div %t0, %ne1 : index
@@ -101,19 +111,41 @@ kernel.def target(@ggml_wave64) export("ggml_set_rows_f32") @ggml_set_rows_f32(%
           %dst_idx = index.add %do01, %do23 : index
           %dst_off = index.assume %dst_idx [range(%dst_idx, 0, 2147483646)] : index
 
-          %src_ok = index.cmp ult, %src_off, %src_span : index
-          scf.if %src_ok {
-            %dst_ok = index.cmp ult, %dst_off, %dst_span : index
-            scf.if %dst_ok {
-              %x = view.load %src_view[%src_off] : view<[%src_span]xf32> -> f32
-              %is_f16 = index.cmp eq, %dst_type, %c1 : index
-              scf.if %is_f16 {
-                %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf16>
-                %h = scalar.fptrunc %x : f32 to f16
-                view.store %h, %dst_view[%dst_off] : f16, view<[%dst_span]xf16>
-              } else {
-                %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
-                view.store %x, %dst_view[%dst_off] : f32, view<[%dst_span]xf32>
+          %is_f16 = index.cmp eq, %dst_type, %c1 : index
+          scf.if %vec {
+            %src_vec = index.assume %src_idx [range(%src_idx, 0, 2147483640)] : index
+            %dst_vec = index.assume %dst_idx [range(%dst_idx, 0, 2147483640)] : index
+            %src_last = index.add %src_vec, %c3 : index
+            %dst_last = index.add %dst_vec, %c3 : index
+            %src_ok = index.cmp ult, %src_last, %src_span : index
+            scf.if %src_ok {
+              %dst_ok = index.cmp ult, %dst_last, %dst_span : index
+              scf.if %dst_ok {
+                %x = vector.load %src_view[%src_vec] : view<[%src_span]xf32> -> vector<4xf32>
+                scf.if %is_f16 {
+                  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf16>
+                  %h = vector.fptrunc %x : vector<4xf32> to vector<4xf16>
+                  vector.store %h, %dst_view[%dst_vec] : vector<4xf16>, view<[%dst_span]xf16>
+                } else {
+                  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
+                  vector.store %x, %dst_view[%dst_vec] : vector<4xf32>, view<[%dst_span]xf32>
+                }
+              }
+            }
+          } else {
+            %src_ok = index.cmp ult, %src_off, %src_span : index
+            scf.if %src_ok {
+              %dst_ok = index.cmp ult, %dst_off, %dst_span : index
+              scf.if %dst_ok {
+                %x = view.load %src_view[%src_off] : view<[%src_span]xf32> -> f32
+                scf.if %is_f16 {
+                  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf16>
+                  %h = scalar.fptrunc %x : f32 to f16
+                  view.store %h, %dst_view[%dst_off] : f16, view<[%dst_span]xf16>
+                } else {
+                  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
+                  view.store %x, %dst_view[%dst_off] : f32, view<[%dst_span]xf32>
+                }
               }
             }
           }
