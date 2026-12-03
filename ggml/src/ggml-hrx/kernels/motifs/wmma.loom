@@ -18,9 +18,10 @@ template.def<@ggml.mma.zero_acc> device requires [#target.subgroup.size<32>] pri
   template.return %zero8 : vector<8xf32>
 }
 
-template.decl @ggml.mma.k64_2x2(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+// bf16 1: the stages hold bf16 bit patterns (gfx11 only: the caller sets it only there).
+template.decl @ggml.mma.k64_2x2(%bf16: index, %x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
 
-template.def<@ggml.mma.k64_2x2> device target(@ggml_gfx11) requires [#target.subgroup.size<32>] priority(20) @ggml_mma_k64_2x2_gfx11(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+template.def<@ggml.mma.k64_2x2> device target(@ggml_gfx11) requires [#target.subgroup.size<32>] priority(20) @ggml_mma_k64_2x2_gfx11(%bf16: index, %x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
   %c0 = index.constant 0 : index
   %c16 = index.constant 16 : index
   %c64 = index.constant 64 : index
@@ -33,16 +34,35 @@ template.def<@ggml.mma.k64_2x2> device target(@ggml_gfx11) requires [#target.sub
   %w_view = buffer.view %w_stage[%c0_offset] : buffer -> view<64x128xf16, %w_layout>
   %col1 = index.add %col0, %c16 : index
   %row1 = index.add %row0, %c16 : index
-  %r00, %r01, %r10, %r11 = scf.for %kh = [%c0 to %c64 step %c16](%a00 = %acc00 : vector<8xf32>, %a01 = %acc01 : vector<8xf32>, %a10 = %acc10 : vector<8xf32>, %a11 = %acc11 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
-    %lhs0 = vector.fragment.load<lhs> %x_view[%col0, %kh] shape [%m, %k] : view<64x72xf16> -> vector<16xf16>
-    %lhs1 = vector.fragment.load<lhs> %x_view[%col1, %kh] shape [%m, %k] : view<64x72xf16> -> vector<16xf16>
-    %rhs0 = vector.fragment.load<rhs> %w_view[%kh, %row0] shape [%k, %n] : view<64x128xf16, %w_layout> -> vector<16xf16>
-    %rhs1 = vector.fragment.load<rhs> %w_view[%kh, %row1] shape [%k, %n] : view<64x128xf16, %w_layout> -> vector<16xf16>
-    %n00 = vector.mma %lhs0, %rhs0, %a00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-    %n01 = vector.mma %lhs0, %rhs1, %a01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-    %n10 = vector.mma %lhs1, %rhs0, %a10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-    %n11 = vector.mma %lhs1, %rhs1, %a11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-    scf.yield %n00, %n01, %n10, %n11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  %is_bf16 = index.cmp ne, %bf16, %c0 : index
+  %r00, %r01, %r10, %r11 = scf.if %is_bf16 -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    %x_view_bf = buffer.view %x_stage[%c0_offset] : buffer -> view<64x72xbf16>
+    %w_view_bf = buffer.view %w_stage[%c0_offset] : buffer -> view<64x128xbf16, %w_layout>
+    %g00, %g01, %g10, %g11 = scf.for %kh = [%c0 to %c64 step %c16](%a00 = %acc00 : vector<8xf32>, %a01 = %acc01 : vector<8xf32>, %a10 = %acc10 : vector<8xf32>, %a11 = %acc11 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
+      %lhs0 = vector.fragment.load<lhs> %x_view_bf[%col0, %kh] shape [%m, %k] : view<64x72xbf16> -> vector<16xbf16>
+      %lhs1 = vector.fragment.load<lhs> %x_view_bf[%col1, %kh] shape [%m, %k] : view<64x72xbf16> -> vector<16xbf16>
+      %rhs0 = vector.fragment.load<rhs> %w_view_bf[%kh, %row0] shape [%k, %n] : view<64x128xbf16, %w_layout> -> vector<16xbf16>
+      %rhs1 = vector.fragment.load<rhs> %w_view_bf[%kh, %row1] shape [%k, %n] : view<64x128xbf16, %w_layout> -> vector<16xbf16>
+      %n00 = vector.mma %lhs0, %rhs0, %a00 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %n01 = vector.mma %lhs0, %rhs1, %a01 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %n10 = vector.mma %lhs1, %rhs0, %a10 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %n11 = vector.mma %lhs1, %rhs1, %a11 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      scf.yield %n00, %n01, %n10, %n11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    scf.yield %g00, %g01, %g10, %g11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  } else {
+    %h00, %h01, %h10, %h11 = scf.for %kh = [%c0 to %c64 step %c16](%a00 = %acc00 : vector<8xf32>, %a01 = %acc01 : vector<8xf32>, %a10 = %acc10 : vector<8xf32>, %a11 = %acc11 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
+      %lhs0 = vector.fragment.load<lhs> %x_view[%col0, %kh] shape [%m, %k] : view<64x72xf16> -> vector<16xf16>
+      %lhs1 = vector.fragment.load<lhs> %x_view[%col1, %kh] shape [%m, %k] : view<64x72xf16> -> vector<16xf16>
+      %rhs0 = vector.fragment.load<rhs> %w_view[%kh, %row0] shape [%k, %n] : view<64x128xf16, %w_layout> -> vector<16xf16>
+      %rhs1 = vector.fragment.load<rhs> %w_view[%kh, %row1] shape [%k, %n] : view<64x128xf16, %w_layout> -> vector<16xf16>
+      %n00 = vector.mma %lhs0, %rhs0, %a00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n01 = vector.mma %lhs0, %rhs1, %a01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n10 = vector.mma %lhs1, %rhs0, %a10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n11 = vector.mma %lhs1, %rhs1, %a11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.yield %n00, %n01, %n10, %n11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    scf.yield %h00, %h01, %h10, %h11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
   }
   template.return %r00, %r01, %r10, %r11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
 }
@@ -71,7 +91,7 @@ func.def inline @ggml_mma_lhs_lane_gfx12() -> (index, index) {
   func.return %row, %k : index, index
 }
 
-template.def<@ggml.mma.k64_2x2> device target(@ggml_gfx12) requires [#target.subgroup.size<32>] priority(20) @ggml_mma_k64_2x2_gfx12(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+template.def<@ggml.mma.k64_2x2> device target(@ggml_gfx12) requires [#target.subgroup.size<32>] priority(20) @ggml_mma_k64_2x2_gfx12(%bf16: index, %x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
   %c0 = index.constant 0 : index
   %c16 = index.constant 16 : index
   %c64 = index.constant 64 : index
@@ -190,7 +210,7 @@ func.def inline @ggml_mma_tile16(%x_stage: buffer, %x_rows: index, %w_stage: buf
   func.return %result : vector<8xf32>
 }
 
-template.def<@ggml.mma.k64_2x2> device requires [#target.subgroup.size<32>] priority(1) @ggml_mma_k64_2x2(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+template.def<@ggml.mma.k64_2x2> device requires [#target.subgroup.size<32>] priority(1) @ggml_mma_k64_2x2(%bf16: index, %x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
   %c16 = index.constant 16 : index
   %x_rows = index.constant 64 : index
   %col1 = index.add %col0, %c16 : index

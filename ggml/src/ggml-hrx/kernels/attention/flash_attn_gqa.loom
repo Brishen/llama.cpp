@@ -30,6 +30,8 @@ target.decl @ggml_wave32
 // motifs/kv.loom
 func.decl @ggml_hrx_kv_load8_raw(%kv_type: index, %buf: buffer, %row: index, %d: index) -> (vector<8xf32>)
 
+func.decl @ggml_hrx_kv_load8_h16(%buf: buffer, %row: index, %d: index) -> (vector<8xf16>)
+
 func.def inline @ggml_hrx_fag_bits(%bits: index) -> (f32) {
   %b = index.cast %bits : index to i32
   %f = scalar.bitcast %b : i32 to f32
@@ -37,25 +39,41 @@ func.def inline @ggml_hrx_fag_bits(%bits: index) -> (f32) {
 }
 
 // The key's score parts of this lane (Q . K over its head values) and its V values; K and V at position kc.
-func.def inline @ggml_hrx_fag_key(%k_type: index, %v_type: index, %k: buffer, %v: buffer, %k_head: index, %v_head: index, %k1: index, %v1: index, %kc: index, %d_lane: index, %d_lane1: index, %wide: i1, %qa: vector<8xf32>, %qb: vector<8xf32>) -> (f32, vector<8xf32>, vector<8xf32>) {
+// f16 K with 8 values per lane: the packed dot product of the f16 query (qah) and K as stored, 2 products per
+// instruction. With 16 values per lane it was slower (head size 512, 32768 keys: 2 to 5 %).
+func.def inline @ggml_hrx_fag_key(%k_type: index, %v_type: index, %k: buffer, %v: buffer, %k_head: index, %v_head: index, %k1: index, %v1: index, %kc: index, %d_lane: index, %d_lane1: index, %wide: i1, %qa: vector<8xf32>, %qb: vector<8xf32>, %qah: vector<8xf16>) -> (f32, vector<8xf32>, vector<8xf32>) {
   %zero = scalar.constant 0.0 : f32
   %zero8 = vector.splatf 0.0 : vector<8xf32>
   %kr0 = index.mul %kc, %k1 : index
   %k_row = index.add %k_head, %kr0 : index
   %vr0 = index.mul %kc, %v1 : index
   %v_row = index.add %v_head, %vr0 : index
-  %ka = func.call @ggml_hrx_kv_load8_raw(%k_type, %k, %k_row, %d_lane) : (index, buffer, index, index) -> (vector<8xf32>)
-  %va = func.call @ggml_hrx_kv_load8_raw(%v_type, %v, %v_row, %d_lane) : (index, buffer, index, index) -> (vector<8xf32>)
-  %kb, %vb = scf.if %wide -> (vector<8xf32>, vector<8xf32>) {
-    %kb1 = func.call @ggml_hrx_kv_load8_raw(%k_type, %k, %k_row, %d_lane1) : (index, buffer, index, index) -> (vector<8xf32>)
-    %vb1 = func.call @ggml_hrx_kv_load8_raw(%v_type, %v, %v_row, %d_lane1) : (index, buffer, index, index) -> (vector<8xf32>)
-    scf.yield %kb1, %vb1 : vector<8xf32>, vector<8xf32>
+  %c0 = index.constant 0 : index
+  %false = scalar.constant false : i1
+  %k_f16 = index.cmp eq, %k_type, %c0 : index
+  %dot2 = scf.select %wide, %false, %k_f16 : i1
+  %part, %va, %vb = scf.if %dot2 -> (f32, vector<8xf32>, vector<8xf32>) {
+    %zero4 = vector.splatf 0.0 : vector<4xf32>
+    %kah = func.call @ggml_hrx_kv_load8_h16(%k, %k_row, %d_lane) : (buffer, index, index) -> (vector<8xf16>)
+    %vah = func.call @ggml_hrx_kv_load8_raw(%v_type, %v, %v_row, %d_lane) : (index, buffer, index, index) -> (vector<8xf32>)
+    %da = vector.dot2f %qah, %kah, %zero4 : vector<8xf16>, vector<8xf16>, vector<4xf32>
+    %ph = vector.reduce<addf> %da, %zero : vector<4xf32>, f32
+    scf.yield %ph, %vah, %zero8 : f32, vector<8xf32>, vector<8xf32>
   } else {
-    scf.yield %zero8, %zero8 : vector<8xf32>, vector<8xf32>
+    %ka = func.call @ggml_hrx_kv_load8_raw(%k_type, %k, %k_row, %d_lane) : (index, buffer, index, index) -> (vector<8xf32>)
+    %vaf = func.call @ggml_hrx_kv_load8_raw(%v_type, %v, %v_row, %d_lane) : (index, buffer, index, index) -> (vector<8xf32>)
+    %kb, %vbf = scf.if %wide -> (vector<8xf32>, vector<8xf32>) {
+      %kb1 = func.call @ggml_hrx_kv_load8_raw(%k_type, %k, %k_row, %d_lane1) : (index, buffer, index, index) -> (vector<8xf32>)
+      %vb1 = func.call @ggml_hrx_kv_load8_raw(%v_type, %v, %v_row, %d_lane1) : (index, buffer, index, index) -> (vector<8xf32>)
+      scf.yield %kb1, %vb1 : vector<8xf32>, vector<8xf32>
+    } else {
+      scf.yield %zero8, %zero8 : vector<8xf32>, vector<8xf32>
+    }
+    %pa = vector.mulf %qa, %ka : vector<8xf32>
+    %pb = vector.fmaf %qb, %kb, %pa : vector<8xf32>
+    %pf = vector.reduce<addf> %pb, %zero : vector<8xf32>, f32
+    scf.yield %pf, %vaf, %vbf : f32, vector<8xf32>, vector<8xf32>
   }
-  %pa = vector.mulf %qa, %ka : vector<8xf32>
-  %pb = vector.fmaf %qb, %kb, %pa : vector<8xf32>
-  %part = vector.reduce<addf> %pb, %zero : vector<8xf32>, f32
   func.return %part, %va, %vb : f32, vector<8xf32>, vector<8xf32>
 }
 
@@ -206,6 +224,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_gqa") @ggml_flash_attn_g
     scf.yield %zero8, %zero8 : vector<8xf32>, vector<8xf32>
   }
 
+  %qah = vector.fptrunc %qa : vector<8xf32> to vector<8xf16>
+
   %ko2 = index.mul %h_kv, %k2 : index
   %ko3 = index.mul %i3, %k3 : index
   %k_head = index.add %ko2, %ko3 : index
@@ -228,10 +248,10 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_gqa") @ggml_flash_attn_g
     %kc1 = index.min %j1, %n_kv1 : index
     %kc2 = index.min %j2, %n_kv1 : index
     %kc3 = index.min %j3, %n_kv1 : index
-    %pt0, %va0, %vb0 = func.call @ggml_hrx_fag_key(%k_type, %v_type, %k_noalias, %v_noalias, %k_head, %v_head, %k1, %v1, %kc0, %d_lane, %d_lane1, %wide, %qa, %qb) : (index, index, buffer, buffer, index, index, index, index, index, index, index, i1, vector<8xf32>, vector<8xf32>) -> (f32, vector<8xf32>, vector<8xf32>)
-    %pt1, %va1, %vb1 = func.call @ggml_hrx_fag_key(%k_type, %v_type, %k_noalias, %v_noalias, %k_head, %v_head, %k1, %v1, %kc1, %d_lane, %d_lane1, %wide, %qa, %qb) : (index, index, buffer, buffer, index, index, index, index, index, index, index, i1, vector<8xf32>, vector<8xf32>) -> (f32, vector<8xf32>, vector<8xf32>)
-    %pt2, %va2, %vb2 = func.call @ggml_hrx_fag_key(%k_type, %v_type, %k_noalias, %v_noalias, %k_head, %v_head, %k1, %v1, %kc2, %d_lane, %d_lane1, %wide, %qa, %qb) : (index, index, buffer, buffer, index, index, index, index, index, index, index, i1, vector<8xf32>, vector<8xf32>) -> (f32, vector<8xf32>, vector<8xf32>)
-    %pt3, %va3, %vb3 = func.call @ggml_hrx_fag_key(%k_type, %v_type, %k_noalias, %v_noalias, %k_head, %v_head, %k1, %v1, %kc3, %d_lane, %d_lane1, %wide, %qa, %qb) : (index, index, buffer, buffer, index, index, index, index, index, index, index, i1, vector<8xf32>, vector<8xf32>) -> (f32, vector<8xf32>, vector<8xf32>)
+    %pt0, %va0, %vb0 = func.call @ggml_hrx_fag_key(%k_type, %v_type, %k_noalias, %v_noalias, %k_head, %v_head, %k1, %v1, %kc0, %d_lane, %d_lane1, %wide, %qa, %qb, %qah) : (index, index, buffer, buffer, index, index, index, index, index, index, index, i1, vector<8xf32>, vector<8xf32>, vector<8xf16>) -> (f32, vector<8xf32>, vector<8xf32>)
+    %pt1, %va1, %vb1 = func.call @ggml_hrx_fag_key(%k_type, %v_type, %k_noalias, %v_noalias, %k_head, %v_head, %k1, %v1, %kc1, %d_lane, %d_lane1, %wide, %qa, %qb, %qah) : (index, index, buffer, buffer, index, index, index, index, index, index, index, i1, vector<8xf32>, vector<8xf32>, vector<8xf16>) -> (f32, vector<8xf32>, vector<8xf32>)
+    %pt2, %va2, %vb2 = func.call @ggml_hrx_fag_key(%k_type, %v_type, %k_noalias, %v_noalias, %k_head, %v_head, %k1, %v1, %kc2, %d_lane, %d_lane1, %wide, %qa, %qb, %qah) : (index, index, buffer, buffer, index, index, index, index, index, index, index, i1, vector<8xf32>, vector<8xf32>, vector<8xf16>) -> (f32, vector<8xf32>, vector<8xf32>)
+    %pt3, %va3, %vb3 = func.call @ggml_hrx_fag_key(%k_type, %v_type, %k_noalias, %v_noalias, %k_head, %v_head, %k1, %v1, %kc3, %d_lane, %d_lane1, %wide, %qa, %qb, %qah) : (index, index, buffer, buffer, index, index, index, index, index, index, index, i1, vector<8xf32>, vector<8xf32>, vector<8xf16>) -> (f32, vector<8xf32>, vector<8xf32>)
     %mk0, %mk1, %mk2, %mk3 = scf.if %has_mask -> (f32, f32, f32, f32) {
       %mi0 = index.add %m_row, %kc0 : index
       %mi1 = index.add %m_row, %kc1 : index
