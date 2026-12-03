@@ -7,6 +7,9 @@
 
 config.decl @ggml.nc.scale : %value: index where [range(%value, 0, 1)]
 config.decl @ggml.nc.norm2 : %value: index where [range(%value, 0, 1)]
+// 1: the kernel also writes y as the f16 input copy of the tile matmuls (see matmul/x_f16.loom): row `row` of
+// x16_stride halves, with zeros after ne0. Needs norm2.
+config.decl @ggml.nc.x16 : %value: index where [range(%value, 0, 1)]
 config.decl @ggml.nc.wg_size : %value: index where [range(%value, 256, 1024), multiple_of(%value, 256)]
 
 target.decl @ggml_wave64
@@ -26,6 +29,18 @@ func.def inline @ggml_hrx_nc_load(%buf: buffer, %span: index, %i: index) -> (f32
   func.return %v : f32
 }
 
+func.def inline @ggml_hrx_nc_store16(%buf: buffer, %span: index, %i: index, %v: f32) {
+  %b0 = index.constant 0 : offset
+  %ia = index.assume %i [range(%i, 0, 2147483646)] : index
+  %in = index.cmp ult, %ia, %span : index
+  scf.if %in {
+    %h = scalar.fptrunc %v : f32 to f16
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf16>
+    view.store %h, %view[%ia] : f16, view<[%span]xf16>
+  }
+  func.return
+}
+
 func.def inline @ggml_hrx_nc_store(%buf: buffer, %span: index, %i: index, %v: f32) {
   %b0 = index.constant 0 : offset
   %ia = index.assume %i [range(%i, 0, 2147483646)] : index
@@ -41,7 +56,7 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_chain_f32") @ggml_rms_norm
   %one = index.constant 1 : index
   %wg_size = config.get @ggml.nc.wg_size : index
   kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
-} launch(%ne0_in: index, %a1_in: index, %a_span_in: index, %w1_span_in: index, %b1_in: index, %b_span_in: index, %w2_span_in: index, %r1_in: index, %r_span_in: index, %y1_in: index, %y_span_in: index, %eps1_bits: index, %eps2_bits: index, %a: buffer, %w1: buffer, %b: buffer, %s: buffer, %w2: buffer, %r: buffer, %y: buffer) {
+} launch(%ne0_in: index, %a1_in: index, %a_span_in: index, %w1_span_in: index, %b1_in: index, %b_span_in: index, %w2_span_in: index, %r1_in: index, %r_span_in: index, %y1_in: index, %y_span_in: index, %eps1_bits: index, %eps2_bits: index, %x16_stride_in: index, %x16_span_in: index, %a: buffer, %w1: buffer, %b: buffer, %s: buffer, %w2: buffer, %r: buffer, %y: buffer, %x16: buffer) {
   %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
   %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
   %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
@@ -53,7 +68,10 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_chain_f32") @ggml_rms_norm
   %r_span = index.assume %r_span_in [range(%r_span_in, 1, 2147483647)] : index
   %y1 = index.assume %y1_in [range(%y1_in, 0, 2147483647)] : index
   %y_span = index.assume %y_span_in [range(%y_span_in, 1, 2147483647)] : index
+  %x16_stride = index.assume %x16_stride_in [range(%x16_stride_in, 0, 2147483647)] : index
+  %x16_span = index.assume %x16_span_in [range(%x16_span_in, 1, 2147483647)] : index
   %has_scale_i = config.get @ggml.nc.scale : index
+  %x16_cfg = config.get @ggml.nc.x16 : index
   %norm2_i = config.get @ggml.nc.norm2 : index
   %step = config.get @ggml.nc.wg_size : index
   %c0 = index.constant 0 : index
@@ -69,6 +87,8 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_chain_f32") @ggml_rms_norm
   %n_f = scalar.sitofp %n_i : i32 to f32
   %has_scale = index.cmp ne, %has_scale_i, %c0 : index
   %norm2 = index.cmp ne, %norm2_i, %c0 : index
+  %x16_on = index.cmp ne, %x16_cfg, %c0 : index
+  %h_base = index.mul %row, %x16_stride : index
   %one_f = scalar.constant 1.0 : f32
   %s_span = index.constant 1 : index
   %s_loaded = func.call @ggml_hrx_nc_load(%s, %s_span, %c0) : (buffer, index, index) -> (f32)
@@ -120,6 +140,17 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_chain_f32") @ggml_rms_norm
       %rs = scalar.mulf %rv, %scale2 : f32
       %yv = scalar.mulf %rs, %wv : f32
       func.call @ggml_hrx_nc_store(%y, %y_span, %yi, %yv) : (buffer, index, index, f32)
+      scf.if %x16_on {
+        %hi = index.add %h_base, %k : index
+        func.call @ggml_hrx_nc_store16(%x16, %x16_span, %hi, %yv) : (buffer, index, index, f32)
+      }
+    }
+    scf.if %x16_on {
+      %pad0 = index.add %ne0, %t : index
+      scf.for %k = [%pad0 to %x16_stride step %step] {
+        %hi = index.add %h_base, %k : index
+        func.call @ggml_hrx_nc_store16(%x16, %x16_span, %hi, %zero) : (buffer, index, index, f32)
+      }
     }
   }
   kernel.return

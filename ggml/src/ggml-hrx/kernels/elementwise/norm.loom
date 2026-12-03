@@ -3,6 +3,10 @@
 
 config.decl @ggml.norm.fuse_mul : %value: index where [range(%value, 0, 1)]
 
+// 1: the kernel also writes the result as the f16 input copy of the tile matmuls (see matmul/x_f16.loom): row
+// `row` of x16_stride halves, with zeros after ne0. The tensor has 2 dims.
+config.decl @ggml.norm.x16 : %value: index where [range(%value, 0, 1)]
+
 // Work items of the workgroup of a row: 256, or 1024 for wide rows with few rows (decode).
 config.decl @ggml.norm.wg_size : %value: index where [range(%value, 256, 1024), multiple_of(%value, 256)]
 
@@ -12,7 +16,7 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %one = index.constant 1 : index
   %wg_size = config.get @ggml.norm.wg_size : index
   kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
-} launch(%ne0_in: index, %ne1_in: index, %ne2_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %wne1_in: index, %wne2_in: index, %wne3_in: index, %w1_in: index, %w2_in: index, %w3_in: index, %w_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %eps_bits: index, %src0: buffer, %weight: buffer, %dst: buffer) {
+} launch(%ne0_in: index, %ne1_in: index, %ne2_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %wne1_in: index, %wne2_in: index, %wne3_in: index, %w1_in: index, %w2_in: index, %w3_in: index, %w_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %eps_bits: index, %x16_stride_in: index, %x16_span_in: index, %src0: buffer, %weight: buffer, %dst: buffer, %x16: buffer) {
   %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
   %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
   %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
@@ -31,7 +35,10 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
   %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
   %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %x16_stride = index.assume %x16_stride_in [range(%x16_stride_in, 0, 2147483647)] : index
+  %x16_span = index.assume %x16_span_in [range(%x16_span_in, 1, 2147483647)] : index
   %fuse = config.get @ggml.norm.fuse_mul : index
+  %x16_cfg = config.get @ggml.norm.x16 : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c256 = config.get @ggml.norm.wg_size : index
@@ -76,6 +83,8 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %a_view = buffer.view %src0[%zero_off] : buffer -> view<[%a_span]xf32>
   %d_view = buffer.view %dst[%zero_off] : buffer -> view<[%d_span]xf32>
   %w_view = buffer.view %weight[%zero_off] : buffer -> view<[%w_span]xf32>
+  %x16_on = index.cmp ne, %x16_cfg, %c0 : index
+  %h_base = index.mul %row, %x16_stride : index
   %partial = scf.for %k = [%t to %ne0 step %c256](%acc = %zero : f32) -> (f32) {
     %idx = index.add %a_base, %k : index
     %off = index.assume %idx [range(%idx, 0, 2147483646)] : index
@@ -125,6 +134,29 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
             scf.yield %wy : f32
           }
           view.store %r, %d_view[%d_off] : f32, view<[%d_span]xf32>
+          scf.if %x16_on {
+            %hi = index.add %h_base, %k : index
+            %h_off = index.assume %hi [range(%hi, 0, 2147483646)] : index
+            %h_in = index.cmp ult, %h_off, %x16_span : index
+            scf.if %h_in {
+              %h = scalar.fptrunc %r : f32 to f16
+              %h_view = buffer.view %x16[%zero_off] : buffer -> view<[%x16_span]xf16>
+              view.store %h, %h_view[%h_off] : f16, view<[%x16_span]xf16>
+            }
+          }
+        }
+      }
+    }
+    scf.if %x16_on {
+      %pad0 = index.add %ne0, %t : index
+      scf.for %k = [%pad0 to %x16_stride step %c256] {
+        %hi = index.add %h_base, %k : index
+        %h_off = index.assume %hi [range(%hi, 0, 2147483646)] : index
+        %h_in = index.cmp ult, %h_off, %x16_span : index
+        scf.if %h_in {
+          %h0 = scalar.fptrunc %zero : f32 to f16
+          %h_view = buffer.view %x16[%zero_off] : buffer -> view<[%x16_span]xf16>
+          view.store %h0, %h_view[%h_off] : f16, view<[%x16_span]xf16>
         }
       }
     }

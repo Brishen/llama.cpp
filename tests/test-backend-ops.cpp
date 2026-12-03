@@ -4492,6 +4492,65 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM + GGML_OP_MUL that feed two GGML_OP_MUL_MAT, optionally after a residual GGML_OP_ADD and its norm
+// (a backend can pass the norm result to the products in another format)
+struct test_rms_norm_mul_mat : public test_case {
+    const ggml_type type_w;
+    const int64_t   k;
+    const int64_t   m;
+    const int64_t   n;
+    const bool      chain;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_MAT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override { return VARS_TO_STR5(type_w, k, m, n, chain); }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_rms_norm_mul_mat(ggml_type type_w, int64_t k, int64_t m, int64_t n, bool chain)
+        : type_w(type_w), k(k), m(m), n(n), chain(chain) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * m1 = ggml_new_tensor_2d(ctx, type_w, k, m);
+        ggml_tensor * m2 = ggml_new_tensor_2d(ctx, type_w, k, m);
+        ggml_set_name(a, "a");
+        ggml_set_name(w, "w");
+        ggml_set_name(m1, "m1");
+        ggml_set_name(m2, "m2");
+
+        verify.clear();
+        ggml_tensor * x = ggml_mul(ctx, ggml_rms_norm(ctx, a, 1e-6f), w);
+        if (chain) {
+            ggml_tensor * b  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+            ggml_set_name(b, "b");
+            ggml_set_name(w2, "w2");
+            ggml_tensor * r = ggml_add(ctx, x, b);
+            ggml_set_name(r, "r");
+            verify.push_back(r);
+            x = ggml_mul(ctx, ggml_rms_norm(ctx, r, 1e-6f), w2);
+        }
+        ggml_set_name(x, "x");
+        verify.push_back(x);
+
+        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat(ctx, m1, x), ggml_mul_mat(ctx, m2, x));
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+        return out;
+    }
+};
+
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
     const ggml_type type;
@@ -13317,6 +13376,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_add_rms_norm_mul({ n, rows, 1, 1 }, 1e-6f));
         }
         test_cases.emplace_back(new test_add_rms_norm_mul({ n, 2, 3, 1 }, 1e-6f));
+    }
+    // norm rows that two products read: row sizes at and off a multiple of 64, few and many columns
+    for (bool chain : { false, true }) {
+        for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K }) {
+            test_cases.emplace_back(new test_rms_norm_mul_mat(type, 768, 800, 1024, chain));
+        }
+        test_cases.emplace_back(new test_rms_norm_mul_mat(GGML_TYPE_Q4_0, 800, 4100, 20, chain));
+        test_cases.emplace_back(new test_rms_norm_mul_mat(GGML_TYPE_Q4_0, 800, 320, 3, chain));
     }
     for (uint32_t n : {64, 1025}) {
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, { n, 5, 4, 3 }, false, false));
