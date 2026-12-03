@@ -295,7 +295,23 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
                          xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
     // 1 column (decode): q8r1 quantizes x in-kernel and uses integer dot4i; vec1 stays as fallback for K > 32768
     // or when src1 precision forbids 8-bit quantization.
-    const bool q8r1    = !float_w && ggml_hrx_src1_allows(node, GGML_PREC_Q8) && x->ne[1] == 1 &&
+    // In a model every layer reads a different matrix, so decode runs at memory bandwidth and the row width K
+    // decides which kernel wastes less of it. Q4_0, >= 140 MB of weights (GB/s, vec1 against q8r1): K = 3840
+    // 213/206, 4096 213/194, 5120 212/210, 5376 209/211, 7168 203/211, 8192 207/202, 9216 205/210,
+    // 15360 200/208, 21504 185/213. Matrices that stay cached (<= 33 MB re-read by a benchmark) are 1.5x
+    // faster with q8r1 at every K, which does not happen in a model.
+    // Q4_K and Q5_K follow Q4_0 (K = 4096 -9/-10 %, 8192 -3 %, 21504 +11/+8 %). Q6_K gains from K = 12288
+    // (+1 to +5 %) and is within 1.5 % below. Q5_0 gains only from K = 16384 (+2 %; -1 to -9 % below).
+    // Q8_0 loses at multiples of 4096 (K = 4096 -20 %, 8192 -11 %, 12288 -6 %) and gains 3 % at 15360 and 21504.
+    const int64_t k_w  = w->ne[0];
+    // Few rows do not pay for the pass that quantizes x: gemma-4-E2B ffn_down (K = 12288 and 6144, 1536 rows)
+    // decodes 4 % slower with q8r1 (Q4_K_M 88.4 t/s against 92.1).
+    const bool q8r1_k  = w->ne[1] < 4096 ? false :
+                         w->type == GGML_TYPE_Q5_0 ? k_w >= 16384 :
+                         w->type == GGML_TYPE_Q8_0 ? k_w > 12288 && k_w % 4096 != 0 :
+                         w->type == GGML_TYPE_Q6_K ? k_w >= 12288 :
+                                                     k_w > 5120 && k_w != 8192;
+    const bool q8r1    = !float_w && ggml_hrx_src1_allows(node, GGML_PREC_Q8) && x->ne[1] == 1 && q8r1_k &&
                          xs[0] == 1 && w->ne[0] % 32 == 0 && w->ne[0] <= 32768;
     const bool vec1    = !float_w && !q8x && !q8r1 && x->ne[1] == 1 && xs[0] == 1 && w->ne[0] % 32 == 0;
     const bool vec_xs  = !vec1 && !q8x && !q8r1 && is_q4_0 && x->ne[1] <= mv.max_cols && w->ne[0] <= mv.xs_max_k && xs[0] == 1;
