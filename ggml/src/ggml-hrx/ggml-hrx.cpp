@@ -956,6 +956,10 @@ static ggml_backend_buffer_type_t ggml_backend_hrx_device_get_buffer_type(ggml_b
 
 static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     const ggml_hrx_device_context * ctx = ggml_hrx_dev_ctx(dev);
+    // graph_compute skips an empty node. If it goes to another backend, its inputs are copied there.
+    if (ggml_is_empty(op)) {
+        return true;
+    }
     switch (op->op) {
         case GGML_OP_NONE:
         case GGML_OP_VIEW:
