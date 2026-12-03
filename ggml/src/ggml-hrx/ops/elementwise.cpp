@@ -212,7 +212,7 @@ bool ggml_hrx_can_fuse_rms_norm_mul(const ggml_tensor * norm, const ggml_tensor 
            ggml_are_same_shape(mul, norm) && w->ne[0] == norm->ne[0] && ggml_can_repeat(w, norm);
 }
 
-bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * mul) {
+bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * mul, bool x16) {
     const ggml_tensor * a   = node->src[0];
     const ggml_tensor * dst = mul != nullptr ? mul : node;
     const ggml_tensor * w   = mul == nullptr ? a : (mul->src[0] == node ? mul->src[1] : mul->src[0]);
@@ -231,17 +231,28 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     // A wide row in a small batch (decode) is one workgroup. 1024 work items cut its serial loop:
     // gemma-4-31B, 5376 values: 7.5 us -> 3.1 us; gemma-4-E2B, 1536 values: 2.8 us -> 1.8 us.
     const bool wide = node->ne[0] >= 1024 && ggml_nrows(node) <= 64;
+    hrx_buffer_ref_t a_ref, w_ref, d_ref, x16_ref;
+    int64_t          x16_stride = 0;
+    if (!ggml_hrx_tensor_ref(a, &a_ref) || !ggml_hrx_tensor_ref(w, &w_ref) || !ggml_hrx_tensor_ref(dst, &d_ref)) {
+        return false;
+    }
+    x16 = x16 && ggml_hrx_mul_mat_x16_claim(ctx, dst, &x16_ref, &x16_stride);
+    if (!x16) {
+        x16_ref = d_ref;
+    }
     desc.config = { { "ggml.norm.fuse_mul", mul != nullptr ? "1" : "0" },
+                    { "ggml.norm.x16", x16 ? "1" : "0" },
                     { "ggml.norm.wg_size", wide ? "1024" : "256" } };
-    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(node) },
+    return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(node) },
         {
             node->ne[0], node->ne[1], node->ne[2],
             as[1], as[2], as[3], ggml_hrx_ew_span(a),
             w->ne[1], w->ne[2], w->ne[3], ws[1], ws[2], ws[3], ggml_hrx_ew_span(w),
             ds[1], ds[2], ds[3], ggml_hrx_ew_span(dst),
             ggml_hrx_f32_bits(eps),
+            x16_stride, x16 ? (int64_t) (x16_ref.length / sizeof(ggml_fp16_t)) : 1,
         },
-        { a, w, dst });
+        { a_ref, w_ref, d_ref, x16_ref });
 }
 
 // Norm chain
@@ -279,7 +290,7 @@ bool ggml_hrx_can_norm_chain(const ggml_hrx_norm_chain & c) {
     return true;
 }
 
-bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_chain & c) {
+bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_chain & c, bool x16) {
     const ggml_tensor * a     = c.norm1->src[0];
     const bool          norm2 = c.norm2 != nullptr;
     if (ggml_nelements(a) == 0) {
@@ -289,11 +300,24 @@ bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_
     desc.file   = "elementwise/norm_chain.loom";
     desc.symbol = "ggml_rms_norm_chain_f32";
     const bool wide = a->ne[0] >= 1024 && ggml_nrows(a) <= 64;
+    const ggml_tensor * y = norm2 ? c.y : c.r;
+    const std::vector<const ggml_tensor *> tensors = { a, c.w1, c.b, c.s != nullptr ? c.s : c.w1, norm2 ? c.w2 : c.w1, c.r, y };
+    std::vector<hrx_buffer_ref_t> refs(tensors.size() + 1);
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        if (!ggml_hrx_tensor_ref(tensors[i], &refs[i])) {
+            return false;
+        }
+    }
+    int64_t x16_stride = 0;
+    x16 = x16 && norm2 && ggml_hrx_mul_mat_x16_claim(ctx, y, &refs.back(), &x16_stride);
+    if (!x16) {
+        refs.back() = refs[tensors.size() - 1];
+    }
     desc.config = { { "ggml.nc.scale", c.s != nullptr ? "1" : "0" },
                     { "ggml.nc.norm2", norm2 ? "1" : "0" },
+                    { "ggml.nc.x16", x16 ? "1" : "0" },
                     { "ggml.nc.wg_size", wide ? "1024" : "256" } };
-    const ggml_tensor * y = norm2 ? c.y : c.r;
-    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(a) },
+    return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(a) },
         {
             a->ne[0], (int64_t) (a->nb[1] / sizeof(float)), ggml_hrx_ew_span(a), a->ne[0],
             (int64_t) (c.b->nb[1] / sizeof(float)), ggml_hrx_ew_span(c.b), a->ne[0],
@@ -301,8 +325,9 @@ bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_
             (int64_t) (y->nb[1] / sizeof(float)), ggml_hrx_ew_span(y),
             ggml_hrx_f32_bits(ggml_get_op_params_f32(c.norm1, 0)),
             ggml_hrx_f32_bits(norm2 ? ggml_get_op_params_f32(c.norm2, 0) : 0.0f),
+            x16_stride, x16 ? (int64_t) (refs.back().length / sizeof(ggml_fp16_t)) : 1,
         },
-        { a, c.w1, c.b, c.s != nullptr ? c.s : c.w1, norm2 ? c.w2 : c.w1, c.r, y });
+        refs);
 }
 
 // ROPE without YaRN

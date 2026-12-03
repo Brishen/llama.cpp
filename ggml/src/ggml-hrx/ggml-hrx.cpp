@@ -777,6 +777,18 @@ static int ggml_hrx_fused_norm_chain(const ggml_cgraph * cgraph, int i, ggml_hrx
     return count;
 }
 
+// Whether a tile matmul that reads the f16 copy of x is the next matmul from node i. Then the kernel that computes x
+// also writes the copy.
+static bool ggml_hrx_x16_wanted(const ggml_hrx_device_context * dev, const ggml_cgraph * cgraph, int i, const ggml_tensor * x) {
+    for (int j = i; j < std::min(cgraph->n_nodes, i + 4); j++) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+            return n->src[1] == x && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && ggml_hrx_mul_mat_reads_x16(dev, n);
+        }
+    }
+    return false;
+}
+
 static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto *                ctx       = (ggml_backend_hrx_context *) backend->context;
     const ggml_hrx_tune * tune      = ctx->device->tune;
@@ -823,7 +835,8 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
         ggml_hrx_norm_chain chain;
         const int chain_n = node->op == GGML_OP_RMS_NORM ? ggml_hrx_fused_norm_chain(cgraph, i, &chain) : 0;
         if (chain_n > 0) {
-            if (!ggml_hrx_op_norm_chain(ctx, chain)) {
+            const bool x16 = chain.y != nullptr && ggml_hrx_x16_wanted(ctx->device, cgraph, i + chain_n, chain.y);
+            if (!ggml_hrx_op_norm_chain(ctx, chain, x16)) {
                 GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
                 return GGML_STATUS_FAILED;
             }
@@ -852,7 +865,7 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
             }
             i += 2;
         } else if (fused_mul != nullptr) {
-            if (!ggml_hrx_op_rms_norm(ctx, node, fused_mul)) {
+            if (!ggml_hrx_op_rms_norm(ctx, node, fused_mul, ggml_hrx_x16_wanted(ctx->device, cgraph, i + 2, fused_mul))) {
                 GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
                 return GGML_STATUS_FAILED;
             }

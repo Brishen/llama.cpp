@@ -186,6 +186,25 @@ static hrx_buffer_t ggml_hrx_mul_mat_x16(ggml_backend_hrx_context * ctx, const g
     return scratch;
 }
 
+bool ggml_hrx_mul_mat_x16_claim(ggml_backend_hrx_context * ctx, const ggml_tensor * x, hrx_buffer_ref_t * ref, int64_t * stride) {
+    const int64_t x16_stride = ggml_hrx_mul_mat_x16_stride(x->ne[0]);
+    const int64_t x16_n      = x->ne[1] * x16_stride;
+    if (x->ne[2] != 1 || x->ne[3] != 1 || x16_n >= INT_MAX) {
+        return false;
+    }
+    const size_t bytes   = (size_t) x16_n * sizeof(ggml_fp16_t);
+    hrx_buffer_t scratch = ggml_hrx_scratch(ctx, bytes);
+    if (scratch == nullptr) {
+        return false;
+    }
+    ctx->x16_src    = x;
+    ctx->x16_stride = x16_stride;
+    ctx->x16_bf16   = false;
+    *ref    = { scratch, 0, bytes };
+    *stride = x16_stride;
+    return true;
+}
+
 // f16 and bf16 weights with the packed dot product (matmul/mul_mat_dot2.loom): the input is rounded to the weight
 // type, so the src1 precision request must allow that.
 static bool ggml_hrx_mul_mat_use_dot2(const ggml_tensor * node, const int64_t xs[GGML_MAX_DIMS]) {
@@ -312,6 +331,20 @@ static bool ggml_hrx_mul_mat_tiles128(const ggml_hrx_device_context * dev, const
 // Whether a 128-row tile product uses 128 x 256 tiles (mul_mat_wmma256.loom).
 static bool ggml_hrx_mul_mat_tiles256(const ggml_tensor * w, const ggml_tensor * x) {
     return x->ne[1] > 128 && (w->type != GGML_TYPE_Q4_0 || w->ne[0] < 8192);
+}
+
+// The float weights are not included: they can take the bf16 copy or another kernel.
+bool ggml_hrx_mul_mat_reads_x16(const ggml_hrx_device_context * dev, const ggml_tensor * node) {
+    const ggml_tensor * w = node->src[0];
+    const ggml_tensor * x = node->src[1];
+    int64_t xs[GGML_MAX_DIMS];
+    if (node->op != GGML_OP_MUL_MAT || !ggml_hrx_supports_mul_mat(dev, node) || ggml_hrx_mul_mat_is_fwht(node) ||
+        ggml_hrx_mul_mat_float_weights(w->type) || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_hrx_elem_strides(x, xs)) {
+        return false;
+    }
+    // More than 8 columns: no vector kernel takes the product (see ggml_hrx_op_mul_mat).
+    return x->ne[1] > 8 && ggml_hrx_mul_mat_wmma_arch(dev) && ggml_hrx_mul_mat_use_wmma(node, xs) &&
+           ggml_hrx_mul_mat_tiles128(dev, w, x);
 }
 
 bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {

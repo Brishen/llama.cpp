@@ -12,6 +12,11 @@ bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
 
 bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// Whether the MUL_MAT node reads its input from the f16 copy in the scratch buffer (128-row tile kernels, one batch).
+bool ggml_hrx_mul_mat_reads_x16(const ggml_hrx_device_context * dev, const ggml_tensor * node);
+// For a kernel that writes the f16 copy of its result x (2 dims) itself: the scratch range of the copy and its row
+// stride in halves. Layout as matmul/x_f16.loom. The matmuls that read x then skip their copy pass.
+bool ggml_hrx_mul_mat_x16_claim(ggml_backend_hrx_context * ctx, const ggml_tensor * x, hrx_buffer_ref_t * ref, int64_t * stride);
 
 bool ggml_hrx_supports_binary(const ggml_hrx_device_context * dev, const ggml_tensor * op); // ADD SUB MUL DIV
 bool ggml_hrx_op_binary(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
@@ -23,9 +28,10 @@ bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tenso
 bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
 // mul is the MUL node that follows node, or nullptr. With mul, the kernel writes mul and the norm result is not stored.
+// x16: the kernel also writes the f16 copy of its result for the matmuls (ggml_hrx_mul_mat_x16_claim).
 bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_can_fuse_rms_norm_mul(const ggml_tensor * norm, const ggml_tensor * mul);
-bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * mul);
+bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * mul, bool x16 = false);
 // The chain RMS_NORM, MUL w1, ADD b [, MUL s] [, RMS_NORM, MUL w2] (elementwise/norm_chain.loom). r is the ADD (or
 // the scale MUL), norm2 / y the second RMS_NORM and its MUL, or nullptr.
 struct ggml_hrx_norm_chain {
@@ -44,7 +50,8 @@ bool ggml_hrx_can_rope_norm(const ggml_hrx_device_context * dev, const ggml_tens
                             const ggml_tensor * rope);
 bool ggml_hrx_op_rope_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * norm, const ggml_tensor * mul,
                            const ggml_tensor * rope);
-bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_chain & c);
+// x16: the kernel also writes the f16 copy of y.
+bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_chain & c, bool x16 = false);
 
 bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
