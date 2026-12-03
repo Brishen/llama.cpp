@@ -118,32 +118,34 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     const bool    wmma = rows && wmma_arch && gqa <= 64;
     // Few query rows (decode, speculative verify) with matrix ops: flash_attn_dsplit.loom's decode mode. The rows of
     // a KV head are its query heads x query rows, so each KV tile is read once for all of them and the scores of 16
-    // keys take 8 matrix ops (flash_attn.loom computes each dot product in a subgroup), and the KV tiles are split
-    // over workgroups. It pays off for head size 512 with at least 8 rows per KV head and 512 positions: gemma-4
-    // global layers, 32768 positions: gemma-4-12B 1833 -> 684 us, gemma-4-31B 3725 -> 2422 us. With 2 query heads per
-    // KV head (gemma-4-12B / 26B-A4B sliding-window layers) the 16-row tiles are mostly empty, and the
-    // sliding-window layers of gemma-4-E2B (head size 256) were slower.
+    // keys take 8 matrix ops, and the KV tiles are split over workgroups. It is used for head size 512 with a single
+    // KV head and 2 to 7 query rows (speculative verify on gemma-4-12B and E2B global layers, 4 rows, 32768
+    // positions: 775 against 1515 us and 486 against 776 us with flash_attn_gqa.loom), and where flash_attn_gqa.loom
+    // has no subgroup layout for the head count.
     const bool    decode = !rows && wmma_arch && q->ne[0] == 512 && gqa * q->ne[1] <= 64 && gqa * q->ne[1] >= 8 &&
                         k->ne[1] >= 512;
 
     // Few query rows: attention/flash_attn_gqa.loom (after loom-fun's gd512_attention_split): one subgroup per query
-    // head of a KV head, all walking the same keys, 4 keys per step, splits of about 32 keys (at most 64). Its
-    // workgroups are KV heads x splits, so with a single KV head (gemma-4-12B and E2B global layers) the matrix
-    // decode mode above is faster. Decode attention, 32768 positions: gemma-4-31B global layer 2394 -> 1643 us,
-    // gemma-4-26B-A4B 1216 -> 859 us; 1536 positions, gemma-4-12B / 26B-A4B sliding-window layers 66 -> 42 us.
+    // head of a KV head, all walking the same keys, 4 keys per step. Its workgroups are query rows x KV heads x
+    // splits of the KV positions.
+    // Splits: at least 32 keys, and at most 16 splits (32 with one KV head). 64 splits of about 32 keys were up to
+    // 2 times slower (gemma-4-31B sliding-window layer, 1536 positions, Q8_0: 49 -> 33 us; gemma-4-12B global
+    // layer, 8192 positions: 143 -> 118 us). With 4 or more KV heads a split has at most 512 keys (gemma-4-31B
+    // global layer, 32768 positions, f16: 2040 us with 16 splits, 1670 us with 64).
     const int64_t gqa_waves = gqa <= 16 ? gqa : (gqa % 16 == 0 ? 16 : 0);
-    const bool    decode_1kv = decode && k->ne[2] == 1;
+    const bool    decode_1kv = decode && k->ne[2] == 1 && q->ne[1] > 1;
     if (!rows && !decode_1kv && ctx->device->arch->wave32 && gqa_waves > 0) {
-        const int64_t d        = q->ne[0];
-        const int64_t n_chunks = std::max<int64_t>(1, std::min<int64_t>(64, (k->ne[1] + 31) / 32));
-        const int64_t kv_chunk = (k->ne[1] + n_chunks - 1) / n_chunks;
-        const bool    split    = n_chunks > 1 && n_chunks * q->ne[3] <= ctx->device->arch->max_workgroups_yz;
-        const int64_t chunks   = split ? n_chunks : 1;
-        const int64_t rec_n    = split ? q->ne[1] * q->ne[2] * q->ne[3] * chunks * (d + 4) : 0;
+        const int64_t d          = q->ne[0];
+        const int64_t max_chunks = k->ne[2] == 1 ? 32 : 16;
+        const int64_t few        = std::max<int64_t>(1, std::min<int64_t>(max_chunks, (k->ne[1] + 31) / 32));
+        const int64_t n_chunks   = k->ne[2] >= 4 ? std::max<int64_t>(few, (k->ne[1] + 511) / 512) : few;
+        const int64_t kv_chunk   = (k->ne[1] + n_chunks - 1) / n_chunks;
+        const bool    split      = n_chunks > 1 && n_chunks * q->ne[3] <= ctx->device->arch->max_workgroups_yz;
+        const int64_t chunks     = split ? n_chunks : 1;
+        const int64_t rec_n      = split ? q->ne[1] * q->ne[2] * q->ne[3] * chunks * (d + 4) : 0;
         ggml_hrx_kernel_desc gdesc;
         gdesc.file   = "attention/flash_attn_gqa.loom";
         gdesc.symbol = "ggml_flash_attn_gqa";
-        gdesc.libs   = { "motifs/kv.loom" };
         gdesc.config = {
             { "ggml.fa.wide", d == 512 ? "1" : "0" },
             { "ggml.fa.lanes", d == 128 ? "16" : "32" },
