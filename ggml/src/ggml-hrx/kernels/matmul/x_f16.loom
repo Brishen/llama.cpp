@@ -1,9 +1,12 @@
-// Copies the f32 input of a matrix-op matmul to f16 rows of x16_stride values: row (batch * n_cols + col) holds
+// Copies the f32 input of a matmul to f16 or bf16 rows of x16_stride values: row (batch * n_cols + col) holds
 // input column col of batch, followed by zeros. The caller makes sure that K and x16_stride are multiples of 8 and
 // that x_s0 is 1.
 // mul_mat_wmma128.loom and mul_mat_wmma256.loom read the copy with x16_stride = K rounded up to 64, plus 64: a row
 // stride of K x 4 bytes that is a multiple of 4096 (gemma-4-31B: K = 8192, 16384, 21504) puts the columns that a
 // workgroup loads together in the same cache sets.
+
+// 1: the copy is bf16 (bf16 weights: the bf16 matrix op and dot product take both operands as bf16).
+config.decl @ggml.mul_mat.x_bf16 : %value: index where [range(%value, 0, 1)]
 
 target.decl @ggml_wave32
 
@@ -24,6 +27,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_x_f16") @ggml_mul_mat_x_f16
   %x_s3 = index.assume %x_s3_in [range(%x_s3_in, 0, 2147483647)] : index
   %x_span = index.assume %x_span_in [range(%x_span_in, 1, 2147483647)] : index
   %o_span = index.assume %o_span_in [range(%o_span_in, 1, 2147483647)] : index
+  %bf16 = config.get @ggml.mul_mat.x_bf16 : index
   %c8 = index.constant 8 : index
   %c256 = index.constant 256 : index
   %b0 = index.constant 0 : offset
@@ -64,7 +68,6 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_x_f16") @ggml_mul_mat_x_f16
     } else {
       scf.yield %zero8 : vector<8xf32>
     }
-    %values_f16 = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
     %row0 = index.mul %batch, %n_cols : index
     %row = index.add %row0, %col : index
     %dst_row = index.mul %row, %x16_stride : index
@@ -74,8 +77,17 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_x_f16") @ggml_mul_mat_x_f16
     %dst_last = index.assume %dst_last0 [range(%dst_last0, 0, 2147483646)] : index
     %dst_in = index.cmp ult, %dst_last, %o_span : index
     scf.if %dst_in {
-      %out_view = buffer.view %out[%b0] : buffer -> view<[%o_span]xf16>
-      vector.store %values_f16, %out_view[%dst] : vector<8xf16>, view<[%o_span]xf16>
+      %c0 = index.constant 0 : index
+      %to_bf16 = index.cmp ne, %bf16, %c0 : index
+      scf.if %to_bf16 {
+        %values_bf16 = vector.fptrunc %values : vector<8xf32> to vector<8xbf16>
+        %out_view_bf = buffer.view %out[%b0] : buffer -> view<[%o_span]xbf16>
+        vector.store %values_bf16, %out_view_bf[%dst] : vector<8xbf16>, view<[%o_span]xbf16>
+      } else {
+        %values_f16 = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
+        %out_view = buffer.view %out[%b0] : buffer -> view<[%o_span]xf16>
+        vector.store %values_f16, %out_view[%dst] : vector<8xf16>, view<[%o_span]xf16>
+      }
     }
   }
   kernel.return

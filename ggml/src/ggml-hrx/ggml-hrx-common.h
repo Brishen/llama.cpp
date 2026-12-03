@@ -93,10 +93,11 @@ struct ggml_backend_hrx_context {
     // Device memory for the intermediate values of one op (ggml_hrx_scratch).
     hrx_buffer_t scratch      = nullptr;
     size_t       scratch_size = 0;
-    // The matmul input whose f16 copy (matmul/x_f16.loom) is at the start of scratch, and the row stride of the copy.
+    // The matmul input whose f16 or bf16 copy (matmul/x_f16.loom) is at the start of scratch, and the row stride of the copy.
     // nullptr when scratch has other content. The matmuls with the same input share the copy.
     const ggml_tensor * x16_src    = nullptr;
     int64_t             x16_stride = 0;
+    bool                x16_bf16   = false;
 };
 
 // Logs a failed status and returns false. It frees the status.

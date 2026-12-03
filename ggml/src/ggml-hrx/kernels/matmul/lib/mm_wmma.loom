@@ -84,7 +84,7 @@ func.def inline @ggml_hrx_mm_wmma_stage_weights64(%wtype: index, %weight: buffer
   func.return
 }
 
-func.def inline @ggml_hrx_mm_wmma_input8(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index) -> (vector<8xf16>) {
+func.def inline @ggml_hrx_mm_wmma_input8_f32(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index) -> (vector<8xf32>) {
   %c7 = index.constant 7 : index
   %c0_offset = index.constant 0 : offset
   %zero8 = vector.splatf 0.0 : vector<8xf32>
@@ -111,8 +111,21 @@ func.def inline @ggml_hrx_mm_wmma_input8(%input: buffer, %x_span: index, %col_ba
   } else {
     scf.yield %zero8 : vector<8xf32>
   }
+  func.return %values : vector<8xf32>
+}
+
+func.def inline @ggml_hrx_mm_wmma_input8(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index) -> (vector<8xf16>) {
+  %values = func.call @ggml_hrx_mm_wmma_input8_f32(%input, %x_span, %col_base, %col_valid, %k, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf32>)
   %values_f16 = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
   func.return %values_f16 : vector<8xf16>
+}
+
+// The same values rounded to bf16, as bit patterns in an f16 vector (for the bf16 matrix op).
+func.def inline @ggml_hrx_mm_wmma_input8_bf16(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index) -> (vector<8xf16>) {
+  %values = func.call @ggml_hrx_mm_wmma_input8_f32(%input, %x_span, %col_base, %col_valid, %k, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf32>)
+  %values_bf16 = vector.fptrunc %values : vector<8xf32> to vector<8xbf16>
+  %bits = vector.bitcast %values_bf16 : vector<8xbf16> to vector<8xf16>
+  func.return %bits : vector<8xf16>
 }
 
 // 8 input values k .. k + 7 of column col_base as f16. xf16 0: f32 input (ggml_hrx_mm_wmma_input8). xf16 1: the f16
@@ -148,7 +161,8 @@ template.def<@ggml.mm.input8> device @ggml_hrx_mm_input8_f16(%xf16: index, %inpu
   template.return %values : vector<8xf16>
 }
 
-func.def inline @ggml_hrx_mm_wmma_stage_input64(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index, %x_stage: buffer) {
+// bf16 1: the stage holds bf16 bit patterns.
+func.def inline @ggml_hrx_mm_wmma_stage_input64(%bf16: index, %input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %k_size: index, %x_stage: buffer) {
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index
   %c4 = index.constant 4 : index
@@ -161,8 +175,17 @@ func.def inline @ggml_hrx_mm_wmma_stage_input64(%input: buffer, %x_span: index, 
   %k_local1 = index.add %k_local0, %c8 : index
   %k0 = index.add %k, %k_local0 : index
   %k1 = index.add %k, %k_local1 : index
-  %x0 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k0, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
-  %x1 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k1, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %c0 = index.constant 0 : index
+  %is_bf16 = index.cmp ne, %bf16, %c0 : index
+  %x0, %x1 = scf.if %is_bf16 -> (vector<8xf16>, vector<8xf16>) {
+    %b0 = func.call @ggml_hrx_mm_wmma_input8_bf16(%input, %x_span, %col_base, %col_valid, %k0, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+    %b1 = func.call @ggml_hrx_mm_wmma_input8_bf16(%input, %x_span, %col_base, %col_valid, %k1, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+    scf.yield %b0, %b1 : vector<8xf16>, vector<8xf16>
+  } else {
+    %h0 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k0, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+    %h1 = func.call @ggml_hrx_mm_wmma_input8(%input, %x_span, %col_base, %col_valid, %k1, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+    scf.yield %h0, %h1 : vector<8xf16>, vector<8xf16>
+  }
   %x_view = buffer.view %x_stage[%c0_offset] : buffer -> view<64x72xf16>
   vector.store %x0, %x_view[%col, %k_local0] : vector<8xf16>, view<64x72xf16>
   vector.store %x1, %x_view[%col, %k_local1] : vector<8xf16>, view<64x72xf16>

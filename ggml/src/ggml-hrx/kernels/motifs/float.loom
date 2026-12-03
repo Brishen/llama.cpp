@@ -1,6 +1,6 @@
-// F16 (weight type 7), F32 (weight type 8) and BF16 (weight type 10) weights for the matrix-op kernels
+// F16 (weight type 7), F32 (weight type 8) and BF16 (weight types 10 and 11) weights for the matrix-op kernels
 // (@ggml.weight.wmma16, see motifs/q4_0.loom): values k + 8 part .. + 7 and k + 32 + 8 part .. + 7 of the row at
-// row_base (in halves), as f16. Values past K are zeros.
+// row_base (in halves), as f16. Values past K are zeros. Weight type 11 keeps the bf16 bit patterns.
 
 template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
 
@@ -83,7 +83,8 @@ template.def<@ggml.weight.wmma16> device @ggml_bf16_wmma16(%wtype: index, %weigh
   template.return %low, %high : vector<8xf16>, vector<8xf16>
 }
 
-template.def<@ggml.weight.wmma16> device @ggml_f16_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 7)] {
+// The 16-bit values as stored: no conversion.
+func.def inline @ggml_hrx_h16_wmma16(%weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) {
   %c8 = index.constant 8 : index
   %c32 = index.constant 32 : index
   %p8 = index.mul %part, %c8 : index
@@ -97,6 +98,17 @@ template.def<@ggml.weight.wmma16> device @ggml_f16_wmma16(%wtype: index, %weight
   %i1 = index.add %row_base, %k1 : index
   %low = func.call @ggml_hrx_f16_load8(%weight, %w_span, %v0, %i0) : (buffer, index, i1, index) -> (vector<8xf16>)
   %high = func.call @ggml_hrx_f16_load8(%weight, %w_span, %v1, %i1) : (buffer, index, i1, index) -> (vector<8xf16>)
+  func.return %low, %high : vector<8xf16>, vector<8xf16>
+}
+
+template.def<@ggml.weight.wmma16> device @ggml_f16_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 7)] {
+  %low, %high = func.call @ggml_hrx_h16_wmma16(%weight, %w_span, %row_base, %row_valid, %k, %k_size, %part) : (buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+  template.return %low, %high : vector<8xf16>, vector<8xf16>
+}
+
+// Weight type 11: the f16 vectors hold bf16 bit patterns for the bf16 matrix op.
+template.def<@ggml.weight.wmma16> device @ggml_bf16_raw_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 11)] {
+  %low, %high = func.call @ggml_hrx_h16_wmma16(%weight, %w_span, %row_base, %row_valid, %k, %k_size, %part) : (buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
   template.return %low, %high : vector<8xf16>, vector<8xf16>
 }
 
