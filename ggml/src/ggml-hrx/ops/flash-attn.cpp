@@ -179,11 +179,11 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         // It is not used where llama-bench decode did not gain, whatever the time of the kernel alone:
         // - fewer keys: gemma-4-26B-A4B at 8192 positions 58.7 -> 56.9 t/s (kernel 119 -> 116 us), gemma-4-31B equal;
         // - 16 subgroups (gemma-4-12B global layer, 32768 positions): 25.2 -> 24.7 t/s (kernel 413 -> 411 us).
-        // One query row with a TOP_K_MASK mask that keeps few of the keys (Qwen4 sparse attention: about 2050 of
+        // Query rows with a TOP_K_MASK mask that keeps few of the keys (Qwen4 sparse attention: about 2050 of
         // the context): attention/fa_live.loom lists the live keys with their mask values, and the kernel takes its
         // keys from the list (ggml.fa.list). Qwen4-35B-A3B decode at 60160 keys: 27.8 -> 35.0 tokens / s.
         const int64_t live_max   = ggml_hrx_fa_mask_live_max(mask);
-        const bool    gather     = live_max > 0 && q->ne[1] == 1 && q->ne[3] == 1 &&
+        const bool    gather     = live_max > 0 && (q->ne[1] == 1 || d != 128) && q->ne[3] == 1 &&
                                    k->ne[1] >= GGML_HRX_FA_GATHER_MIN * live_max;
         const int64_t n_kv       = gather ? live_max : k->ne[1];
         const bool    shared     = d == 512 && gqa_waves == 8 && n_kv >= 16384;
@@ -223,10 +223,11 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         }
         // Scratch: the split records, then the list of the live keys and their mask values.
         const size_t  rec_size  = ((size_t) rec_n * sizeof(float) + 255) / 256 * 256;
-        const size_t  list_size = ((size_t) n_kv * sizeof(int32_t) + 255) / 256 * 256;
+        const int64_t list_n    = n_kv * q->ne[1];
+        const size_t  list_size = ((size_t) list_n * sizeof(int32_t) + 255) / 256 * 256;
         hrx_buffer_t  scratch   = nullptr;
         if (split || gather) {
-            scratch = ggml_hrx_scratch(ctx, rec_size + (gather ? list_size + (size_t) n_kv * sizeof(ggml_fp16_t) : 0));
+            scratch = ggml_hrx_scratch(ctx, rec_size + (gather ? list_size + (size_t) list_n * sizeof(ggml_fp16_t) : 0));
             if (scratch == nullptr) {
                 return false;
             }
@@ -238,13 +239,13 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         }
         hrx_buffer_ref_t list_ref = m_ref;
         if (gather) {
-            list_ref = { scratch, rec_size, (size_t) n_kv * sizeof(int32_t) };
-            const hrx_buffer_ref_t lm_ref = { scratch, rec_size + list_size, (size_t) n_kv * sizeof(ggml_fp16_t) };
+            list_ref = { scratch, rec_size, (size_t) list_n * sizeof(int32_t) };
+            const hrx_buffer_ref_t lm_ref = { scratch, rec_size + list_size, (size_t) list_n * sizeof(ggml_fp16_t) };
             ggml_hrx_kernel_desc ldesc;
             ldesc.file   = "attention/fa_live.loom";
             ldesc.symbol = "ggml_fa_live";
-            if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, ldesc), { 1 },
-                    { k->ne[1], n_kv, ggml_hrx_fa_span(mask) }, { m_ref, list_ref, lm_ref })) {
+            if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, ldesc), { q->ne[1] },
+                    { k->ne[1], n_kv, ms[1], ggml_hrx_fa_span(mask), list_n }, { m_ref, list_ref, lm_ref })) {
                 return false;
             }
             m_ref = lm_ref;

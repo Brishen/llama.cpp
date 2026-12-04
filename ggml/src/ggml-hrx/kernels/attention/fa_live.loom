@@ -1,24 +1,25 @@
-// The live keys of one FLASH_ATTN_EXT mask row (f16, n_kv cells): the cells that are not -inf, for a mask that keeps
-// few keys (TOP_K_MASK). list[j] (i32) is the cell of live key j and lmask[j] (f16) its mask value, in any order;
-// the places after the last live key up to cap get cell 0 and -inf. The caller makes sure that at most cap cells are
-// live; more are dropped.
-// One workgroup of 256 work items. A work item takes each 256th run of 8 cells. It counts its live cells, and the
-// sum of the counts of the work items before it gives its first place.
+// The live keys of the rows of a FLASH_ATTN_EXT mask (f16, n_kv cells in a row, rows m1 cells apart): the cells that
+// are not -inf, for a mask that keeps few keys (TOP_K_MASK). For row r, list[r * cap + j] (i32) is the cell of live
+// key j and lmask[r * cap + j] (f16) its mask value, in any order; the places after the last live key up to cap get
+// cell 0 and -inf. The caller makes sure that at most cap cells of a row are live; more are dropped.
+// One workgroup of 256 work items takes one row. A work item takes each 256th run of 8 cells. It counts its live
+// cells, and the sum of the counts of the work items before it gives its first place.
 
 target.decl @ggml_wave64
 
-// The mask value of cell c. A cell out of the row is -inf.
-func.def inline @ggml_hrx_fal_cell(%mask: buffer, %m_span: index, %n_kv: index, %c: index) -> (f32) {
+// The mask value of cell c of the row at m_base. A cell out of the row is -inf.
+func.def inline @ggml_hrx_fal_cell(%mask: buffer, %m_span: index, %m_base: index, %n_kv: index, %c: index) -> (f32) {
   %b0 = index.constant 0 : offset
   %ninf_bits = scalar.constant -8388608 : i32
   %ninf = scalar.bitcast %ninf_bits : i32 to f32
-  %ci = index.assume %c [range(%c, 0, 2147483646)] : index
-  %in_row = index.cmp ult, %ci, %n_kv : index
-  %in_span = index.cmp ult, %ci, %m_span : index
+  %ai_raw = index.add %m_base, %c : index
+  %ai = index.assume %ai_raw [range(%ai_raw, 0, 2147483646)] : index
+  %in_row = index.cmp ult, %c, %n_kv : index
+  %in_span = index.cmp ult, %ai, %m_span : index
   %ok = scalar.andi %in_row, %in_span : i1
   %v = scf.if %ok -> (f32) {
     %view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
-    %h = view.load %view[%ci] : view<[%m_span]xf16> -> f16
+    %h = view.load %view[%ai] : view<[%m_span]xf16> -> f16
     %f = scalar.extf %h : f16 to f32
     scf.yield %f : f32
   } else {
@@ -28,48 +29,45 @@ func.def inline @ggml_hrx_fal_cell(%mask: buffer, %m_span: index, %n_kv: index, 
 }
 
 // The mask values of the 8 cells from first. A cell out of the row is -inf.
-func.def inline @ggml_hrx_fal_run(%mask: buffer, %m_span: index, %n_kv: index, %first: index) -> (vector<8xf32>) {
+func.def inline @ggml_hrx_fal_run(%mask: buffer, %m_span: index, %m_base: index, %n_kv: index, %first: index) -> (vector<8xf32>) {
   %c8 = index.constant 8 : index
   %b0 = index.constant 0 : offset
-  %ninf_bits = scalar.constant -8388608 : i32
-  %ninf = scalar.bitcast %ninf_bits : i32 to f32
-  %ninf8 = vector.splat %ninf : vector<8xf32>
-  %fi = index.assume %first [range(%first, 0, 2147483600)] : index
-  %end = index.add %fi, %c8 : index
+  %af_raw = index.add %m_base, %first : index
+  %af = index.assume %af_raw [range(%af_raw, 0, 2147483600)] : index
+  %end = index.add %first, %c8 : index
+  %a_end = index.add %af, %c8 : index
   %in_row = index.cmp ule, %end, %n_kv : index
-  %in_span = index.cmp ule, %end, %m_span : index
+  %in_span = index.cmp ule, %a_end, %m_span : index
   %whole = scalar.andi %in_row, %in_span : i1
   %v = scf.if %whole -> (vector<8xf32>) {
     %view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
-    %h = vector.load %view[%fi] : view<[%m_span]xf16> -> vector<8xf16>
+    %h = vector.load %view[%af] : view<[%m_span]xf16> -> vector<8xf16>
     %f = vector.extf %h : vector<8xf16> to vector<8xf32>
     scf.yield %f : vector<8xf32>
   } else {
     // The last run of the row: one cell at a time.
-    %o0 = index.constant 0 : index
-    %i0 = index.add %fi, %o0 : index
-    %y0 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %n_kv, %i0) : (buffer, index, index, index) -> (f32)
     %o1 = index.constant 1 : index
-    %i1 = index.add %fi, %o1 : index
-    %y1 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %n_kv, %i1) : (buffer, index, index, index) -> (f32)
     %o2 = index.constant 2 : index
-    %i2 = index.add %fi, %o2 : index
-    %y2 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %n_kv, %i2) : (buffer, index, index, index) -> (f32)
     %o3 = index.constant 3 : index
-    %i3 = index.add %fi, %o3 : index
-    %y3 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %n_kv, %i3) : (buffer, index, index, index) -> (f32)
     %o4 = index.constant 4 : index
-    %i4 = index.add %fi, %o4 : index
-    %y4 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %n_kv, %i4) : (buffer, index, index, index) -> (f32)
     %o5 = index.constant 5 : index
-    %i5 = index.add %fi, %o5 : index
-    %y5 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %n_kv, %i5) : (buffer, index, index, index) -> (f32)
     %o6 = index.constant 6 : index
-    %i6 = index.add %fi, %o6 : index
-    %y6 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %n_kv, %i6) : (buffer, index, index, index) -> (f32)
     %o7 = index.constant 7 : index
-    %i7 = index.add %fi, %o7 : index
-    %y7 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %n_kv, %i7) : (buffer, index, index, index) -> (f32)
+    %i1 = index.add %first, %o1 : index
+    %i2 = index.add %first, %o2 : index
+    %i3 = index.add %first, %o3 : index
+    %i4 = index.add %first, %o4 : index
+    %i5 = index.add %first, %o5 : index
+    %i6 = index.add %first, %o6 : index
+    %i7 = index.add %first, %o7 : index
+    %y0 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %m_base, %n_kv, %first) : (buffer, index, index, index, index) -> (f32)
+    %y1 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %m_base, %n_kv, %i1) : (buffer, index, index, index, index) -> (f32)
+    %y2 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %m_base, %n_kv, %i2) : (buffer, index, index, index, index) -> (f32)
+    %y3 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %m_base, %n_kv, %i3) : (buffer, index, index, index, index) -> (f32)
+    %y4 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %m_base, %n_kv, %i4) : (buffer, index, index, index, index) -> (f32)
+    %y5 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %m_base, %n_kv, %i5) : (buffer, index, index, index, index) -> (f32)
+    %y6 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %m_base, %n_kv, %i6) : (buffer, index, index, index, index) -> (f32)
+    %y7 = func.call @ggml_hrx_fal_cell(%mask, %m_span, %m_base, %n_kv, %i7) : (buffer, index, index, index, index) -> (f32)
     %t8 = vector.from_elements %y0, %y1, %y2, %y3, %y4, %y5, %y6, %y7 : vector<8xf32>
     scf.yield %t8 : vector<8xf32>
   }
@@ -90,8 +88,8 @@ func.def inline @ggml_hrx_fal_count(%v: vector<8xf32>) -> (i32) {
   func.return %n : i32
 }
 
-// Puts cell c with mask value x at place p if it is live. Returns the next place.
-func.def inline @ggml_hrx_fal_put(%list: buffer, %lmask: buffer, %cap: index, %c: index, %x: f32, %p: i32) -> (i32) {
+// Puts cell c with mask value x at place p of the row at l_base if it is live. Returns the next place.
+func.def inline @ggml_hrx_fal_put(%list: buffer, %lmask: buffer, %l_span: index, %l_base: index, %cap: index, %c: index, %x: f32, %p: i32) -> (i32) {
   %b0 = index.constant 0 : offset
   %one_i = scalar.constant 1 : i32
   %ninf_bits = scalar.constant -8388608 : i32
@@ -103,14 +101,18 @@ func.def inline @ggml_hrx_fal_put(%list: buffer, %lmask: buffer, %cap: index, %c
   } else {
     %in_cap = scalar.cmpi slt, %p, %cap_i : i32
     scf.if %in_cap {
-      %pj_raw = index.cast %p : i32 to index
+      %pp = index.cast %p : i32 to index
+      %pj_raw = index.add %l_base, %pp : index
       %pj = index.assume %pj_raw [range(%pj_raw, 0, 2147482999)] : index
-      %c_i = index.cast %c : index to i32
-      %h = scalar.fptrunc %x : f32 to f16
-      %l_view = buffer.view %list[%b0] : buffer -> view<[%cap]xi32>
-      %lm_view = buffer.view %lmask[%b0] : buffer -> view<[%cap]xf16>
-      view.store %c_i, %l_view[%pj] : i32, view<[%cap]xi32>
-      view.store %h, %lm_view[%pj] : f16, view<[%cap]xf16>
+      %in_span = index.cmp ult, %pj, %l_span : index
+      scf.if %in_span {
+        %c_i = index.cast %c : index to i32
+        %h = scalar.fptrunc %x : f32 to f16
+        %l_view = buffer.view %list[%b0] : buffer -> view<[%l_span]xi32>
+        %lm_view = buffer.view %lmask[%b0] : buffer -> view<[%l_span]xf16>
+        view.store %c_i, %l_view[%pj] : i32, view<[%l_span]xi32>
+        view.store %h, %lm_view[%pj] : f16, view<[%l_span]xf16>
+      }
     }
     %p1 = scalar.addi %p, %one_i : i32
     scf.yield %p1 : i32
@@ -118,14 +120,16 @@ func.def inline @ggml_hrx_fal_put(%list: buffer, %lmask: buffer, %cap: index, %c
   func.return %next : i32
 }
 
-kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n: index) {
+kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n_rows: index) {
   %one = index.constant 1 : index
   %wg_size = index.constant 256 : index
-  kernel.launch.config workgroups(%n, %one, %one) workgroup_size(%wg_size, %one, %one) : index
-} launch(%n_kv_in: index, %cap_in: index, %m_span_in: index, %mask: buffer, %list: buffer, %lmask: buffer) {
+  kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_kv_in: index, %cap_in: index, %m1_in: index, %m_span_in: index, %l_span_in: index, %mask: buffer, %list: buffer, %lmask: buffer) {
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483000)] : index
   %cap = index.assume %cap_in [range(%cap_in, 1, 2147483000)] : index
+  %m1 = index.assume %m1_in [range(%m1_in, 0, 2147483646)] : index
   %m_span = index.assume %m_span_in [range(%m_span_in, 1, 2147483646)] : index
+  %l_span = index.assume %l_span_in [range(%l_span_in, 1, 2147483000)] : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -144,6 +148,9 @@ kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n: index) 
   %ninf_h = scalar.fptrunc %ninf : f32 to f16
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %row = kernel.workgroup.id<x> : index
+  %m_base = index.mul %row, %m1 : index
+  %l_base = index.mul %row, %cap : index
   %cells_r = index.add %n_kv, %c7 : index
   %n_runs = index.div %cells_r, %c8 : index
   %runs_r = index.add %n_runs, %c255 : index
@@ -153,7 +160,7 @@ kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n: index) 
     %r0 = index.mul %m, %c256 : index
     %r = index.add %r0, %t : index
     %first = index.mul %r, %c8 : index
-    %v = func.call @ggml_hrx_fal_run(%mask, %m_span, %n_kv, %first) : (buffer, index, index, index) -> (vector<8xf32>)
+    %v = func.call @ggml_hrx_fal_run(%mask, %m_span, %m_base, %n_kv, %first) : (buffer, index, index, index, index) -> (vector<8xf32>)
     %n_live = func.call @ggml_hrx_fal_count(%v) : (vector<8xf32>) -> (i32)
     %a2 = scalar.addi %a, %n_live : i32
     scf.yield %a2 : i32
@@ -179,7 +186,7 @@ kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n: index) 
     %r0 = index.mul %m, %c256 : index
     %r = index.add %r0, %t : index
     %first = index.mul %r, %c8 : index
-    %v = func.call @ggml_hrx_fal_run(%mask, %m_span, %n_kv, %first) : (buffer, index, index, index) -> (vector<8xf32>)
+    %v = func.call @ggml_hrx_fal_run(%mask, %m_span, %m_base, %n_kv, %first) : (buffer, index, index, index, index) -> (vector<8xf32>)
     %n_live = func.call @ggml_hrx_fal_count(%v) : (vector<8xf32>) -> (i32)
     %any = scalar.cmpi sgt, %n_live, %zero_i : i32
     %p_n = scf.if %any -> (i32) {
@@ -198,14 +205,14 @@ kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n: index) 
       %e5 = index.add %first, %c5 : index
       %e6 = index.add %first, %c6 : index
       %e7 = index.add %first, %c7 : index
-      %p0 = func.call @ggml_hrx_fal_put(%list, %lmask, %cap, %first, %x0, %p) : (buffer, buffer, index, index, f32, i32) -> (i32)
-      %p1 = func.call @ggml_hrx_fal_put(%list, %lmask, %cap, %e1, %x1, %p0) : (buffer, buffer, index, index, f32, i32) -> (i32)
-      %p2 = func.call @ggml_hrx_fal_put(%list, %lmask, %cap, %e2, %x2, %p1) : (buffer, buffer, index, index, f32, i32) -> (i32)
-      %p3 = func.call @ggml_hrx_fal_put(%list, %lmask, %cap, %e3, %x3, %p2) : (buffer, buffer, index, index, f32, i32) -> (i32)
-      %p4 = func.call @ggml_hrx_fal_put(%list, %lmask, %cap, %e4, %x4, %p3) : (buffer, buffer, index, index, f32, i32) -> (i32)
-      %p5 = func.call @ggml_hrx_fal_put(%list, %lmask, %cap, %e5, %x5, %p4) : (buffer, buffer, index, index, f32, i32) -> (i32)
-      %p6 = func.call @ggml_hrx_fal_put(%list, %lmask, %cap, %e6, %x6, %p5) : (buffer, buffer, index, index, f32, i32) -> (i32)
-      %p7 = func.call @ggml_hrx_fal_put(%list, %lmask, %cap, %e7, %x7, %p6) : (buffer, buffer, index, index, f32, i32) -> (i32)
+      %p0 = func.call @ggml_hrx_fal_put(%list, %lmask, %l_span, %l_base, %cap, %first, %x0, %p) : (buffer, buffer, index, index, index, index, f32, i32) -> (i32)
+      %p1 = func.call @ggml_hrx_fal_put(%list, %lmask, %l_span, %l_base, %cap, %e1, %x1, %p0) : (buffer, buffer, index, index, index, index, f32, i32) -> (i32)
+      %p2 = func.call @ggml_hrx_fal_put(%list, %lmask, %l_span, %l_base, %cap, %e2, %x2, %p1) : (buffer, buffer, index, index, index, index, f32, i32) -> (i32)
+      %p3 = func.call @ggml_hrx_fal_put(%list, %lmask, %l_span, %l_base, %cap, %e3, %x3, %p2) : (buffer, buffer, index, index, index, index, f32, i32) -> (i32)
+      %p4 = func.call @ggml_hrx_fal_put(%list, %lmask, %l_span, %l_base, %cap, %e4, %x4, %p3) : (buffer, buffer, index, index, index, index, f32, i32) -> (i32)
+      %p5 = func.call @ggml_hrx_fal_put(%list, %lmask, %l_span, %l_base, %cap, %e5, %x5, %p4) : (buffer, buffer, index, index, index, index, f32, i32) -> (i32)
+      %p6 = func.call @ggml_hrx_fal_put(%list, %lmask, %l_span, %l_base, %cap, %e6, %x6, %p5) : (buffer, buffer, index, index, index, index, f32, i32) -> (i32)
+      %p7 = func.call @ggml_hrx_fal_put(%list, %lmask, %l_span, %l_base, %cap, %e7, %x7, %p6) : (buffer, buffer, index, index, index, index, f32, i32) -> (i32)
       scf.yield %p7 : i32
     } else {
       scf.yield %p : i32
@@ -217,12 +224,16 @@ kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n: index) 
   %total_c = scalar.minsi %total, %cap_i : i32
   %total_x = index.cast %total_c : i32 to index
   %pad0 = index.add %total_x, %t : index
-  %l_view = buffer.view %list[%b0] : buffer -> view<[%cap]xi32>
-  %lm_view = buffer.view %lmask[%b0] : buffer -> view<[%cap]xf16>
+  %l_view = buffer.view %list[%b0] : buffer -> view<[%l_span]xi32>
+  %lm_view = buffer.view %lmask[%b0] : buffer -> view<[%l_span]xf16>
   scf.for %j = [%pad0 to %cap step %c256] {
-    %pj = index.assume %j [range(%j, 0, 2147482999)] : index
-    view.store %zero_i, %l_view[%pj] : i32, view<[%cap]xi32>
-    view.store %ninf_h, %lm_view[%pj] : f16, view<[%cap]xf16>
+    %pj_raw = index.add %l_base, %j : index
+    %pj = index.assume %pj_raw [range(%pj_raw, 0, 2147482999)] : index
+    %in_span = index.cmp ult, %pj, %l_span : index
+    scf.if %in_span {
+      view.store %zero_i, %l_view[%pj] : i32, view<[%l_span]xi32>
+      view.store %ninf_h, %lm_view[%pj] : f16, view<[%l_span]xf16>
+    }
   }
   kernel.return
 }
