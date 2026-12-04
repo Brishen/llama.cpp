@@ -625,6 +625,7 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_DIV:      return ggml_hrx_op_binary(ctx, node);
         case GGML_OP_SCALE:
         case GGML_OP_CLAMP:
+        case GGML_OP_SQRT:
         case GGML_OP_UNARY:    return ggml_hrx_op_unary(ctx, node);
         case GGML_OP_GLU:      return ggml_hrx_op_glu(ctx, node);
         case GGML_OP_RMS_NORM: return ggml_hrx_op_rms_norm(ctx, node, nullptr);
@@ -991,6 +992,7 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_DIV:       return ggml_hrx_supports_binary(ctx, op);
         case GGML_OP_SCALE:
         case GGML_OP_CLAMP:
+        case GGML_OP_SQRT:
         case GGML_OP_UNARY:     return ggml_hrx_supports_unary(ctx, op);
         case GGML_OP_GLU:       return ggml_hrx_supports_glu(ctx, op);
         case GGML_OP_RMS_NORM:  return ggml_hrx_supports_rms_norm(ctx, op);

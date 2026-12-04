@@ -21,7 +21,7 @@ bool ggml_hrx_mul_mat_x16_claim(ggml_backend_hrx_context * ctx, const ggml_tenso
 bool ggml_hrx_supports_binary(const ggml_hrx_device_context * dev, const ggml_tensor * op); // ADD SUB MUL DIV
 bool ggml_hrx_op_binary(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
-bool ggml_hrx_supports_unary(const ggml_hrx_device_context * dev, const ggml_tensor * op); // SCALE TANH GELU SILU
+bool ggml_hrx_supports_unary(const ggml_hrx_device_context * dev, const ggml_tensor * op); // SCALE CLAMP and the UNARY ops
 bool ggml_hrx_op_unary(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
 bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tensor * op); // GEGLU SWIGLU, two tensors

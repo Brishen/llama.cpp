@@ -117,7 +117,7 @@ bool ggml_hrx_op_binary(ggml_backend_hrx_context * ctx, const ggml_tensor * node
         { a, b, node });
 }
 
-// SCALE and UNARY (TANH GELU SILU)
+// SCALE, CLAMP and UNARY (TANH GELU SILU SIGMOID SOFTPLUS SQRT SGN ABS)
 
 static int ggml_hrx_unary_code(const ggml_tensor * op) {
     if (op->op == GGML_OP_SCALE) {
@@ -126,6 +126,9 @@ static int ggml_hrx_unary_code(const ggml_tensor * op) {
     if (op->op == GGML_OP_CLAMP) {
         return 4;
     }
+    if (op->op == GGML_OP_SQRT) {
+        return 7;
+    }
     if (op->op != GGML_OP_UNARY) {
         return -1;
     }
@@ -133,6 +136,10 @@ static int ggml_hrx_unary_code(const ggml_tensor * op) {
         case GGML_UNARY_OP_TANH: return 1;
         case GGML_UNARY_OP_GELU: return 2;
         case GGML_UNARY_OP_SILU: return 3;
+        case GGML_UNARY_OP_SIGMOID:  return 5;
+        case GGML_UNARY_OP_SOFTPLUS: return 6;
+        case GGML_UNARY_OP_SGN:      return 8;
+        case GGML_UNARY_OP_ABS:      return 9;
         default:                 return -1;
     }
 }
