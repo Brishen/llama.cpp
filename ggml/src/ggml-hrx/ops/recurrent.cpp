@@ -47,7 +47,7 @@ bool ggml_hrx_op_ssm_conv(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         { sx, c, node });
 }
 
-// A scalar gate, one state out and no replay. The kernel keeps 64 rows of at most 128 values in workgroup memory.
+// A scalar gate. The kernel keeps 64 rows of at most 128 values in workgroup memory.
 bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * q     = op->src[0];
     const ggml_tensor * k     = op->src[1];
@@ -58,8 +58,19 @@ bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, cons
     const int64_t       S     = v->ne[0];
     const int64_t       max_yz = dev->arch->max_workgroups_yz;
     int64_t             s[GGML_MAX_DIMS];
-    if (ggml_get_op_params_i32(op, 0) != 1 || op->src[6] != nullptr || ggml_get_op_params_i32(op, 1) != 0) {
+    const int32_t       n_slots = ggml_get_op_params_i32(op, 0);
+    if (n_slots < 1 || n_slots > 65535) {
         return false;
+    }
+    if (op->src[6] != nullptr) {
+        const ggml_tensor * pk    = op->src[6];
+        const ggml_tensor * pv    = op->src[7];
+        const ggml_tensor * pgb   = op->src[8];
+        const ggml_tensor * n_rep = op->src[9];
+        if (n_slots != 1 || pgb->ne[0] != 1 || !ggml_hrx_rec_rows(pk, s) || !ggml_hrx_rec_rows(pv, s) ||
+            !ggml_hrx_rec_rows(pgb, s) || n_rep->type != GGML_TYPE_I32 || !ggml_is_contiguous(n_rep)) {
+            return false;
+        }
     }
     if (S < 4 || S > 128 || S % 4 != 0 || g->ne[0] != 1 || q->ne[0] != S || k->ne[0] != S) {
         return false;
@@ -92,18 +103,35 @@ bool ggml_hrx_op_gated_delta_net(ggml_backend_hrx_context * ctx, const ggml_tens
     ggml_hrx_rec_rows(beta, bs);
     ggml_hrx_rec_rows(state, ss);
 
+    // Without replay the kernel does not read the 4 replay buffers.
+    const bool          replay = node->src[6] != nullptr;
+    const ggml_tensor * pk     = replay ? node->src[6] : k;
+    const ggml_tensor * pv     = replay ? node->src[7] : v;
+    const ggml_tensor * pgb    = replay ? node->src[8] : g;
+    const ggml_tensor * n_rep  = replay ? node->src[9] : g;
+    int64_t             pks[GGML_MAX_DIMS], pvs[GGML_MAX_DIMS], pgs[GGML_MAX_DIMS];
+    ggml_hrx_rec_rows(pk, pks);
+    ggml_hrx_rec_rows(pv, pvs);
+    ggml_hrx_rec_rows(pgb, pgs);
+
     ggml_hrx_kernel_desc desc;
     desc.file   = "recurrent/gdn.loom";
     desc.symbol = "ggml_gated_delta_net_f32";
+    desc.config = { { "ggml.gdn.replay", replay ? "1" : "0" } };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { (S + 63) / 64, H, v->ne[3] },
         {
-            S, H, v->ne[2], v->ne[3], q->ne[1], k->ne[1],
+            S, H, v->ne[2], v->ne[3], q->ne[1], k->ne[1], ggml_get_op_params_i32(node, 0),
             qs[1], qs[2], qs[3], ggml_hrx_rec_span(q),
             ks[1], ks[2], ks[3], ggml_hrx_rec_span(k),
             vs[1], vs[2], vs[3], ggml_hrx_rec_span(v),
             gs[1], gs[2], gs[3], ggml_hrx_rec_span(g),
             bs[1], bs[2], bs[3], ggml_hrx_rec_span(beta),
             ss[3], ggml_hrx_rec_span(state), ggml_hrx_rec_span(node),
+            replay ? ggml_get_op_params_i32(node, 1) : 0, replay ? (ggml_get_op_params_i32(node, 2) != 0 ? 1 : 0) : 0,
+            pks[1], pks[2], pks[3], ggml_hrx_rec_span(pk),
+            pvs[1], pvs[2], pvs[3], ggml_hrx_rec_span(pv),
+            pgs[1], pgs[2], pgs[3], ggml_hrx_rec_span(pgb),
+            replay ? ggml_nelements(n_rep) : 1,
         },
-        { q, k, v, g, beta, state, node });
+        { q, k, v, g, beta, state, pk, pv, pgb, n_rep, node });
 }

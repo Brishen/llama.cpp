@@ -279,6 +279,42 @@ bool ggml_hrx_op_concat(ggml_backend_hrx_context * ctx, const ggml_tensor * node
     return ggml_hrx_box_copy(ctx, a, node, a->ne, 0) && ggml_hrx_box_copy(ctx, b, node, b->ne, a->ne[dim] * ds[dim]);
 }
 
+// PAD with zeros (not circular): the host sets the result to 0, then the source goes to its place (copy/box.loom).
+
+bool ggml_hrx_supports_pad(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    if (ggml_get_op_params_i32(op, 8) != 0 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (ggml_get_op_params_i32(op, i) < 0) {
+            return false;
+        }
+    }
+    return ggml_hrx_box_elem(op->type) >= 0 && ggml_hrx_box_tensor(op->src[0], op->type) &&
+           ggml_hrx_box_tensor(op, op->type);
+}
+
+bool ggml_hrx_op_pad(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * src = node->src[0];
+    hrx_buffer_ref_t    ref;
+    if (!ggml_hrx_tensor_ref(node, &ref)) {
+        return false;
+    }
+    const uint32_t zero = 0;
+    if (!GGML_HRX_CHECK(hrx_stream_fill_buffer(ctx->stream, ref.buffer, ref.offset, ggml_nbytes(node), &zero,
+                                               ggml_type_size(node->type)))) {
+        return false;
+    }
+    int64_t ds[GGML_MAX_DIMS];
+    ggml_hrx_elem_strides(node, ds);
+    int64_t d_base = 0;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        d_base += ggml_get_op_params_i32(node, 2 * i) * ds[i];
+    }
+    return ggml_hrx_box_copy(ctx, src, node, src->ne, d_base);
+}
+
 // IM2COL of an f32 image to f32 (copy/im2col.loom). The kernel tensor gives the shape only.
 
 bool ggml_hrx_supports_im2col(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
