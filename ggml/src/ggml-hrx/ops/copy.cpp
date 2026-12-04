@@ -278,3 +278,51 @@ bool ggml_hrx_op_concat(ggml_backend_hrx_context * ctx, const ggml_tensor * node
     ggml_hrx_elem_strides(node, ds);
     return ggml_hrx_box_copy(ctx, a, node, a->ne, 0) && ggml_hrx_box_copy(ctx, b, node, b->ne, a->ne[dim] * ds[dim]);
 }
+
+// IM2COL of an f32 image to f32 (copy/im2col.loom). The kernel tensor gives the shape only.
+
+bool ggml_hrx_supports_im2col(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    const ggml_tensor * k    = op->src[0];
+    const ggml_tensor * img  = op->src[1];
+    const bool          is2d = ggml_get_op_params_i32(op, 6) == 1;
+    int64_t             s[GGML_MAX_DIMS];
+    if (img->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || ggml_is_empty(op) ||
+        !ggml_hrx_fits_i32(img) || !ggml_hrx_fits_i32(op) || !ggml_hrx_launch_strides(img, s)) {
+        return false;
+    }
+    // The rows of the image are in order.
+    if (img->nb[0] != sizeof(float) || (is2d && img->nb[1] != img->ne[0] * sizeof(float))) {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        const int32_t v = ggml_get_op_params_i32(op, i);
+        if (v < 0 || v > 65535) {
+            return false;
+        }
+    }
+    return k->ne[0] <= 65535 && (!is2d || k->ne[1] <= 65535);
+}
+
+bool ggml_hrx_op_im2col(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * k    = node->src[0];
+    const ggml_tensor * img  = node->src[1];
+    const bool          is2d = ggml_get_op_params_i32(node, 6) == 1;
+    const int64_t       n    = ggml_nelements(node);
+    int64_t             s[GGML_MAX_DIMS];
+    ggml_hrx_elem_strides(img, s);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "copy/im2col.loom";
+    desc.symbol = "ggml_im2col_f32";
+    desc.config = { ggml_hrx_elementwise_wg_config(ctx->device) };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, k->ne[0], is2d ? k->ne[1] : 1, is2d ? img->ne[2] : img->ne[1], node->ne[1], is2d ? node->ne[2] : 1,
+            img->ne[0], is2d ? img->ne[1] : 1,
+            ggml_get_op_params_i32(node, 0), ggml_get_op_params_i32(node, 1), ggml_get_op_params_i32(node, 2),
+            ggml_get_op_params_i32(node, 3), ggml_get_op_params_i32(node, 4), ggml_get_op_params_i32(node, 5),
+            is2d ? s[3] : s[2], is2d ? s[2] : s[1], ggml_hrx_span(img),
+        },
+        { img, node });
+}

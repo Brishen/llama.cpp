@@ -1,0 +1,95 @@
+// IM2COL, f32 to f32, 1 or 2 dims. src [IW, IH, IC, N] (1 dim: [IW, IC, N], IH = KH = OH = 1) with rows in order,
+// dst [IC * KH * KW, OW, OH, N] with all values in order.
+// dst[(ic, kh, kw), ow, oh, n] = src[ow * s0 + kw * d0 - p0, oh * s1 + kh * d1 - p1, ic, n], or 0 out of the image.
+// ofs0 and ofs1 are the src strides of N and IC in elements. One work item moves one value.
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_im2col_f32") @ggml_im2col_f32(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %kw_in: index, %kh_in: index, %ic_in: index, %ow_in: index, %oh_in: index, %iw_in: index, %ih_in: index,
+         %s0_in: index, %s1_in: index, %p0_in: index, %p1_in: index, %d0_in: index, %d1_in: index,
+         %ofs0_in: index, %ofs1_in: index, %s_span_in: index, %src: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483646)] : index
+  %kw = index.assume %kw_in [range(%kw_in, 1, 65535)] : index
+  %kh = index.assume %kh_in [range(%kh_in, 1, 65535)] : index
+  %ic = index.assume %ic_in [range(%ic_in, 1, 2147483646)] : index
+  %ow = index.assume %ow_in [range(%ow_in, 1, 2147483646)] : index
+  %oh = index.assume %oh_in [range(%oh_in, 1, 2147483646)] : index
+  %iw = index.assume %iw_in [range(%iw_in, 1, 2147483646)] : index
+  %ih = index.assume %ih_in [range(%ih_in, 1, 2147483646)] : index
+  %s0 = index.assume %s0_in [range(%s0_in, 0, 65535)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 65535)] : index
+  %p0 = index.assume %p0_in [range(%p0_in, 0, 65535)] : index
+  %p1 = index.assume %p1_in [range(%p1_in, 0, 65535)] : index
+  %d0 = index.assume %d0_in [range(%d0_in, 0, 65535)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 65535)] : index
+  %ofs0 = index.assume %ofs0_in [range(%ofs0_in, 0, 2147483646)] : index
+  %ofs1 = index.assume %ofs1_in [range(%ofs1_in, 0, 2147483646)] : index
+  %s_span = index.assume %s_span_in [range(%s_span_in, 1, 2147483646)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i_raw = index.add %base, %item : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %s_view = buffer.view %src[%b0] : buffer -> view<[%s_span]xf32>
+  %d_view = buffer.view %dst[%b0] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %ikw = index.rem %i, %kw : index
+    %q0 = index.div %i, %kw : index
+    %ikh = index.rem %q0, %kh : index
+    %q1 = index.div %q0, %kh : index
+    %iic = index.rem %q1, %ic : index
+    %q2 = index.div %q1, %ic : index
+    %iow = index.rem %q2, %ow : index
+    %q3 = index.div %q2, %ow : index
+    %ioh = index.rem %q3, %oh : index
+    %in = index.div %q3, %oh : index
+    %uw0 = index.mul %iow, %s0 : index
+    %uw1 = index.mul %ikw, %d0 : index
+    %uw = index.add %uw0, %uw1 : index
+    %uh0 = index.mul %ioh, %s1 : index
+    %uh1 = index.mul %ikh, %d1 : index
+    %uh = index.add %uh0, %uh1 : index
+    %w_ge = index.cmp uge, %uw, %p0 : index
+    %h_ge = index.cmp uge, %uh, %p1 : index
+    %ge = scalar.andi %w_ge, %h_ge : i1
+    %iiw_raw = index.sub %uw, %p0 : index
+    %iih_raw = index.sub %uh, %p1 : index
+    %iiw = scf.select %ge, %iiw_raw, %c0 : index
+    %iih = scf.select %ge, %iih_raw, %c0 : index
+    %w_lt = index.cmp ult, %iiw, %iw : index
+    %h_lt = index.cmp ult, %iih, %ih : index
+    %lt = scalar.andi %w_lt, %h_lt : i1
+    %inside = scalar.andi %ge, %lt : i1
+    %so0 = index.mul %in, %ofs0 : index
+    %so1 = index.mul %iic, %ofs1 : index
+    %so2 = index.mul %iih, %iw : index
+    %so01 = index.add %so0, %so1 : index
+    %so23 = index.add %so2, %iiw : index
+    %si_raw = index.add %so01, %so23 : index
+    %si = index.assume %si_raw [range(%si_raw, 0, 2147483646)] : index
+    %s_ok = index.cmp ult, %si, %s_span : index
+    %ok = scalar.andi %inside, %s_ok : i1
+    %v = scf.if %ok -> (f32) {
+      %x = view.load %s_view[%si] : view<[%s_span]xf32> -> f32
+      scf.yield %x : f32
+    } else {
+      scf.yield %zero : f32
+    }
+    view.store %v, %d_view[%i] : f32, view<[%n]xf32>
+  }
+  kernel.return
+}

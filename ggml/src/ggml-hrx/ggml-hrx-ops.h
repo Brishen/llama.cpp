@@ -13,6 +13,9 @@ bool ggml_hrx_op_repeat(ggml_backend_hrx_context * ctx, const ggml_tensor * node
 bool ggml_hrx_supports_concat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_concat(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
+bool ggml_hrx_supports_im2col(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_im2col(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
