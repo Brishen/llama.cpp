@@ -1,11 +1,12 @@
 #include "ggml-hrx-ops.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <string>
 
 // Row operations of the mixture-of-experts router (kernels/moe/rows.loom): SOFT_MAX without mask, ARGSORT, SUM_ROWS
-// and GET_ROWS of f32 rows. One workgroup takes one row.
+// and GET_ROWS of f32 rows. One workgroup takes one row. SOFT_MAX with a mask: kernels/elementwise/soft_max.loom.
 
 // Element strides that fit the 32-bit launch scalars.
 static bool ggml_hrx_rows_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS]) {
@@ -43,27 +44,72 @@ static ggml_hrx_kernel * ggml_hrx_rows_kernel(ggml_backend_hrx_context * ctx, co
     return ggml_hrx_get_kernel(ctx->device, desc);
 }
 
+// Without a mask and sinks: the router kernel of moe/rows.loom. With them (attention without FLASH_ATTN_EXT):
+// elementwise/soft_max.loom. No ALiBi.
 bool ggml_hrx_supports_soft_max(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
-    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * a     = op->src[0];
+    const ggml_tensor * mask  = op->src[1];
+    const ggml_tensor * sinks = op->src[2];
     int64_t             s[GGML_MAX_DIMS];
-    // No mask, no sinks, no ALiBi.
-    return a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->src[1] == nullptr && op->src[2] == nullptr &&
-           ggml_get_op_params_f32(op, 1) == 0.0f && ggml_are_same_shape(a, op) && op->nb[0] == sizeof(float) &&
-           ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(op, s) && ggml_hrx_rows_grid_fits(dev, op) &&
-           !ggml_is_empty(op);
+    if (a->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || ggml_get_op_params_f32(op, 1) != 0.0f ||
+        !ggml_are_same_shape(a, op) || op->nb[0] != sizeof(float) || !ggml_hrx_rows_strides(a, s) ||
+        !ggml_hrx_rows_strides(op, s) || ggml_is_empty(op)) {
+        return false;
+    }
+    if (mask == nullptr && sinks == nullptr) {
+        return ggml_hrx_rows_grid_fits(dev, op);
+    }
+    if (a->nb[0] != sizeof(float) || ggml_nrows(op) >= INT_MAX) {
+        return false;
+    }
+    if (mask != nullptr &&
+        ((mask->type != GGML_TYPE_F32 && mask->type != GGML_TYPE_F16) || mask->ne[0] != a->ne[0] ||
+         mask->ne[1] != a->ne[1] || mask->nb[0] != ggml_type_size(mask->type) || !ggml_hrx_rows_strides(mask, s))) {
+        return false;
+    }
+    return sinks == nullptr || (sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks) &&
+                                ggml_nelements(sinks) >= a->ne[2] && ggml_nelements(sinks) < INT_MAX);
 }
 
 bool ggml_hrx_op_soft_max(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
-    const ggml_tensor * a = node->src[0];
+    const ggml_tensor * a     = node->src[0];
+    const ggml_tensor * mask  = node->src[1];
+    const ggml_tensor * sinks = node->src[2];
     int64_t             as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
     ggml_hrx_rows_strides(a, as);
     ggml_hrx_rows_strides(node, ds);
-    return ggml_hrx_dispatch(ctx, ggml_hrx_rows_kernel(ctx, "ggml_soft_max_f32"), { node->ne[1], node->ne[2], node->ne[3] },
+    const int64_t scale = ggml_hrx_rows_f32_bits(ggml_get_op_params_f32(node, 0));
+    if (mask == nullptr && sinks == nullptr) {
+        return ggml_hrx_dispatch(ctx, ggml_hrx_rows_kernel(ctx, "ggml_soft_max_f32"), { node->ne[1], node->ne[2], node->ne[3] },
+            {
+                node->ne[0], as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a),
+                ds[1], ds[2], ds[3], ggml_hrx_rows_span(node), scale,
+            },
+            { a, node });
+    }
+    int64_t ms[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
+    if (mask != nullptr) {
+        ggml_hrx_rows_strides(mask, ms);
+    }
+    const int64_t n_rows = ggml_nrows(node);
+    // One step covers a row of at most 4 * wg values. Few rows (decode) take 1024 work items.
+    const int64_t wg = std::min<int64_t>(GGML_PAD((node->ne[0] + 3) / 4, 64), n_rows <= 64 ? 1024 : 256);
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "elementwise/soft_max.loom";
+    desc.symbol = "ggml_soft_max_ext_f32";
+    desc.config = { { "ggml.sm.mask", mask == nullptr ? "0" : mask->type == GGML_TYPE_F16 ? "2" : "1" },
+                    { "ggml.sm.sinks", sinks != nullptr ? "1" : "0" },
+                    { "ggml.sm.wg_size", std::to_string(wg) } };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n_rows },
         {
-            node->ne[0], as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a),
-            ds[1], ds[2], ds[3], ggml_hrx_rows_span(node), ggml_hrx_rows_f32_bits(ggml_get_op_params_f32(node, 0)),
+            node->ne[0], node->ne[1], node->ne[2],
+            as[1], as[2], as[3], ggml_hrx_rows_span(a),
+            mask != nullptr ? mask->ne[2] : 1, mask != nullptr ? mask->ne[3] : 1,
+            ms[1], ms[2], ms[3], mask != nullptr ? ggml_hrx_rows_span(mask) : 1,
+            ds[1], ds[2], ds[3], ggml_hrx_rows_span(node),
+            sinks != nullptr ? ggml_nelements(sinks) : 1, scale,
         },
-        { a, node });
+        { a, mask != nullptr ? mask : a, sinks != nullptr ? sinks : a, node });
 }
 
 bool ggml_hrx_supports_sum_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {

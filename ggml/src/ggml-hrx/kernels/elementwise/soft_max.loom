@@ -1,0 +1,292 @@
+// SOFT_MAX with a mask or sinks (attention without FLASH_ATTN_EXT): dst = softmax(scale * src + mask) along dim 0, f32.
+// The mask repeats along dims 2 and 3. A sink is one more value of the row of its head (dim 2) that has no place in
+// dst. One workgroup takes one row, a work item takes 4 values in each step. Rows are contiguous. Strides and spans
+// are in elements. src and dst can be the same memory.
+// 1. The largest value of the row.
+// 2. exp(value - largest) goes to dst, and the sum of these.
+// 3. dst is divided by the sum.
+
+// 0: no mask, 1: f32 mask, 2: f16 mask.
+config.decl @ggml.sm.mask : %value: index where [range(%value, 0, 2)]
+
+config.decl @ggml.sm.sinks : %value: index where [range(%value, 0, 1)]
+
+// Work items of the workgroup of a row.
+config.decl @ggml.sm.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+func.def inline @ggml_hrx_sm_ninf() -> (f32) {
+  %bits = scalar.constant -8388608 : i32
+  %v = scalar.bitcast %bits : i32 to f32
+  func.return %v : f32
+}
+
+// scale * src + mask for value e of the row, -inf if e is not in the row. mode: as ggml.sm.mask.
+func.def inline @ggml_hrx_sm_w1(%src: buffer, %a_span: index, %a_base: index, %mask: buffer, %m_span: index, %m_base: index, %mode: index, %ne0: index, %e: index, %scale: f32) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %has_mask = index.cmp ne, %mode, %c0 : index
+  %f16 = index.cmp eq, %mode, %c2 : index
+  %ai_raw = index.add %a_base, %e : index
+  %ai = index.assume %ai_raw [range(%ai_raw, 0, 2147483646)] : index
+  %mi_raw = index.add %m_base, %e : index
+  %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483646)] : index
+  %in_row = index.cmp ult, %e, %ne0 : index
+  %a_in = index.cmp ult, %ai, %a_span : index
+  %m_in0 = index.cmp ult, %mi, %m_span : index
+  %m_in = scf.select %has_mask, %m_in0, %in_row : i1
+  %am_in = scalar.andi %a_in, %m_in : i1
+  %ok = scalar.andi %in_row, %am_in : i1
+  %w = scf.if %ok -> (f32) {
+    %a_view = buffer.view %src[%b0] : buffer -> view<[%a_span]xf32>
+    %x = view.load %a_view[%ai] : view<[%a_span]xf32> -> f32
+    %xs = scalar.mulf %x, %scale : f32
+    %r = scf.if %has_mask -> (f32) {
+      %m = scf.if %f16 -> (f32) {
+        %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
+        %h = view.load %m_view[%mi] : view<[%m_span]xf16> -> f16
+        %f = scalar.extf %h : f16 to f32
+        scf.yield %f : f32
+      } else {
+        %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf32>
+        %f = view.load %m_view[%mi] : view<[%m_span]xf32> -> f32
+        scf.yield %f : f32
+      }
+      %xm = scalar.addf %xs, %m : f32
+      scf.yield %xm : f32
+    } else {
+      scf.yield %xs : f32
+    }
+    scf.yield %r : f32
+  } else {
+    %ninf = func.call @ggml_hrx_sm_ninf() : () -> (f32)
+    scf.yield %ninf : f32
+  }
+  func.return %w : f32
+}
+
+// ggml_hrx_sm_w1 for the values k .. k + 3 of the row.
+func.def inline @ggml_hrx_sm_w4(%src: buffer, %a_span: index, %a_base: index, %mask: buffer, %m_span: index, %m_base: index, %mode: index, %ne0: index, %k: index, %scale: f32) -> (vector<4xf32>) {
+  %b0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %has_mask = index.cmp ne, %mode, %c0 : index
+  %f16 = index.cmp eq, %mode, %c2 : index
+  %k3 = index.add %k, %c3 : index
+  %ai_raw = index.add %a_base, %k : index
+  %ai = index.assume %ai_raw [range(%ai_raw, 0, 2147483640)] : index
+  %a_last = index.add %ai, %c3 : index
+  %mi_raw = index.add %m_base, %k : index
+  %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483640)] : index
+  %m_last = index.add %mi, %c3 : index
+  %in_row = index.cmp ult, %k3, %ne0 : index
+  %a_in = index.cmp ult, %a_last, %a_span : index
+  %m_in0 = index.cmp ult, %m_last, %m_span : index
+  %m_in = scf.select %has_mask, %m_in0, %in_row : i1
+  %am_in = scalar.andi %a_in, %m_in : i1
+  %full = scalar.andi %in_row, %am_in : i1
+  %w = scf.if %full -> (vector<4xf32>) {
+    %a_view = buffer.view %src[%b0] : buffer -> view<[%a_span]xf32>
+    %x = vector.load %a_view[%ai] : view<[%a_span]xf32> -> vector<4xf32>
+    %scale4 = vector.splat %scale : vector<4xf32>
+    %xs = vector.mulf %x, %scale4 : vector<4xf32>
+    %r = scf.if %has_mask -> (vector<4xf32>) {
+      %m = scf.if %f16 -> (vector<4xf32>) {
+        %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
+        %h = vector.load %m_view[%mi] : view<[%m_span]xf16> -> vector<4xf16>
+        %f = vector.extf %h : vector<4xf16> to vector<4xf32>
+        scf.yield %f : vector<4xf32>
+      } else {
+        %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf32>
+        %f = vector.load %m_view[%mi] : view<[%m_span]xf32> -> vector<4xf32>
+        scf.yield %f : vector<4xf32>
+      }
+      %xm = vector.addf %xs, %m : vector<4xf32>
+      scf.yield %xm : vector<4xf32>
+    } else {
+      scf.yield %xs : vector<4xf32>
+    }
+    scf.yield %r : vector<4xf32>
+  } else {
+    %k1 = index.add %k, %c1 : index
+    %k2 = index.add %k, %c2 : index
+    %w0 = func.call @ggml_hrx_sm_w1(%src, %a_span, %a_base, %mask, %m_span, %m_base, %mode, %ne0, %k, %scale) : (buffer, index, index, buffer, index, index, index, index, index, f32) -> (f32)
+    %w1 = func.call @ggml_hrx_sm_w1(%src, %a_span, %a_base, %mask, %m_span, %m_base, %mode, %ne0, %k1, %scale) : (buffer, index, index, buffer, index, index, index, index, index, f32) -> (f32)
+    %w2 = func.call @ggml_hrx_sm_w1(%src, %a_span, %a_base, %mask, %m_span, %m_base, %mode, %ne0, %k2, %scale) : (buffer, index, index, buffer, index, index, index, index, index, f32) -> (f32)
+    %w3 = func.call @ggml_hrx_sm_w1(%src, %a_span, %a_base, %mask, %m_span, %m_base, %mode, %ne0, %k3, %scale) : (buffer, index, index, buffer, index, index, index, index, index, f32) -> (f32)
+    %v = vector.from_elements %w0, %w1, %w2, %w3 : vector<4xf32>
+    scf.yield %v : vector<4xf32>
+  }
+  func.return %w : vector<4xf32>
+}
+
+func.def inline @ggml_hrx_sm_store1(%dst: buffer, %d_span: index, %d_base: index, %ne0: index, %e: index, %v: f32) {
+  %b0 = index.constant 0 : offset
+  %di_raw = index.add %d_base, %e : index
+  %di = index.assume %di_raw [range(%di_raw, 0, 2147483646)] : index
+  %in_row = index.cmp ult, %e, %ne0 : index
+  %d_in = index.cmp ult, %di, %d_span : index
+  %ok = scalar.andi %in_row, %d_in : i1
+  scf.if %ok {
+    %view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xf32>
+    view.store %v, %view[%di] : f32, view<[%d_span]xf32>
+  }
+  func.return
+}
+
+// Stores the values k .. k + 3 of the row of dst that are in the row.
+func.def inline @ggml_hrx_sm_store4(%dst: buffer, %d_span: index, %d_base: index, %ne0: index, %k: index, %v: vector<4xf32>) {
+  %b0 = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %k3 = index.add %k, %c3 : index
+  %di_raw = index.add %d_base, %k : index
+  %di = index.assume %di_raw [range(%di_raw, 0, 2147483640)] : index
+  %d_last = index.add %di, %c3 : index
+  %in_row = index.cmp ult, %k3, %ne0 : index
+  %d_in = index.cmp ult, %d_last, %d_span : index
+  %full = scalar.andi %in_row, %d_in : i1
+  scf.if %full {
+    %view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xf32>
+    vector.store %v, %view[%di] : vector<4xf32>, view<[%d_span]xf32>
+  } else {
+    %k1 = index.add %k, %c1 : index
+    %k2 = index.add %k, %c2 : index
+    %v0 = vector.extract %v[0] : vector<4xf32> -> f32
+    %v1 = vector.extract %v[1] : vector<4xf32> -> f32
+    %v2 = vector.extract %v[2] : vector<4xf32> -> f32
+    %v3 = vector.extract %v[3] : vector<4xf32> -> f32
+    func.call @ggml_hrx_sm_store1(%dst, %d_span, %d_base, %ne0, %k, %v0) : (buffer, index, index, index, index, f32) -> ()
+    func.call @ggml_hrx_sm_store1(%dst, %d_span, %d_base, %ne0, %k1, %v1) : (buffer, index, index, index, index, f32) -> ()
+    func.call @ggml_hrx_sm_store1(%dst, %d_span, %d_base, %ne0, %k2, %v2) : (buffer, index, index, index, index, f32) -> ()
+    func.call @ggml_hrx_sm_store1(%dst, %d_span, %d_base, %ne0, %k3, %v3) : (buffer, index, index, index, index, f32) -> ()
+  }
+  func.return
+}
+
+kernel.def target(@ggml_wave64) export("ggml_soft_max_ext_f32") @ggml_soft_max_ext_f32(%n_rows: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.sm.wg_size : index
+  kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%ne0_in: index, %ne1_in: index, %ne2_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %mne2_in: index, %mne3_in: index, %m1_in: index, %m2_in: index, %m3_in: index, %m_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %s_span_in: index, %scale_bits: index, %src: buffer, %mask: buffer, %sinks: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
+  %a3 = index.assume %a3_in [range(%a3_in, 0, 2147483647)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483647)] : index
+  %mne2 = index.assume %mne2_in [range(%mne2_in, 1, 2147483647)] : index
+  %mne3 = index.assume %mne3_in [range(%mne3_in, 1, 2147483647)] : index
+  %m1 = index.assume %m1_in [range(%m1_in, 0, 2147483647)] : index
+  %m2 = index.assume %m2_in [range(%m2_in, 0, 2147483647)] : index
+  %m3 = index.assume %m3_in [range(%m3_in, 0, 2147483647)] : index
+  %m_span = index.assume %m_span_in [range(%m_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %s_span = index.assume %s_span_in [range(%s_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %ninf = func.call @ggml_hrx_sm_ninf() : () -> (f32)
+  %scale_i = index.cast %scale_bits : index to i32
+  %scale = scalar.bitcast %scale_i : i32 to f32
+  %wg = config.get @ggml.sm.wg_size : index
+  %mask_cfg = config.get @ggml.sm.mask : index
+  %sinks_cfg = config.get @ggml.sm.sinks : index
+  %has_sinks = index.cmp ne, %sinks_cfg, %c0 : index
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 1023)] : index
+  %t4 = index.mul %t, %c4 : index
+  %step4 = index.mul %wg, %c4 : index
+  %row = kernel.workgroup.id<x> : index
+  %i1 = index.rem %row, %ne1 : index
+  %q1 = index.div %row, %ne1 : index
+  %i2 = index.rem %q1, %ne2 : index
+  %i3 = index.div %q1, %ne2 : index
+  %ao1 = index.mul %i1, %a1 : index
+  %ao2 = index.mul %i2, %a2 : index
+  %ao3 = index.mul %i3, %a3 : index
+  %ao12 = index.add %ao1, %ao2 : index
+  %a_base = index.add %ao12, %ao3 : index
+  %do1 = index.mul %i1, %d1 : index
+  %do2 = index.mul %i2, %d2 : index
+  %do3 = index.mul %i3, %d3 : index
+  %do12 = index.add %do1, %do2 : index
+  %d_base = index.add %do12, %do3 : index
+  %j2 = index.rem %i2, %mne2 : index
+  %j3 = index.rem %i3, %mne3 : index
+  %mo1 = index.mul %i1, %m1 : index
+  %mo2 = index.mul %j2, %m2 : index
+  %mo3 = index.mul %j3, %m3 : index
+  %mo12 = index.add %mo1, %mo2 : index
+  %m_base = index.add %mo12, %mo3 : index
+
+  %ninf4 = vector.splat %ninf : vector<4xf32>
+  // All work items run the same number of steps. A step past the row gives -inf and stores nothing.
+  %max4 = scf.for %k0 = [%c0 to %ne0 step %step4](%acc = %ninf4 : vector<4xf32>) -> (vector<4xf32>) {
+    %k = index.add %k0, %t4 : index
+    %w = func.call @ggml_hrx_sm_w4(%src, %a_span, %a_base, %mask, %m_span, %m_base, %mask_cfg, %ne0, %k, %scale) : (buffer, index, index, buffer, index, index, index, index, index, f32) -> (vector<4xf32>)
+    %next = vector.maxnumf %acc, %w : vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  %max_local = vector.reduce<maxnumf> %max4, %ninf : vector<4xf32>, f32
+  %max_row = kernel.workgroup.reduce<maxnumf> %max_local : f32
+  %sink = scf.if %has_sinks -> (f32) {
+    %s_ok = index.cmp ult, %i2, %s_span : index
+    %s = scf.if %s_ok -> (f32) {
+      %s_view = buffer.view %sinks[%b0] : buffer -> view<[%s_span]xf32>
+      %x = view.load %s_view[%i2] : view<[%s_span]xf32> -> f32
+      scf.yield %x : f32
+    } else {
+      scf.yield %ninf : f32
+    }
+    scf.yield %s : f32
+  } else {
+    scf.yield %ninf : f32
+  }
+  %max = scalar.maxnumf %max_row, %sink : f32
+  %max_v = vector.splat %max : vector<4xf32>
+
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %sum4 = scf.for %k0 = [%c0 to %ne0 step %step4](%acc = %zero4 : vector<4xf32>) -> (vector<4xf32>) {
+    %k = index.add %k0, %t4 : index
+    %w = func.call @ggml_hrx_sm_w4(%src, %a_span, %a_base, %mask, %m_span, %m_base, %mask_cfg, %ne0, %k, %scale) : (buffer, index, index, buffer, index, index, index, index, index, f32) -> (vector<4xf32>)
+    %x = vector.subf %w, %max_v : vector<4xf32>
+    %e = vector.expf<afn> %x : vector<4xf32>
+    func.call @ggml_hrx_sm_store4(%dst, %d_span, %d_base, %ne0, %k, %e) : (buffer, index, index, index, index, vector<4xf32>) -> ()
+    %next = vector.addf %acc, %e : vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  %sum_local = vector.reduce<addf> %sum4, %zero : vector<4xf32>, f32
+  %sum_row = kernel.workgroup.reduce<addf> %sum_local : f32
+  %sum = scf.if %has_sinks -> (f32) {
+    %x = scalar.subf %sink, %max : f32
+    %e = scalar.expf<afn> %x : f32
+    %s = scalar.addf %sum_row, %e : f32
+    scf.yield %s : f32
+  } else {
+    scf.yield %sum_row : f32
+  }
+  %inv = scalar.divf %one_f, %sum : f32
+  %inv4 = vector.splat %inv : vector<4xf32>
+
+  // Mode 0 and scale 1: the values of dst as they are.
+  scf.for %k0 = [%c0 to %ne0 step %step4] {
+    %k = index.add %k0, %t4 : index
+    %e = func.call @ggml_hrx_sm_w4(%dst, %d_span, %d_base, %dst, %d_span, %d_base, %c0, %ne0, %k, %one_f) : (buffer, index, index, buffer, index, index, index, index, index, f32) -> (vector<4xf32>)
+    %p = vector.mulf %e, %inv4 : vector<4xf32>
+    func.call @ggml_hrx_sm_store4(%dst, %d_span, %d_base, %ne0, %k, %p) : (buffer, index, index, index, index, vector<4xf32>) -> ()
+  }
+  kernel.return
+}
