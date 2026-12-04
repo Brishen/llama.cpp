@@ -1,0 +1,258 @@
+// Fused hyper-connection ops (DSV4_HC_PRE with a gate, DSV4_HC_POST without comb), f32. All tensors hold their values
+// in order. Float parameters arrive as their bit patterns.
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+target.decl @ggml_wave32
+
+// motifs/math.loom
+func.decl @ggml_hrx_exp(%x: f32) -> (f32)
+
+func.def inline @ggml_hrx_hc_f32(%bits: index) -> (f32) {
+  %b = index.cast %bits : index to i32
+  %f = scalar.bitcast %b : i32 to f32
+  func.return %f : f32
+}
+
+// DSV4_HC_PRE with a gate: src and gate [ne0, hc, n_tokens], dst [ne0, n_tokens].
+// dst[i, t] = scale * sum over h of src[i, h, t] * sigmoid(gate[i, h, t]). n = ne0 * n_tokens.
+
+kernel.def target(@ggml_wave64) export("ggml_dsv4_hc_pre_gated_f32") @ggml_dsv4_hc_pre_gated_f32(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %ne0_in: index, %hc_in: index, %n_src_in: index, %scale_bits: index, %src: buffer, %gate: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483644)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483644)] : index
+  %hc = index.assume %hc_in [range(%hc_in, 1, 1024)] : index
+  %n_src = index.assume %n_src_in [range(%n_src_in, 1, 2147483644)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %zero = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %i = index.assume %lane [range(%lane, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %x_view = buffer.view %src[%zero] : buffer -> view<[%n_src]xf32>
+  %g_view = buffer.view %gate[%zero] : buffer -> view<[%n_src]xf32>
+  %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %t = index.div %i, %ne0 : index
+    %e = index.rem %i, %ne0 : index
+    %row = index.mul %t, %hc : index
+    %acc0 = scalar.constant 0.0 : f32
+    %one_f = scalar.constant 1.0 : f32
+    %sum = scf.for %h = [%c0 to %hc step %c1](%acc = %acc0 : f32) -> (f32) {
+      %rh = index.add %row, %h : index
+      %rb = index.mul %rh, %ne0 : index
+      %j_raw = index.add %rb, %e : index
+      %j = index.assume %j_raw [range(%j_raw, 0, 2147483646)] : index
+      %ok = index.cmp ult, %j, %n_src : index
+      %acc1 = scf.if %ok -> (f32) {
+        %x = view.load %x_view[%j] : view<[%n_src]xf32> -> f32
+        %g = view.load %g_view[%j] : view<[%n_src]xf32> -> f32
+        %ng = scalar.negf %g : f32
+        %ex = func.call @ggml_hrx_exp(%ng) : (f32) -> (f32)
+        %den = scalar.addf %one_f, %ex : f32
+        %xw = scalar.divf %x, %den : f32
+        %a = scalar.addf %acc, %xw : f32
+        scf.yield %a : f32
+      } else {
+        scf.yield %acc : f32
+      }
+      scf.yield %acc1 : f32
+    }
+    %scale = func.call @ggml_hrx_hc_f32(%scale_bits) : (index) -> (f32)
+    %r = scalar.mulf %sum, %scale : f32
+    view.store %r, %d_view[%i] : f32, view<[%n]xf32>
+  }
+  kernel.return
+}
+
+// One work item computes 4 values. ne0 is a multiple of 4.
+
+kernel.def target(@ggml_wave32) export("ggml_dsv4_hc_pre_gated_f32_vec") @ggml_dsv4_hc_pre_gated_f32_vec(%n: index) {
+  %one = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %per_group = index.mul %wg_size, %c4 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %ne0_in: index, %hc_in: index, %n_src_in: index, %scale_bits: index, %src: buffer, %gate: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483644)] : index
+  %hc = index.assume %hc_in [range(%hc_in, 1, 1024)] : index
+  %n_src = index.assume %n_src_in [range(%n_src_in, 4, 2147483644)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %zero = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %i_raw = index.mul %lane, %c4 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_bounds = index.cmp ult, %i_last, %n : index
+  %x_view = buffer.view %src[%zero] : buffer -> view<[%n_src]xf32>
+  %g_view = buffer.view %gate[%zero] : buffer -> view<[%n_src]xf32>
+  %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %t = index.div %i, %ne0 : index
+    %e = index.rem %i, %ne0 : index
+    %row = index.mul %t, %hc : index
+    %acc0 = vector.splatf 0.0 : vector<4xf32>
+    %one4 = vector.splatf 1.0 : vector<4xf32>
+    %sum = scf.for %h = [%c0 to %hc step %c1](%acc = %acc0 : vector<4xf32>) -> (vector<4xf32>) {
+      %rh = index.add %row, %h : index
+      %rb = index.mul %rh, %ne0 : index
+      %j_raw = index.add %rb, %e : index
+      %j = index.assume %j_raw [range(%j_raw, 0, 2147483640)] : index
+      %j_last = index.add %j, %c3 : index
+      %ok = index.cmp ult, %j_last, %n_src : index
+      %acc1 = scf.if %ok -> (vector<4xf32>) {
+        %x = vector.load %x_view[%j] : view<[%n_src]xf32> -> vector<4xf32>
+        %g = vector.load %g_view[%j] : view<[%n_src]xf32> -> vector<4xf32>
+        %ng = vector.negf %g : vector<4xf32>
+        %ex = vector.expf<afn> %ng : vector<4xf32>
+        %den = vector.addf %one4, %ex : vector<4xf32>
+        %xw = vector.divf %x, %den : vector<4xf32>
+        %a = vector.addf %acc, %xw : vector<4xf32>
+        scf.yield %a : vector<4xf32>
+      } else {
+        scf.yield %acc : vector<4xf32>
+      }
+      scf.yield %acc1 : vector<4xf32>
+    }
+    %scale = func.call @ggml_hrx_hc_f32(%scale_bits) : (index) -> (f32)
+    %scale4 = vector.splat %scale : vector<4xf32>
+    %r = vector.mulf %sum, %scale4 : vector<4xf32>
+    vector.store %r, %d_view[%i] : vector<4xf32>, view<[%n]xf32>
+  }
+  kernel.return
+}
+
+// DSV4_HC_POST without comb: src [ne0, n_tokens], res and dst [ne0, hc, n_tokens], post [hc, n_tokens].
+// dst[i, h, t] = src[i, t] * post[h, t] + res[i, h, t]. n = ne0 * hc * n_tokens. dst can be res.
+
+kernel.def target(@ggml_wave64) export("ggml_dsv4_hc_post_f32") @ggml_dsv4_hc_post_f32(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %ne0_in: index, %hc_in: index, %n_x_in: index, %n_post_in: index, %src: buffer, %res: buffer, %post: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483644)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483644)] : index
+  %hc = index.assume %hc_in [range(%hc_in, 1, 1024)] : index
+  %n_x = index.assume %n_x_in [range(%n_x_in, 1, 2147483644)] : index
+  %n_post = index.assume %n_post_in [range(%n_post_in, 1, 2147483644)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %zero = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %i = index.assume %lane [range(%lane, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %x_view = buffer.view %src[%zero] : buffer -> view<[%n_x]xf32>
+  %r_view = buffer.view %res[%zero] : buffer -> view<[%n]xf32>
+  %p_view = buffer.view %post[%zero] : buffer -> view<[%n_post]xf32>
+  %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %q_raw = index.div %i, %ne0 : index
+    %q = index.assume %q_raw [range(%q_raw, 0, 2147483646)] : index
+    %e = index.rem %i, %ne0 : index
+    %t = index.div %q, %hc : index
+    %xb = index.mul %t, %ne0 : index
+    %j_raw = index.add %xb, %e : index
+    %j = index.assume %j_raw [range(%j_raw, 0, 2147483646)] : index
+    %x_ok = index.cmp ult, %j, %n_x : index
+    %p_ok = index.cmp ult, %q, %n_post : index
+    %ok = scalar.andi %x_ok, %p_ok : i1
+    scf.if %ok {
+      %x = view.load %x_view[%j] : view<[%n_x]xf32> -> f32
+      %res1 = view.load %r_view[%i] : view<[%n]xf32> -> f32
+      %p = view.load %p_view[%q] : view<[%n_post]xf32> -> f32
+      %xp = scalar.mulf %x, %p : f32
+      %r = scalar.addf %xp, %res1 : f32
+      view.store %r, %d_view[%i] : f32, view<[%n]xf32>
+    }
+  }
+  kernel.return
+}
+
+// One work item computes 4 values. ne0 is a multiple of 4.
+
+kernel.def target(@ggml_wave32) export("ggml_dsv4_hc_post_f32_vec") @ggml_dsv4_hc_post_f32_vec(%n: index) {
+  %one = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %per_group = index.mul %wg_size, %c4 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %ne0_in: index, %hc_in: index, %n_x_in: index, %n_post_in: index, %src: buffer, %res: buffer, %post: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483644)] : index
+  %hc = index.assume %hc_in [range(%hc_in, 1, 1024)] : index
+  %n_x = index.assume %n_x_in [range(%n_x_in, 4, 2147483644)] : index
+  %n_post = index.assume %n_post_in [range(%n_post_in, 1, 2147483644)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %zero = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %i_raw = index.mul %lane, %c4 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_bounds = index.cmp ult, %i_last, %n : index
+  %x_view = buffer.view %src[%zero] : buffer -> view<[%n_x]xf32>
+  %r_view = buffer.view %res[%zero] : buffer -> view<[%n]xf32>
+  %p_view = buffer.view %post[%zero] : buffer -> view<[%n_post]xf32>
+  %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %q_raw = index.div %i, %ne0 : index
+    %q = index.assume %q_raw [range(%q_raw, 0, 2147483646)] : index
+    %e = index.rem %i, %ne0 : index
+    %t = index.div %q, %hc : index
+    %xb = index.mul %t, %ne0 : index
+    %j_raw = index.add %xb, %e : index
+    %j = index.assume %j_raw [range(%j_raw, 0, 2147483640)] : index
+    %j_last = index.add %j, %c3 : index
+    %x_ok = index.cmp ult, %j_last, %n_x : index
+    %p_ok = index.cmp ult, %q, %n_post : index
+    %ok = scalar.andi %x_ok, %p_ok : i1
+    scf.if %ok {
+      %x = vector.load %x_view[%j] : view<[%n_x]xf32> -> vector<4xf32>
+      %res4 = vector.load %r_view[%i] : view<[%n]xf32> -> vector<4xf32>
+      %p = view.load %p_view[%q] : view<[%n_post]xf32> -> f32
+      %p4 = vector.splat %p : vector<4xf32>
+      %xp = vector.mulf %x, %p4 : vector<4xf32>
+      %r = vector.addf %xp, %res4 : vector<4xf32>
+      vector.store %r, %d_view[%i] : vector<4xf32>, view<[%n]xf32>
+    }
+  }
+  kernel.return
+}

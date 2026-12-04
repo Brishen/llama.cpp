@@ -24,6 +24,12 @@ bool ggml_hrx_op_binary(ggml_backend_hrx_context * ctx, const ggml_tensor * node
 bool ggml_hrx_supports_unary(const ggml_hrx_device_context * dev, const ggml_tensor * op); // SCALE CLAMP and the UNARY ops
 bool ggml_hrx_op_unary(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
+// DSV4_HC_PRE with a gate and DSV4_HC_POST without comb (ops/hc.cpp).
+bool ggml_hrx_supports_dsv4_hc_pre(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_dsv4_hc_pre(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_dsv4_hc_post(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_dsv4_hc_post(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
 bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tensor * op); // GEGLU SWIGLU, two tensors
 bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
