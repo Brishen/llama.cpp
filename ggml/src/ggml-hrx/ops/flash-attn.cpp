@@ -24,6 +24,11 @@ static bool ggml_hrx_fa_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIMS])
     return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type)) < INT_MAX;
 }
 
+// A TOP_K_MASK mask of one query row: the kernel takes the list of the live keys if the KV cache has at least this
+// many times the keys that the mask can keep. Qwen4-35B-A3B decode (2051 live keys), all keys against the list,
+// tokens / s: 4500 keys 42.9 / 42.7, 8192 keys 41.8 / 42.9, 16000 keys 39.7 / 42.1.
+static constexpr int64_t GGML_HRX_FA_GATHER_MIN = 3;
+
 static int64_t ggml_hrx_fa_span(const ggml_tensor * t) {
     return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
 }
@@ -51,6 +56,25 @@ static bool ggml_hrx_fa_kv_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIM
     return ggml_nbytes(t) / 2 < INT_MAX;
 }
 
+// The most cells of a mask row that are not -inf, if the mask is the result of TOP_K_MASK. Else 0.
+static int64_t ggml_hrx_fa_mask_live_max(const ggml_tensor * mask) {
+    if (mask == nullptr) {
+        return 0;
+    }
+    const ggml_tensor * m = mask->view_src != nullptr ? mask->view_src : mask;
+    if (m->op != GGML_OP_TOP_K_MASK || mask->view_offs != 0) {
+        return 0;
+    }
+    const ggml_tensor * blocks = m->src[3];
+    const ggml_tensor * extra  = m->src[4];
+    return m->src[1]->ne[0] * (blocks != nullptr ? blocks->ne[0] : 1) + (extra != nullptr ? extra->ne[0] : 0);
+}
+
+// Head sizes with their own kernels. The other sizes use the kernels that take 8 values in each lane.
+static bool ggml_hrx_fa_tuned_size(int64_t d) {
+    return d == 128 || d == 256 || d == 512;
+}
+
 bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * q    = op->src[0];
     const ggml_tensor * k    = op->src[1];
@@ -64,7 +88,12 @@ bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggm
         return false;
     }
     const int64_t d = q->ne[0];
-    if ((d != 128 && d != 256 && d != 512) || k->ne[0] != d || v->ne[0] != d || op->ne[0] != d) {
+    if (k->ne[0] != d || v->ne[0] != d || op->ne[0] != d) {
+        return false;
+    }
+    // A lane loads 8 values of a row, and a Q8_0 row is whole blocks of 32 values.
+    if (!ggml_hrx_fa_tuned_size(d) &&
+        (d % 8 != 0 || d > 256 || ((k->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q8_0) && d % 32 != 0))) {
         return false;
     }
     if (ggml_get_op_params_f32(op, 1) != 0.0f) {
@@ -115,7 +144,14 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     const bool    rows = q->ne[1] >= rows_min;
     const int64_t gqa  = q->ne[2] / k->ne[2];
     const bool    wmma_arch = ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && ctx->device->arch->wave32;
-    const bool    wmma = rows && wmma_arch && gqa <= 64;
+    const bool    tuned = ggml_hrx_fa_tuned_size(q->ne[0]);
+    // A head of less than 128 values (vision towers) with many rows: flash_attn_dsplit.loom on copies of Q, K and V
+    // with rows of 128 values and zeros after the head (attention/fa_rows16.loom); the first values of each output
+    // row are copied back. Qwen4 vision tower, head size 72, 8464 rows and 16 heads: 20 ms, against about 2000 ms
+    // with flash_attn_rows.loom.
+    const bool    pad  = !tuned && rows && wmma_arch && gqa <= 64 && q->ne[0] < 128 && k->type == GGML_TYPE_F16 &&
+                         v->type == GGML_TYPE_F16;
+    const bool    wmma = rows && wmma_arch && gqa <= 64 && (tuned || pad);
     // Few query rows (decode, speculative verify) with matrix ops: flash_attn_dsplit.loom's decode mode. The rows of
     // a KV head are its query heads x query rows, so each KV tile is read once for all of them and the scores of 16
     // keys take 8 matrix ops, and the KV tiles are split over workgroups. It is used for head size 512 with a single
@@ -134,7 +170,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     // global layer, 32768 positions, f16: 2040 us with 16 splits, 1670 us with 64).
     const int64_t gqa_waves = gqa <= 16 ? gqa : (gqa % 16 == 0 ? 16 : 0);
     const bool    decode_1kv = decode && k->ne[2] == 1 && q->ne[1] > 1;
-    if (!rows && !decode_1kv && ctx->device->arch->wave32 && gqa_waves > 0) {
+    if (!rows && !decode_1kv && ctx->device->arch->wave32 && gqa_waves > 0 && tuned) {
         const int64_t d          = q->ne[0];
         // Head size 512, 8 subgroups and 16384 or more keys: attention/flash_attn_gqa_wg.loom loads each K and V row
         // once for the workgroup and shares it through workgroup memory. With flash_attn_gqa.loom each subgroup
@@ -143,11 +179,18 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         // It is not used where llama-bench decode did not gain, whatever the time of the kernel alone:
         // - fewer keys: gemma-4-26B-A4B at 8192 positions 58.7 -> 56.9 t/s (kernel 119 -> 116 us), gemma-4-31B equal;
         // - 16 subgroups (gemma-4-12B global layer, 32768 positions): 25.2 -> 24.7 t/s (kernel 413 -> 411 us).
-        const bool    shared     = d == 512 && gqa_waves == 8 && k->ne[1] >= 16384;
+        // One query row with a TOP_K_MASK mask that keeps few of the keys (Qwen4 sparse attention: about 2050 of
+        // the context): attention/fa_live.loom lists the live keys with their mask values, and the kernel takes its
+        // keys from the list (ggml.fa.list). Qwen4-35B-A3B decode at 60160 keys: 27.8 -> 35.0 tokens / s.
+        const int64_t live_max   = ggml_hrx_fa_mask_live_max(mask);
+        const bool    gather     = live_max > 0 && q->ne[1] == 1 && q->ne[3] == 1 &&
+                                   k->ne[1] >= GGML_HRX_FA_GATHER_MIN * live_max;
+        const int64_t n_kv       = gather ? live_max : k->ne[1];
+        const bool    shared     = d == 512 && gqa_waves == 8 && n_kv >= 16384;
         const int64_t max_chunks = k->ne[2] == 1 || (shared && k->ne[2] < 4 && k->type == GGML_TYPE_Q8_0) ? 32 : 16;
-        const int64_t few        = std::max<int64_t>(1, std::min<int64_t>(max_chunks, (k->ne[1] + 31) / 32));
-        const int64_t n_chunks   = k->ne[2] >= 4 ? std::max<int64_t>(few, (k->ne[1] + 511) / 512) : few;
-        const int64_t kv_chunk   = (k->ne[1] + n_chunks - 1) / n_chunks;
+        const int64_t few        = std::max<int64_t>(1, std::min<int64_t>(max_chunks, (n_kv + 31) / 32));
+        const int64_t n_chunks   = k->ne[2] >= 4 ? std::max<int64_t>(few, (n_kv + 511) / 512) : few;
+        const int64_t kv_chunk   = (n_kv + n_chunks - 1) / n_chunks;
         const bool    split      = n_chunks > 1 && n_chunks * q->ne[3] <= ctx->device->arch->max_workgroups_yz;
         const int64_t chunks     = split ? n_chunks : 1;
         const int64_t rec_n      = split ? q->ne[1] * q->ne[2] * q->ne[3] * chunks * (d + 4) : 0;
@@ -160,16 +203,10 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
             { "ggml.fa.lanes", d == 128 ? "16" : "32" },
             { "ggml.fa.waves", std::to_string(gqa_waves) },
             { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
+            { "ggml.fa.list", gather ? "1" : "0" },
             { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
             { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },
             { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
-        };
-        std::vector<int64_t> gs = {
-            k->ne[1], gqa, qs[1], qs[2], qs[3], ggml_hrx_fa_span(q),
-            ks[1], ks[2], ks[3], vs[1], vs[2], vs[3], ms[1],
-            os[1], os[2], os[3], split ? rec_n : ggml_hrx_fa_span(node),
-            ggml_hrx_fa_bits(kernel_scale), ggml_hrx_fa_bits(softcap != 0.0f ? softcap : 1.0f),
-            kv_chunk, chunks, q->ne[1], q->ne[2], d,
         };
         // Head size 128: 2 query rows per workgroup.
         const std::vector<int64_t> gw = { d == 128 ? (q->ne[1] + 1) / 2 : q->ne[1], k->ne[2] * (gqa / gqa_waves), q->ne[3] * chunks };
@@ -184,20 +221,53 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
                 { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
             };
         }
-        if (!split) {
-            return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), gw, gs,
-                                     { q, k, v, mask != nullptr ? mask : k, node });
+        // Scratch: the split records, then the list of the live keys and their mask values.
+        const size_t  rec_size  = ((size_t) rec_n * sizeof(float) + 255) / 256 * 256;
+        const size_t  list_size = ((size_t) n_kv * sizeof(int32_t) + 255) / 256 * 256;
+        hrx_buffer_t  scratch   = nullptr;
+        if (split || gather) {
+            scratch = ggml_hrx_scratch(ctx, rec_size + (gather ? list_size + (size_t) n_kv * sizeof(ggml_fp16_t) : 0));
+            if (scratch == nullptr) {
+                return false;
+            }
         }
-        hrx_buffer_t scratch = ggml_hrx_scratch(ctx, (size_t) rec_n * sizeof(float));
         hrx_buffer_ref_t q_ref, k_ref, v_ref, m_ref, o_ref;
-        if (scratch == nullptr || !ggml_hrx_tensor_ref(q, &q_ref) || !ggml_hrx_tensor_ref(k, &k_ref) ||
-            !ggml_hrx_tensor_ref(v, &v_ref) || !ggml_hrx_tensor_ref(mask != nullptr ? mask : k, &m_ref) ||
-            !ggml_hrx_tensor_ref(node, &o_ref)) {
+        if (!ggml_hrx_tensor_ref(q, &q_ref) || !ggml_hrx_tensor_ref(k, &k_ref) || !ggml_hrx_tensor_ref(v, &v_ref) ||
+            !ggml_hrx_tensor_ref(mask != nullptr ? mask : k, &m_ref) || !ggml_hrx_tensor_ref(node, &o_ref)) {
             return false;
         }
-        const hrx_buffer_ref_t r_ref = { scratch, 0, (size_t) rec_n * sizeof(float) };
-        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), gw, gs, { q_ref, k_ref, v_ref, m_ref, r_ref })) {
+        hrx_buffer_ref_t list_ref = m_ref;
+        if (gather) {
+            list_ref = { scratch, rec_size, (size_t) n_kv * sizeof(int32_t) };
+            const hrx_buffer_ref_t lm_ref = { scratch, rec_size + list_size, (size_t) n_kv * sizeof(ggml_fp16_t) };
+            ggml_hrx_kernel_desc ldesc;
+            ldesc.file   = "attention/fa_live.loom";
+            ldesc.symbol = "ggml_fa_live";
+            if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, ldesc), { 1 },
+                    { k->ne[1], n_kv, ggml_hrx_fa_span(mask) }, { m_ref, list_ref, lm_ref })) {
+                return false;
+            }
+            m_ref = lm_ref;
+            ms[1] = n_kv;
+        }
+        const std::vector<int64_t> gs = {
+            n_kv, gqa, qs[1], qs[2], qs[3], ggml_hrx_fa_span(q),
+            ks[1], ks[2], ks[3], vs[1], vs[2], vs[3], ms[1],
+            os[1], os[2], os[3], split ? rec_n : ggml_hrx_fa_span(node),
+            ggml_hrx_fa_bits(kernel_scale), ggml_hrx_fa_bits(softcap != 0.0f ? softcap : 1.0f),
+            kv_chunk, chunks, q->ne[1], q->ne[2], d,
+        };
+        // flash_attn_gqa.loom has a buffer for the list.
+        const hrx_buffer_ref_t    r_ref = { scratch, 0, (size_t) rec_n * sizeof(float) };
+        std::vector<hrx_buffer_ref_t> grefs = { q_ref, k_ref, v_ref, m_ref, split ? r_ref : o_ref };
+        if (!shared) {
+            grefs.push_back(list_ref);
+        }
+        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), gw, gs, grefs)) {
             return false;
+        }
+        if (!split) {
+            return true;
         }
         ggml_hrx_kernel_desc cdesc;
         cdesc.file   = "attention/flash_attn_combine.loom";
@@ -209,7 +279,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
 
     if (wmma || decode) {
         // The kernel reads a scaled f16 copy of Q (attention/fa_q_f16.loom): rows of D halves.
-        const int64_t d     = q->ne[0];
+        const int64_t d     = pad ? 128 : q->ne[0];
         const int64_t q16_n = d * q->ne[1] * q->ne[2] * q->ne[3];
         // Live-tile flags of the mask (attention/fa_mask_tiles.loom) after the Q copy: 16 rows x 16 keys per flag.
         const int64_t n_qt     = (q->ne[1] + 15) / 16;
@@ -232,7 +302,15 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
             n_chunks = 1;
         }
         const int64_t rec_n    = n_chunks > 1 ? q->ne[1] * q->ne[2] * q->ne[3] * n_chunks * (d + 4) : 0;
-        hrx_buffer_t  scratch  = ggml_hrx_scratch(ctx, q16_size + f_size + (size_t) rec_n * sizeof(float));
+        const size_t  rec_size = ((size_t) std::max<int64_t>(rec_n, 1) * sizeof(float) + 255) / 256 * 256;
+        // The K, V and output copies with rows of d values.
+        const int64_t kp_n     = pad ? d * k->ne[1] * k->ne[2] * k->ne[3] : 0;
+        const int64_t op_n     = pad ? d * q->ne[1] * q->ne[2] * q->ne[3] : 0;
+        const size_t  kp_size  = ((size_t) kp_n * sizeof(ggml_fp16_t) + 255) / 256 * 256;
+        if (pad && (kp_n >= INT_MAX || op_n >= INT_MAX / 2)) {
+            return false;
+        }
+        hrx_buffer_t  scratch  = ggml_hrx_scratch(ctx, q16_size + f_size + rec_size + 2 * kp_size + (size_t) op_n * sizeof(float));
         hrx_buffer_ref_t q_ref, k_ref, v_ref, m_ref, o_ref;
         if (scratch == nullptr || !ggml_hrx_tensor_ref(q, &q_ref) || !ggml_hrx_tensor_ref(k, &k_ref) ||
             !ggml_hrx_tensor_ref(v, &v_ref) || !ggml_hrx_tensor_ref(mask != nullptr ? mask : k, &m_ref) ||
@@ -246,10 +324,43 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         qdesc.file   = "attention/fa_q_f16.loom";
         qdesc.symbol = "ggml_fa_q_f16";
         if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { q->ne[1], q->ne[2], q->ne[3] },
-                { d, q->ne[1], q->ne[2], qs[1], qs[2], qs[3], ggml_hrx_fa_span(q), q16_n, ggml_hrx_fa_bits(kernel_scale) },
+                { q->ne[0], q->ne[1], q->ne[2], qs[1], qs[2], qs[3], ggml_hrx_fa_span(q), q16_n, ggml_hrx_fa_bits(kernel_scale), d },
                 { q_ref, q16_ref })) {
             return false;
         }
+        int64_t k_span = (int64_t) (ggml_nbytes(k) / 2);
+        int64_t v_span = (int64_t) (ggml_nbytes(v) / 2);
+        int64_t o_span = ggml_hrx_fa_span(node);
+        const hrx_buffer_ref_t op_ref = { scratch, q16_size + f_size + rec_size + 2 * kp_size, (size_t) std::max<int64_t>(op_n, 1) * sizeof(float) };
+        const int64_t          ops[GGML_MAX_DIMS] = { 1, d, d * q->ne[2], d * q->ne[2] * q->ne[1] };
+        ggml_hrx_kernel_desc pdesc;
+        pdesc.file   = "attention/fa_rows16.loom";
+        pdesc.symbol = "ggml_fa_rows16";
+        pdesc.config = { ggml_hrx_elementwise_wg_config(ctx->device) };
+        if (pad) {
+            const int64_t          kps[GGML_MAX_DIMS] = { 1, d, d * k->ne[1], d * k->ne[1] * k->ne[2] };
+            const hrx_buffer_ref_t kp_ref = { scratch, q16_size + f_size + rec_size, (size_t) kp_n * sizeof(ggml_fp16_t) };
+            const hrx_buffer_ref_t vp_ref = { scratch, q16_size + f_size + rec_size + kp_size, (size_t) kp_n * sizeof(ggml_fp16_t) };
+            const int64_t          n_items = kp_n / 8;
+            if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, pdesc), { n_items },
+                    { n_items, q->ne[0], d, k->ne[1], k->ne[2], ks[1], ks[2], ks[3], k_span, kps[1], kps[2], kps[3], kp_n },
+                    { k_ref, kp_ref }) ||
+                !ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, pdesc), { n_items },
+                    { n_items, q->ne[0], d, v->ne[1], v->ne[2], vs[1], vs[2], vs[3], v_span, kps[1], kps[2], kps[3], kp_n },
+                    { v_ref, vp_ref })) {
+                return false;
+            }
+            k_ref = kp_ref;
+            v_ref = vp_ref;
+            for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+                ks[i] = kps[i];
+                vs[i] = kps[i];
+            }
+            k_span = kp_n;
+            v_span = kp_n;
+            o_span = op_n;
+        }
+        const int64_t * const kos = pad ? ops : os;
         // 8 subgroups for D <= 256 (LDS fits 2 WGs per CU for barrier/memory overlap), 16 for D == 512.
         const int64_t max_waves = parts <= 2 ? 8 : 16;
         int64_t       heads = 1;
@@ -274,6 +385,7 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         desc.libs   = { "motifs/kv.loom" };
         desc.config = {
             { "ggml.fa.parts", std::to_string(parts) },
+            { "ggml.fa.dsteps", std::to_string(pad ? (q->ne[0] + 15) / 16 : 8) },
             { "ggml.fa.heads", std::to_string(heads) },
             { "ggml.fa.tiles", std::to_string(decode ? d_tiles : std::min<int64_t>(8, max_waves / (parts * heads))) },
             { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
@@ -288,15 +400,23 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
             { n_rows, decode ? k->ne[2] : k->ne[2] * (gqa / heads), q->ne[3] * n_chunks },
             {
                 d, k->ne[1], decode ? 1 : gqa, n_rows, decode ? k->ne[2] : q->ne[2], q16_n,
-                ks[1], ks[2], ks[3], (int64_t) (ggml_nbytes(k) / 2),
-                vs[1], vs[2], vs[3], (int64_t) (ggml_nbytes(v) / 2),
+                ks[1], ks[2], ks[3], k_span,
+                vs[1], vs[2], vs[3], v_span,
                 ms[1], mask != nullptr ? ggml_hrx_fa_span(mask) : 1,
-                os[1], os[2], os[3], split ? rec_n : ggml_hrx_fa_span(node),
+                kos[1], kos[2], kos[3], split ? rec_n : o_span,
                 ggml_hrx_fa_bits(softcap != 0.0f ? softcap : 1.0f), flags ? n_kt : 1, flags ? f_n : 1,
                 n_chunks, ckt, decode ? q->ne[1] : 1, decode ? gqa : 1,
             },
-            { q16_ref, k_ref, v_ref, m_ref, flags ? f_ref : q16_ref, split ? r_ref : o_ref })) {
+            { q16_ref, k_ref, v_ref, m_ref, flags ? f_ref : q16_ref, split ? r_ref : pad ? op_ref : o_ref })) {
             return false;
+        }
+        if (pad) {
+            // Rows of f32 as 2 units for each value.
+            const int64_t n_items = q->ne[0] * q->ne[1] * q->ne[2] * q->ne[3] / 4;
+            return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, pdesc), { n_items },
+                { n_items, 2 * q->ne[0], 2 * q->ne[0], q->ne[2], q->ne[1], 2 * ops[1], 2 * ops[2], 2 * ops[3], 2 * op_n,
+                  2 * os[1], 2 * os[2], 2 * os[3], 2 * ggml_hrx_fa_span(node) },
+                { op_ref, o_ref });
         }
         if (!split) {
             return true;

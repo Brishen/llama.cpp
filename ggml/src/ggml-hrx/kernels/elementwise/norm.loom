@@ -1,10 +1,11 @@
-// f32 RMS norm (or L2 norm) over dim 0. One workgroup computes one row. Rows are contiguous. Strides are in elements.
+// f32 RMS norm (or L2 norm, or layer norm) over dim 0. One workgroup computes one row. Rows are contiguous. Strides are in elements.
 // With fuse_mul, the result is multiplied by w. w repeats along dims 1 to 3 (ggml broadcast rules).
 
 config.decl @ggml.norm.fuse_mul : %value: index where [range(%value, 0, 1)]
 
 // 0: RMS norm, x / sqrt(mean(x^2) + eps). 1: L2 norm, x / max(sqrt(sum(x^2)), eps).
-config.decl @ggml.norm.l2 : %value: index where [range(%value, 0, 1)]
+// 2: layer norm (GGML_OP_NORM), y / sqrt(mean(y^2) + eps) with y = x - mean(x).
+config.decl @ggml.norm.l2 : %value: index where [range(%value, 0, 2)]
 
 // 1: the kernel also writes the result as the f16 input copy of the tile matmuls (see matmul/x_f16.loom): row
 // `row` of x16_stride halves, with zeros after ne0. The tensor has 2 dims.
@@ -97,6 +98,56 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %c4 = index.constant 4 : index
   %t4 = index.mul %t, %c4 : index
   %step4 = index.mul %c256, %c4 : index
+  %mode = config.get @ggml.norm.l2 : index
+  %c2 = index.constant 2 : index
+  %ln = index.cmp eq, %mode, %c2 : index
+  %shift = scf.if %ln -> (f32) {
+    %part = scf.if %vec -> (f32) {
+      %z4 = vector.splatf 0.0 : vector<4xf32>
+      %s4 = scf.for %k0 = [%c0 to %ne0 step %step4](%acc = %z4 : vector<4xf32>) -> (vector<4xf32>) {
+        %k = index.add %k0, %t4 : index
+        %idx = index.add %a_base, %k : index
+        %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
+        %last = index.add %off, %c3 : index
+        %in_row = index.cmp ult, %k, %ne0 : index
+        %in_span = index.cmp ult, %last, %a_span : index
+        %in = scf.select %in_row, %in_span, %in_row : i1
+        %next = scf.if %in -> (vector<4xf32>) {
+          %x = vector.load %a_view[%off] : view<[%a_span]xf32> -> vector<4xf32>
+          %v = vector.addf %x, %acc : vector<4xf32>
+          scf.yield %v : vector<4xf32>
+        } else {
+          scf.yield %acc : vector<4xf32>
+        }
+        scf.yield %next : vector<4xf32>
+      }
+      %s = vector.reduce<addf> %s4, %zero : vector<4xf32>, f32
+      scf.yield %s : f32
+    } else {
+      %s = scf.for %k = [%t to %ne0 step %c256](%acc = %zero : f32) -> (f32) {
+        %idx = index.add %a_base, %k : index
+        %off = index.assume %idx [range(%idx, 0, 2147483646)] : index
+        %in = index.cmp ult, %off, %a_span : index
+        %next = scf.if %in -> (f32) {
+          %x = view.load %a_view[%off] : view<[%a_span]xf32> -> f32
+          %v = scalar.addf %x, %acc : f32
+          scf.yield %v : f32
+        } else {
+          scf.yield %acc : f32
+        }
+        scf.yield %next : f32
+      }
+      scf.yield %s : f32
+    }
+    %total = kernel.workgroup.reduce<addf> %part : f32
+    %cnt_i = index.cast %ne0 : index to i32
+    %cnt = scalar.sitofp %cnt_i : i32 to f32
+    %m = scalar.divf %total, %cnt : f32
+    scf.yield %m : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %shift4 = vector.splat %shift : vector<4xf32>
   %partial = scf.if %vec -> (f32) {
     %zero4 = vector.splatf 0.0 : vector<4xf32>
     // All work items run the same number of steps. A step past the row does nothing.
@@ -109,7 +160,13 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
       %in_span = index.cmp ult, %last, %a_span : index
       %in = scf.select %in_row, %in_span, %in_row : i1
       %next = scf.if %in -> (vector<4xf32>) {
-        %x = vector.load %a_view[%off] : view<[%a_span]xf32> -> vector<4xf32>
+        %x0 = vector.load %a_view[%off] : view<[%a_span]xf32> -> vector<4xf32>
+        %x = scf.if %ln -> (vector<4xf32>) {
+          %xs = vector.subf %x0, %shift4 : vector<4xf32>
+          scf.yield %xs : vector<4xf32>
+        } else {
+          scf.yield %x0 : vector<4xf32>
+        }
         %v = vector.fmaf %x, %x, %acc : vector<4xf32>
         scf.yield %v : vector<4xf32>
       } else {
@@ -125,7 +182,13 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
       %off = index.assume %idx [range(%idx, 0, 2147483646)] : index
       %in = index.cmp ult, %off, %a_span : index
       %next = scf.if %in -> (f32) {
-        %x = view.load %a_view[%off] : view<[%a_span]xf32> -> f32
+        %x0 = view.load %a_view[%off] : view<[%a_span]xf32> -> f32
+        %x = scf.if %ln -> (f32) {
+          %xs = scalar.subf %x0, %shift : f32
+          scf.yield %xs : f32
+        } else {
+          scf.yield %x0 : f32
+        }
         %v = scalar.fmaf %x, %x, %acc : f32
         scf.yield %v : f32
       } else {
@@ -142,9 +205,7 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %eps_i = index.cast %eps_bits : index to i32
   %eps = scalar.bitcast %eps_i : i32 to f32
   %me = scalar.addf %mean, %eps : f32
-  %l2_cfg = config.get @ggml.norm.l2 : index
-  %l2_c0 = index.constant 0 : index
-  %l2 = index.cmp ne, %l2_cfg, %l2_c0 : index
+  %l2 = index.cmp eq, %mode, %c1 : index
   %scale = scf.if %l2 -> (f32) {
     %one_f = scalar.constant 1.0 : f32
     %len = scalar.sqrtf %sum : f32
@@ -177,7 +238,13 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
         scf.if %a_in {
           %d_in = index.cmp ult, %d_last, %d_span : index
           scf.if %d_in {
-            %x = vector.load %a_view[%a_off] : view<[%a_span]xf32> -> vector<4xf32>
+            %x0 = vector.load %a_view[%a_off] : view<[%a_span]xf32> -> vector<4xf32>
+            %x = scf.if %ln -> (vector<4xf32>) {
+              %xs = vector.subf %x0, %shift4 : vector<4xf32>
+              scf.yield %xs : vector<4xf32>
+            } else {
+              scf.yield %x0 : vector<4xf32>
+            }
             %y = vector.mulf %x, %scale4 : vector<4xf32>
             %r = scf.if %no_fuse -> (vector<4xf32>) {
               scf.yield %y : vector<4xf32>
@@ -219,7 +286,13 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
       scf.if %a_in {
         %d_in = index.cmp ult, %d_off, %d_span : index
         scf.if %d_in {
-          %x = view.load %a_view[%a_off] : view<[%a_span]xf32> -> f32
+          %x0 = view.load %a_view[%a_off] : view<[%a_span]xf32> -> f32
+          %x = scf.if %ln -> (f32) {
+            %xs = scalar.subf %x0, %shift : f32
+            scf.yield %xs : f32
+          } else {
+            scf.yield %x0 : f32
+          }
           %y = scalar.mulf %x, %scale : f32
           %r = scf.if %no_fuse -> (f32) {
             scf.yield %y : f32

@@ -1,0 +1,173 @@
+// UPSCALE of dims 0 and 1, f32 to f32. dst [ne0, ne1, ne2, ne3] has all values in order, src [se0, se1, ne2, ne3]
+// has strides a0 .. a3 in elements. sf0 and sf1 are the scale factors and po is the pixel offset (0 with align
+// corners, else 0.5), as ggml-cpu computes them. One work item computes one value.
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+// 0: nearest, 1: bilinear.
+config.decl @ggml.upscale.mode : %value: index where [range(%value, 0, 1)]
+
+target.decl @ggml_wave64
+
+func.def inline @ggml_hrx_up_bits_f32(%bits: index) -> (f32) {
+  %b = index.cast %bits : index to i32
+  %f = scalar.bitcast %b : i32 to f32
+  func.return %f : f32
+}
+
+func.def inline @ggml_hrx_up_load(%buf: buffer, %span: index, %index: index) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %i = index.assume %index [range(%index, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %span : index
+  %v = scf.if %ok -> (f32) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = view.load %view[%i] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    %z = scalar.constant 0.0 : f32
+    scf.yield %z : f32
+  }
+  func.return %v : f32
+}
+
+// The two source indices of dst index i along a dim with se source values, and the weight of the second one.
+func.def inline @ggml_hrx_up_lerp(%i: index, %se: index, %sf: f32, %po: f32) -> (index, index, f32) {
+  %zero_i = scalar.constant 0 : i32
+  %one_i = scalar.constant 1 : i32
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %i_i = index.cast %i : index to i32
+  %i_f = scalar.sitofp %i_i : i32 to f32
+  %se_i = index.cast %se : index to i32
+  %last = scalar.subi %se_i, %one_i : i32
+  %ip = scalar.addf %i_f, %po : f32
+  %q = scalar.divf %ip, %sf : f32
+  %x = scalar.subf %q, %po : f32
+  // floor(x)
+  %t = scalar.fptosi %x : f32 to i32
+  %t_f = scalar.sitofp %t : i32 to f32
+  %above = scalar.cmpf ogt, %t_f, %x : f32
+  %t_m1 = scalar.subi %t, %one_i : i32
+  %fl = scf.select %above, %t_m1, %t : i32
+  %fl1 = scalar.addi %fl, %one_i : i32
+  %lo0 = scalar.minsi %fl, %last : i32
+  %lo = scalar.maxsi %lo0, %zero_i : i32
+  %hi0 = scalar.minsi %fl1, %last : i32
+  %hi = scalar.maxsi %hi0, %zero_i : i32
+  %lo_f = scalar.sitofp %lo : i32 to f32
+  %d0 = scalar.subf %x, %lo_f : f32
+  %d1 = scalar.minnumf %d0, %one : f32
+  %d = scalar.maxnumf %d1, %zero : f32
+  %lo_x = index.cast %lo : i32 to index
+  %hi_x = index.cast %hi : i32 to index
+  func.return %lo_x, %hi_x, %d : index, index, f32
+}
+
+// The source index of dst index i for nearest.
+func.def inline @ggml_hrx_up_near(%i: index, %se: index, %sf: f32) -> (index) {
+  %zero_i = scalar.constant 0 : i32
+  %one_i = scalar.constant 1 : i32
+  %i_i = index.cast %i : index to i32
+  %i_f = scalar.sitofp %i_i : i32 to f32
+  %se_i = index.cast %se : index to i32
+  %last = scalar.subi %se_i, %one_i : i32
+  %q = scalar.divf %i_f, %sf : f32
+  %t = scalar.fptosi %q : f32 to i32
+  %c0 = scalar.minsi %t, %last : i32
+  %c = scalar.maxsi %c0, %zero_i : i32
+  %r = index.cast %c : i32 to index
+  func.return %r : index
+}
+
+kernel.def target(@ggml_wave64) export("ggml_upscale_f32") @ggml_upscale_f32(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %ne0_in: index, %ne1_in: index, %ne2_in: index, %se0_in: index, %se1_in: index,
+         %a0_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index,
+         %sf0_bits: index, %sf1_bits: index, %po_bits: index, %src: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483646)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 16777215)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 16777215)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483646)] : index
+  %se0 = index.assume %se0_in [range(%se0_in, 1, 16777215)] : index
+  %se1 = index.assume %se1_in [range(%se1_in, 1, 16777215)] : index
+  %a0 = index.assume %a0_in [range(%a0_in, 0, 2147483646)] : index
+  %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483646)] : index
+  %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483646)] : index
+  %a3 = index.assume %a3_in [range(%a3_in, 0, 2147483646)] : index
+  %a_span = index.assume %a_span_in [range(%a_span_in, 1, 2147483646)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %mode = config.get @ggml.upscale.mode : index
+  %c0 = index.constant 0 : index
+  %b0 = index.constant 0 : offset
+  %one_f = scalar.constant 1.0 : f32
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i_raw = index.add %base, %item : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  scf.if %in_bounds {
+    %sf0 = func.call @ggml_hrx_up_bits_f32(%sf0_bits) : (index) -> (f32)
+    %sf1 = func.call @ggml_hrx_up_bits_f32(%sf1_bits) : (index) -> (f32)
+    %po = func.call @ggml_hrx_up_bits_f32(%po_bits) : (index) -> (f32)
+    %i0 = index.rem %i, %ne0 : index
+    %q0 = index.div %i, %ne0 : index
+    %i1 = index.rem %q0, %ne1 : index
+    %q1 = index.div %q0, %ne1 : index
+    %i2 = index.rem %q1, %ne2 : index
+    %i3 = index.div %q1, %ne2 : index
+    %o2 = index.mul %i2, %a2 : index
+    %o3 = index.mul %i3, %a3 : index
+    %plane = index.add %o2, %o3 : index
+    %bilinear = index.cmp ne, %mode, %c0 : index
+    %v = scf.if %bilinear -> (f32) {
+      %x0, %x1, %dx = func.call @ggml_hrx_up_lerp(%i0, %se0, %sf0, %po) : (index, index, f32, f32) -> (index, index, f32)
+      %y0, %y1, %dy = func.call @ggml_hrx_up_lerp(%i1, %se1, %sf1, %po) : (index, index, f32, f32) -> (index, index, f32)
+      %ox0 = index.mul %x0, %a0 : index
+      %ox1 = index.mul %x1, %a0 : index
+      %oy0 = index.mul %y0, %a1 : index
+      %oy1 = index.mul %y1, %a1 : index
+      %r0 = index.add %plane, %oy0 : index
+      %r1 = index.add %plane, %oy1 : index
+      %ia = index.add %r0, %ox0 : index
+      %ib = index.add %r0, %ox1 : index
+      %ic = index.add %r1, %ox0 : index
+      %id = index.add %r1, %ox1 : index
+      %a = func.call @ggml_hrx_up_load(%src, %a_span, %ia) : (buffer, index, index) -> (f32)
+      %b = func.call @ggml_hrx_up_load(%src, %a_span, %ib) : (buffer, index, index) -> (f32)
+      %c = func.call @ggml_hrx_up_load(%src, %a_span, %ic) : (buffer, index, index) -> (f32)
+      %d = func.call @ggml_hrx_up_load(%src, %a_span, %id) : (buffer, index, index) -> (f32)
+      %ux = scalar.subf %one_f, %dx : f32
+      %uy = scalar.subf %one_f, %dy : f32
+      %wa0 = scalar.mulf %a, %ux : f32
+      %wa = scalar.mulf %wa0, %uy : f32
+      %wb0 = scalar.mulf %b, %dx : f32
+      %wb = scalar.mulf %wb0, %uy : f32
+      %wc0 = scalar.mulf %c, %ux : f32
+      %wc = scalar.mulf %wc0, %dy : f32
+      %wd0 = scalar.mulf %d, %dx : f32
+      %wd = scalar.mulf %wd0, %dy : f32
+      %ab = scalar.addf %wa, %wb : f32
+      %abc = scalar.addf %ab, %wc : f32
+      %r = scalar.addf %abc, %wd : f32
+      scf.yield %r : f32
+    } else {
+      %x = func.call @ggml_hrx_up_near(%i0, %se0, %sf0) : (index, index, f32) -> (index)
+      %y = func.call @ggml_hrx_up_near(%i1, %se1, %sf1) : (index, index, f32) -> (index)
+      %ox = index.mul %x, %a0 : index
+      %oy = index.mul %y, %a1 : index
+      %oxy = index.add %ox, %oy : index
+      %is = index.add %plane, %oxy : index
+      %r = func.call @ggml_hrx_up_load(%src, %a_span, %is) : (buffer, index, index) -> (f32)
+      scf.yield %r : f32
+    }
+    %d_view = buffer.view %dst[%b0] : buffer -> view<[%n]xf32>
+    view.store %v, %d_view[%i] : f32, view<[%n]xf32>
+  }
+  kernel.return
+}

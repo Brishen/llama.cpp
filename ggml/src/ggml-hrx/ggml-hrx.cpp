@@ -622,6 +622,7 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_CONCAT:   return ggml_hrx_op_concat(ctx, node);
         case GGML_OP_PAD:      return ggml_hrx_op_pad(ctx, node);
         case GGML_OP_IM2COL:   return ggml_hrx_op_im2col(ctx, node);
+        case GGML_OP_UPSCALE:  return ggml_hrx_op_upscale(ctx, node);
         case GGML_OP_MUL_MAT:  return ggml_hrx_op_mul_mat(ctx, node);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
@@ -633,6 +634,7 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_UNARY:    return ggml_hrx_op_unary(ctx, node);
         case GGML_OP_GLU:      return ggml_hrx_op_glu(ctx, node);
         case GGML_OP_L2_NORM:
+        case GGML_OP_NORM:
         case GGML_OP_RMS_NORM: return ggml_hrx_op_rms_norm(ctx, node, nullptr);
         case GGML_OP_ROPE:     return ggml_hrx_op_rope(ctx, node);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_op_flash_attn(ctx, node);
@@ -720,9 +722,9 @@ static bool ggml_hrx_fused_mul_mat_geglu(const ggml_hrx_device_context * dev, co
     return ggml_hrx_can_fuse_mul_mat_geglu(dev, gate_mm, up_mm, glu);
 }
 
-// Returns the MUL node that the RMS_NORM at index i can write, or nullptr.
+// Returns the MUL node that the RMS_NORM or NORM at index i can write, or nullptr.
 static const ggml_tensor * ggml_hrx_fused_rms_norm_mul(const ggml_cgraph * cgraph, int i) {
-    static const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const ggml_op ops[] = { cgraph->nodes[i]->op, GGML_OP_MUL };
     if (!ggml_can_fuse(cgraph, i, ops, 2)) {
         return nullptr;
     }
@@ -863,7 +865,7 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
             }
             continue;
         }
-        const ggml_tensor * fused_mul = node->op == GGML_OP_RMS_NORM ? ggml_hrx_fused_rms_norm_mul(cgraph, i) : nullptr;
+        const ggml_tensor * fused_mul = node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_NORM ? ggml_hrx_fused_rms_norm_mul(cgraph, i) : nullptr;
         const int moe_last = node->op == GGML_OP_MUL ? ggml_hrx_fused_moe_combine(ctx, cgraph, i) : -1;
         if (moe_last >= 0) {
             if (!ggml_hrx_op_moe_combine(ctx, node, cgraph->nodes[moe_last])) {
@@ -1001,6 +1003,7 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_CONCAT:    return ggml_hrx_supports_concat(ctx, op);
         case GGML_OP_PAD:       return ggml_hrx_supports_pad(ctx, op);
         case GGML_OP_IM2COL:    return ggml_hrx_supports_im2col(ctx, op);
+        case GGML_OP_UPSCALE:   return ggml_hrx_supports_upscale(ctx, op);
         case GGML_OP_MUL_MAT:   return ggml_hrx_supports_mul_mat(ctx, op);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
@@ -1012,6 +1015,7 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_UNARY:     return ggml_hrx_supports_unary(ctx, op);
         case GGML_OP_GLU:       return ggml_hrx_supports_glu(ctx, op);
         case GGML_OP_L2_NORM:
+        case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:  return ggml_hrx_supports_rms_norm(ctx, op);
         case GGML_OP_ROPE:      return ggml_hrx_supports_rope(ctx, op);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_supports_flash_attn(ctx, op);

@@ -24,6 +24,10 @@ config.decl @ggml.fa.waves : %value: index where [range(%value, 1, 16)]
 
 config.decl @ggml.fa.has_mask : %value: index where [range(%value, 0, 1)]
 
+// 1: key j of the kernel is the K and V row list[j] (i32) and the mask holds one value for each key of the list:
+// the live keys of a mask that keeps few keys (attention/fa_live.loom).
+config.decl @ggml.fa.list : %value: index where [range(%value, 0, 1)]
+
 config.decl @ggml.fa.softcap : %value: index where [range(%value, 0, 1)]
 
 // K and V types. 0: f16, 1: Q8_0.
@@ -113,6 +117,23 @@ func.def inline @ggml_hrx_fag_raw8(%kv_type: index, %buf: buffer, %row: offset, 
   func.return %q, %h : vector<4xi16>, vector<8xf16>
 }
 
+// The K and V row of key j.
+func.def inline @ggml_hrx_fag_cell(%on: i1, %list: buffer, %key: index) -> (index) {
+  %c0 = index.constant 0 : index
+  %b4 = index.constant 4 : offset
+  %cell = scf.if %on -> (index) {
+    %lb = index.scale %key, %b4 : index, offset -> offset
+    %lv = buffer.view %list[%lb] : buffer -> view<1xi32>
+    %li = view.load %lv[%c0] : view<1xi32> -> i32
+    %lx_raw = index.cast %li : i32 to index
+    %lx = index.assume %lx_raw [range(%lx_raw, 0, 2147483646)] : index
+    scf.yield %lx : index
+  } else {
+    scf.yield %key : index
+  }
+  func.return %cell : index
+}
+
 // One key's K and V values of this lane as stored (ggml_hrx_fag_raw8) with their scales, and its mask value.
 // k_row, v_row and m_row: the first element of the key's K and V rows (halves) and of the query row's mask row.
 // The lane's values are at halves kx (kx1) and vx (vx1) of the row, with the Q8_0 scale at ks and vs.
@@ -154,7 +175,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_gqa") @ggml_flash_attn_g
   %waves = config.get @ggml.fa.waves : index
   %lanes = index.mul %waves, %c32 : index
   kernel.launch.config workgroups(%n_q, %n_groups, %n_z) workgroup_size(%lanes, %one, %one) : index
-} launch(%n_kv_in: index, %gqa_in: index, %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %m1_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %scale_bits: index, %softcap_bits: index, %kv_chunk_in: index, %n_chunks_in: index, %n_q_in: index, %n_head_in: index, %d_size_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %dst: buffer) {
+} launch(%n_kv_in: index, %gqa_in: index, %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %m1_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %scale_bits: index, %softcap_bits: index, %kv_chunk_in: index, %n_chunks_in: index, %n_q_in: index, %n_head_in: index, %d_size_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %dst: buffer, %list: buffer) {
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483647)] : index
   %gqa = index.assume %gqa_in [range(%gqa_in, 1, 64)] : index
   %q1 = index.assume %q1_in [range(%q1_in, 0, 2147483647)] : index
@@ -201,6 +222,8 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_gqa") @ggml_flash_attn_g
   %ninf = scalar.bitcast %ninf_bits : i32 to f32
   %wide = index.cmp ne, %wide_i, %c0 : index
   %has_mask = index.cmp ne, %has_mask_i, %c0 : index
+  %list_i = config.get @ggml.fa.list : index
+  %list_on = index.cmp ne, %list_i, %c0 : index
   %has_softcap = index.cmp ne, %softcap_i, %c0 : index
   %k_q8 = index.cmp eq, %k_type, %c1 : index
   %v_q8 = index.cmp eq, %v_type, %c1 : index
@@ -331,14 +354,18 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_gqa") @ggml_flash_attn_g
   %ikey2 = index.min %ikj2, %hi_1 : index
   %ikj3 = index.add %lo, %cu3 : index
   %ikey3 = index.min %ikj3, %hi_1 : index
-  %ikr0 = index.madd %ikey0, %k1, %k_head : index
-  %ivr0 = index.madd %ikey0, %v1, %v_head : index
-  %ikr1 = index.madd %ikey1, %k1, %k_head : index
-  %ivr1 = index.madd %ikey1, %v1, %v_head : index
-  %ikr2 = index.madd %ikey2, %k1, %k_head : index
-  %ivr2 = index.madd %ikey2, %v1, %v_head : index
-  %ikr3 = index.madd %ikey3, %k1, %k_head : index
-  %ivr3 = index.madd %ikey3, %v1, %v_head : index
+  %icell0 = func.call @ggml_hrx_fag_cell(%list_on, %list, %ikey0) : (i1, buffer, index) -> (index)
+  %ikr0 = index.madd %icell0, %k1, %k_head : index
+  %ivr0 = index.madd %icell0, %v1, %v_head : index
+  %icell1 = func.call @ggml_hrx_fag_cell(%list_on, %list, %ikey1) : (i1, buffer, index) -> (index)
+  %ikr1 = index.madd %icell1, %k1, %k_head : index
+  %ivr1 = index.madd %icell1, %v1, %v_head : index
+  %icell2 = func.call @ggml_hrx_fag_cell(%list_on, %list, %ikey2) : (i1, buffer, index) -> (index)
+  %ikr2 = index.madd %icell2, %k1, %k_head : index
+  %ivr2 = index.madd %icell2, %v1, %v_head : index
+  %icell3 = func.call @ggml_hrx_fag_cell(%list_on, %list, %ikey3) : (i1, buffer, index) -> (index)
+  %ikr3 = index.madd %icell3, %k1, %k_head : index
+  %ivr3 = index.madd %icell3, %v1, %v_head : index
   %ikqa0, %ikqb0, %ikha0, %ikhb0, %iksc0, %ivqa0, %ivqb0, %ivha0, %ivhb0, %ivsc0, %imk0 = func.call @ggml_hrx_fag_load(%k_type, %v_type, %has_mask, %wide, %k_noalias, %v_noalias, %mask, %ikr0, %ivr0, %m_row, %ikey0, %kx, %kx1, %ks, %vx, %vx1, %vs) : (index, index, i1, i1, buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index) -> (vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, f32)
   %ikqa1, %ikqb1, %ikha1, %ikhb1, %iksc1, %ivqa1, %ivqb1, %ivha1, %ivhb1, %ivsc1, %imk1 = func.call @ggml_hrx_fag_load(%k_type, %v_type, %has_mask, %wide, %k_noalias, %v_noalias, %mask, %ikr1, %ivr1, %m_row, %ikey1, %kx, %kx1, %ks, %vx, %vx1, %vs) : (index, index, i1, i1, buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index) -> (vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, f32)
   %ikqa2, %ikqb2, %ikha2, %ikhb2, %iksc2, %ivqa2, %ivqb2, %ivha2, %ivhb2, %ivsc2, %imk2 = func.call @ggml_hrx_fag_load(%k_type, %v_type, %has_mask, %wide, %k_noalias, %v_noalias, %mask, %ikr2, %ivr2, %m_row, %ikey2, %kx, %kx1, %ks, %vx, %vx1, %vs) : (index, index, i1, i1, buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index) -> (vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, f32)
@@ -367,14 +394,18 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_gqa") @ggml_flash_attn_g
     %nkey2 = index.min %nkj2, %hi_1 : index
     %nkj3 = index.add %jn, %cu3 : index
     %nkey3 = index.min %nkj3, %hi_1 : index
-    %nkr0 = index.madd %nkey0, %k1, %k_head : index
-    %nvr0 = index.madd %nkey0, %v1, %v_head : index
-    %nkr1 = index.madd %nkey1, %k1, %k_head : index
-    %nvr1 = index.madd %nkey1, %v1, %v_head : index
-    %nkr2 = index.madd %nkey2, %k1, %k_head : index
-    %nvr2 = index.madd %nkey2, %v1, %v_head : index
-    %nkr3 = index.madd %nkey3, %k1, %k_head : index
-    %nvr3 = index.madd %nkey3, %v1, %v_head : index
+    %ncell0 = func.call @ggml_hrx_fag_cell(%list_on, %list, %nkey0) : (i1, buffer, index) -> (index)
+    %nkr0 = index.madd %ncell0, %k1, %k_head : index
+    %nvr0 = index.madd %ncell0, %v1, %v_head : index
+    %ncell1 = func.call @ggml_hrx_fag_cell(%list_on, %list, %nkey1) : (i1, buffer, index) -> (index)
+    %nkr1 = index.madd %ncell1, %k1, %k_head : index
+    %nvr1 = index.madd %ncell1, %v1, %v_head : index
+    %ncell2 = func.call @ggml_hrx_fag_cell(%list_on, %list, %nkey2) : (i1, buffer, index) -> (index)
+    %nkr2 = index.madd %ncell2, %k1, %k_head : index
+    %nvr2 = index.madd %ncell2, %v1, %v_head : index
+    %ncell3 = func.call @ggml_hrx_fag_cell(%list_on, %list, %nkey3) : (i1, buffer, index) -> (index)
+    %nkr3 = index.madd %ncell3, %k1, %k_head : index
+    %nvr3 = index.madd %ncell3, %v1, %v_head : index
     %nkqa0, %nkqb0, %nkha0, %nkhb0, %nksc0, %nvqa0, %nvqb0, %nvha0, %nvhb0, %nvsc0, %nmk0 = func.call @ggml_hrx_fag_load(%k_type, %v_type, %has_mask, %wide, %k_noalias, %v_noalias, %mask, %nkr0, %nvr0, %m_row, %nkey0, %kx, %kx1, %ks, %vx, %vx1, %vs) : (index, index, i1, i1, buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index) -> (vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, f32)
     %nkqa1, %nkqb1, %nkha1, %nkhb1, %nksc1, %nvqa1, %nvqb1, %nvha1, %nvhb1, %nvsc1, %nmk1 = func.call @ggml_hrx_fag_load(%k_type, %v_type, %has_mask, %wide, %k_noalias, %v_noalias, %mask, %nkr1, %nvr1, %m_row, %nkey1, %kx, %kx1, %ks, %vx, %vx1, %vs) : (index, index, i1, i1, buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index) -> (vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, f32)
     %nkqa2, %nkqb2, %nkha2, %nkhb2, %nksc2, %nvqa2, %nvqb2, %nvha2, %nvhb2, %nvsc2, %nmk2 = func.call @ggml_hrx_fag_load(%k_type, %v_type, %has_mask, %wide, %k_noalias, %v_noalias, %mask, %nkr2, %nvr2, %m_row, %nkey2, %kx, %kx1, %ks, %vx, %vx1, %vs) : (index, index, i1, i1, buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index) -> (vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, vector<4xi16>, vector<4xi16>, vector<8xf16>, vector<8xf16>, f32, f32)

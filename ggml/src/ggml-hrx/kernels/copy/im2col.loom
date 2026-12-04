@@ -1,9 +1,12 @@
-// IM2COL, f32 to f32, 1 or 2 dims. src [IW, IH, IC, N] (1 dim: [IW, IC, N], IH = KH = OH = 1) with rows in order,
+// IM2COL, f32 to f32 or f16, 1 or 2 dims. src [IW, IH, IC, N] (1 dim: [IW, IC, N], IH = KH = OH = 1) with rows in order,
 // dst [IC * KH * KW, OW, OH, N] with all values in order.
 // dst[(ic, kh, kw), ow, oh, n] = src[ow * s0 + kw * d0 - p0, oh * s1 + kh * d1 - p1, ic, n], or 0 out of the image.
 // ofs0 and ofs1 are the src strides of N and IC in elements. One work item moves one value.
 
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+// 1: dst is f16.
+config.decl @ggml.im2col.f16 : %value: index where [range(%value, 0, 1)]
 
 target.decl @ggml_wave64
 
@@ -45,7 +48,8 @@ kernel.def target(@ggml_wave64) export("ggml_im2col_f32") @ggml_im2col_f32(%n: i
   %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
   %in_bounds = index.cmp ult, %i, %n : index
   %s_view = buffer.view %src[%b0] : buffer -> view<[%s_span]xf32>
-  %d_view = buffer.view %dst[%b0] : buffer -> view<[%n]xf32>
+  %f16_cfg = config.get @ggml.im2col.f16 : index
+  %f16 = index.cmp ne, %f16_cfg, %c0 : index
   scf.if %in_bounds {
     %ikw = index.rem %i, %kw : index
     %q0 = index.div %i, %kw : index
@@ -89,7 +93,14 @@ kernel.def target(@ggml_wave64) export("ggml_im2col_f32") @ggml_im2col_f32(%n: i
     } else {
       scf.yield %zero : f32
     }
-    view.store %v, %d_view[%i] : f32, view<[%n]xf32>
+    scf.if %f16 {
+      %h = scalar.fptrunc %v : f32 to f16
+      %h_view = buffer.view %dst[%b0] : buffer -> view<[%n]xf16>
+      view.store %h, %h_view[%i] : f16, view<[%n]xf16>
+    } else {
+      %d_view = buffer.view %dst[%b0] : buffer -> view<[%n]xf32>
+      view.store %v, %d_view[%i] : f32, view<[%n]xf32>
+    }
   }
   kernel.return
 }

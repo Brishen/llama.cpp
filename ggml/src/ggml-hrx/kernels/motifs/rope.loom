@@ -1,7 +1,8 @@
 // RoPE positions. pos holds the position of token i2 at i2. With sections (ggml_rope_multi) it holds 4 values for
 // each token, at i2 + ne2 * section, and the pair index gives the section.
 
-// The section of pair j. multi 1: MROPE (sections one after the other), 2: IMROPE (sections 0, 1, 2 in turn).
+// The section of pair j. multi 1: MROPE and 3: VISION (sections one after the other), 2: IMROPE (sections 0, 1, 2
+// in turn).
 // s0 .. s3 are the section sizes in pairs.
 func.def inline @ggml_hrx_rope_section(%j: index, %multi: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (index) {
   %c0 = index.constant 0 : index
@@ -38,6 +39,31 @@ func.def inline @ggml_hrx_rope_section(%j: index, %multi: index, %s0: index, %s1
     scf.yield %v : index
   }
   func.return %sec : index
+}
+
+// The index of pair j in the frequency list. multi 3 (VISION): each section starts again at the first frequency.
+func.def inline @ggml_hrx_rope_fidx(%j: index, %multi: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (index) {
+  %c0 = index.constant 0 : index
+  %c3 = index.constant 3 : index
+  %is_vis = index.cmp eq, %multi, %c3 : index
+  %f = scf.if %is_vis -> (index) {
+    %s01 = index.add %s0, %s1 : index
+    %s012 = index.add %s01, %s2 : index
+    %sd_raw = index.add %s012, %s3 : index
+    %sd = index.assume %sd_raw [range(%sd_raw, 1, 2147483647)] : index
+    %r = index.rem %j, %sd : index
+    %ge0 = index.cmp uge, %r, %s0 : index
+    %ge1 = index.cmp uge, %r, %s01 : index
+    %ge2 = index.cmp uge, %r, %s012 : index
+    %a = scf.select %ge0, %s0, %c0 : index
+    %b = scf.select %ge1, %s01, %a : index
+    %first = scf.select %ge2, %s012, %b : index
+    %v = index.sub %r, %first : index
+    scf.yield %v : index
+  } else {
+    scf.yield %j : index
+  }
+  func.return %f : index
 }
 
 // The position that rotates pair j of token i2, as f32. multi 0: no sections.

@@ -17,6 +17,10 @@ config.decl @ggml.fa.parts : %value: index where [range(%value, 1, 4)]
 
 config.decl @ggml.fa.heads : %value: index where [range(%value, 1, 8)]
 
+// The 16-dim steps of a part that hold head values: 8, or less with parts 1 and a head of less than 128 values in
+// rows of 128 (zeros after the head). The other steps do no matrix ops.
+config.decl @ggml.fa.dsteps : %value: index where [range(%value, 1, 8)]
+
 config.decl @ggml.fa.tiles : %value: index where [range(%value, 1, 8)]
 
 config.decl @ggml.fa.has_mask : %value: index where [range(%value, 0, 1)]
@@ -404,6 +408,21 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %dim5 = index.add %dim4, %c16 : index
   %dim6 = index.add %dim5, %c16 : index
   %dim7 = index.add %dim6, %c16 : index
+  %dsteps = config.get @ggml.fa.dsteps : index
+  %dsc1 = index.constant 1 : index
+  %ds1 = index.cmp ugt, %dsteps, %dsc1 : index
+  %dsc2 = index.constant 2 : index
+  %ds2 = index.cmp ugt, %dsteps, %dsc2 : index
+  %dsc3 = index.constant 3 : index
+  %ds3 = index.cmp ugt, %dsteps, %dsc3 : index
+  %dsc4 = index.constant 4 : index
+  %ds4 = index.cmp ugt, %dsteps, %dsc4 : index
+  %dsc5 = index.constant 5 : index
+  %ds5 = index.cmp ugt, %dsteps, %dsc5 : index
+  %dsc6 = index.constant 6 : index
+  %ds6 = index.cmp ugt, %dsteps, %dsc6 : index
+  %dsc7 = index.constant 7 : index
+  %ds7 = index.cmp ugt, %dsteps, %dsc7 : index
 
   // Q^T of this lane's row for the subgroup's 128 dims, held for the whole loop.
   %qr0 = index.mul %i3, %n_head : index
@@ -552,13 +571,48 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
 
     // This subgroup's part of S^T (16 keys x 16 rows), then the sum of the parts of its row tile and head.
     %sp0 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim0, %q0, %init) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp1 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim1, %q1, %sp0) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp2 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim2, %q2, %sp1) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp3 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim3, %q3, %sp2) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp4 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim4, %q4, %sp3) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp5 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim5, %q5, %sp4) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp6 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim6, %q6, %sp5) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
-    %sp7 = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim7, %q7, %sp6) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %sp1 = scf.if %ds1 -> (vector<8xf32>) {
+      %sp1_v = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim1, %q1, %sp0) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %sp1_v : vector<8xf32>
+    } else {
+      scf.yield %sp0 : vector<8xf32>
+    }
+    %sp2 = scf.if %ds2 -> (vector<8xf32>) {
+      %sp2_v = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim2, %q2, %sp1) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %sp2_v : vector<8xf32>
+    } else {
+      scf.yield %sp1 : vector<8xf32>
+    }
+    %sp3 = scf.if %ds3 -> (vector<8xf32>) {
+      %sp3_v = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim3, %q3, %sp2) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %sp3_v : vector<8xf32>
+    } else {
+      scf.yield %sp2 : vector<8xf32>
+    }
+    %sp4 = scf.if %ds4 -> (vector<8xf32>) {
+      %sp4_v = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim4, %q4, %sp3) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %sp4_v : vector<8xf32>
+    } else {
+      scf.yield %sp3 : vector<8xf32>
+    }
+    %sp5 = scf.if %ds5 -> (vector<8xf32>) {
+      %sp5_v = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim5, %q5, %sp4) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %sp5_v : vector<8xf32>
+    } else {
+      scf.yield %sp4 : vector<8xf32>
+    }
+    %sp6 = scf.if %ds6 -> (vector<8xf32>) {
+      %sp6_v = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim6, %q6, %sp5) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %sp6_v : vector<8xf32>
+    } else {
+      scf.yield %sp5 : vector<8xf32>
+    }
+    %sp7 = scf.if %ds7 -> (vector<8xf32>) {
+      %sp7_v = template.apply<@ggml.fad.qk>(%parts, %k_tile, %dim7, %q7, %sp6) : (index, buffer, index, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %sp7_v : vector<8xf32>
+    } else {
+      scf.yield %sp6 : vector<8xf32>
+    }
     %multi_part = index.cmp ugt, %parts, %c1 : index
     %s_sum = scf.if %multi_part -> (vector<8xf32>) {
       vector.fragment.store<result> %sp7, %s_view[%my_s, %c0] shape [%c16, %c16] : vector<8xf32>, view<[%s_rows]x16xf32>
@@ -662,13 +716,48 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
     %pt = vector.fptrunc %pt_f : vector<16xf32> to vector<16xf16>
     %alpha_v = vector.splat %alpha : vector<8xf32>
     %on0 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim0, %pt, %alpha_v, %a0) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on1 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim1, %pt, %alpha_v, %a1) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on2 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim2, %pt, %alpha_v, %a2) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on3 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim3, %pt, %alpha_v, %a3) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on4 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim4, %pt, %alpha_v, %a4) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on5 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim5, %pt, %alpha_v, %a5) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on6 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim6, %pt, %alpha_v, %a6) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
-    %on7 = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim7, %pt, %alpha_v, %a7) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %on1 = scf.if %ds1 -> (vector<8xf32>) {
+      %on1_v = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim1, %pt, %alpha_v, %a1) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %on1_v : vector<8xf32>
+    } else {
+      scf.yield %a1 : vector<8xf32>
+    }
+    %on2 = scf.if %ds2 -> (vector<8xf32>) {
+      %on2_v = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim2, %pt, %alpha_v, %a2) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %on2_v : vector<8xf32>
+    } else {
+      scf.yield %a2 : vector<8xf32>
+    }
+    %on3 = scf.if %ds3 -> (vector<8xf32>) {
+      %on3_v = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim3, %pt, %alpha_v, %a3) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %on3_v : vector<8xf32>
+    } else {
+      scf.yield %a3 : vector<8xf32>
+    }
+    %on4 = scf.if %ds4 -> (vector<8xf32>) {
+      %on4_v = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim4, %pt, %alpha_v, %a4) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %on4_v : vector<8xf32>
+    } else {
+      scf.yield %a4 : vector<8xf32>
+    }
+    %on5 = scf.if %ds5 -> (vector<8xf32>) {
+      %on5_v = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim5, %pt, %alpha_v, %a5) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %on5_v : vector<8xf32>
+    } else {
+      scf.yield %a5 : vector<8xf32>
+    }
+    %on6 = scf.if %ds6 -> (vector<8xf32>) {
+      %on6_v = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim6, %pt, %alpha_v, %a6) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %on6_v : vector<8xf32>
+    } else {
+      scf.yield %a6 : vector<8xf32>
+    }
+    %on7 = scf.if %ds7 -> (vector<8xf32>) {
+      %on7_v = template.apply<@ggml.fad.pv>(%parts, %vt_tile, %dim7, %pt, %alpha_v, %a7) : (index, buffer, index, vector<16xf16>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %on7_v : vector<8xf32>
+    } else {
+      scf.yield %a7 : vector<8xf32>
+    }
     // The next tile overwrites the stages and the S parts.
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.yield %m_new, %l_new, %on0, %on1, %on2, %on3, %on4, %on5, %on6, %on7 : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>

@@ -1,6 +1,7 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -339,7 +340,7 @@ bool ggml_hrx_op_pad(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     return ggml_hrx_box_copy(ctx, src, node, src->ne, d_base);
 }
 
-// IM2COL of an f32 image to f32 (copy/im2col.loom). The kernel tensor gives the shape only.
+// IM2COL of an f32 image to f32 or f16 (copy/im2col.loom). The kernel tensor gives the shape only.
 
 bool ggml_hrx_supports_im2col(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
@@ -347,7 +348,8 @@ bool ggml_hrx_supports_im2col(const ggml_hrx_device_context * dev, const ggml_te
     const ggml_tensor * img  = op->src[1];
     const bool          is2d = ggml_get_op_params_i32(op, 6) == 1;
     int64_t             s[GGML_MAX_DIMS];
-    if (img->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || ggml_is_empty(op) ||
+    if (img->type != GGML_TYPE_F32 || (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) ||
+        !ggml_is_contiguous(op) || ggml_is_empty(op) ||
         !ggml_hrx_fits_i32(img) || !ggml_hrx_fits_i32(op) || !ggml_hrx_launch_strides(img, s)) {
         return false;
     }
@@ -375,7 +377,7 @@ bool ggml_hrx_op_im2col(ggml_backend_hrx_context * ctx, const ggml_tensor * node
     ggml_hrx_kernel_desc desc;
     desc.file   = "copy/im2col.loom";
     desc.symbol = "ggml_im2col_f32";
-    desc.config = { ggml_hrx_elementwise_wg_config(ctx->device) };
+    desc.config = { ggml_hrx_elementwise_wg_config(ctx->device), { "ggml.im2col.f16", node->type == GGML_TYPE_F16 ? "1" : "0" } };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
         {
             n, k->ne[0], is2d ? k->ne[1] : 1, is2d ? img->ne[2] : img->ne[1], node->ne[1], is2d ? node->ne[2] : 1,
@@ -385,4 +387,61 @@ bool ggml_hrx_op_im2col(ggml_backend_hrx_context * ctx, const ggml_tensor * node
             is2d ? s[3] : s[2], is2d ? s[2] : s[1], ggml_hrx_span(img),
         },
         { img, node });
+}
+
+// UPSCALE of dims 0 and 1, nearest or bilinear without antialias (copy/upscale.loom).
+
+static int64_t ggml_hrx_up_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return (int64_t) u;
+}
+
+bool ggml_hrx_supports_upscale(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    const ggml_tensor * src   = op->src[0];
+    const int32_t       flags = ggml_get_op_params_i32(op, 0);
+    const int32_t       mode  = flags & 0xFF;
+    int64_t             s[GGML_MAX_DIMS];
+    if (src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || ggml_is_empty(op) ||
+        !ggml_hrx_fits_i32(src) || !ggml_hrx_fits_i32(op) || !ggml_hrx_launch_strides(src, s)) {
+        return false;
+    }
+    if ((mode != GGML_SCALE_MODE_NEAREST && mode != GGML_SCALE_MODE_BILINEAR) || (flags & GGML_SCALE_FLAG_ANTIALIAS) != 0) {
+        return false;
+    }
+    // The kernel does the index math in f32.
+    const int64_t max_side = 1 << 24;
+    return op->ne[2] == src->ne[2] && op->ne[3] == src->ne[3] && op->ne[0] < max_side && op->ne[1] < max_side &&
+           src->ne[0] < max_side && src->ne[1] < max_side;
+}
+
+bool ggml_hrx_op_upscale(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * src   = node->src[0];
+    const int32_t       flags = ggml_get_op_params_i32(node, 0);
+    const int64_t       n     = ggml_nelements(node);
+    int64_t             s[GGML_MAX_DIMS];
+    ggml_hrx_elem_strides(src, s);
+    // As ggml-cpu.
+    float sf0          = (float) node->ne[0] / src->ne[0];
+    float sf1          = (float) node->ne[1] / src->ne[1];
+    float pixel_offset = 0.5f;
+    if (flags & GGML_SCALE_FLAG_ALIGN_CORNERS) {
+        pixel_offset = 0.0f;
+        sf0 = node->ne[0] > 1 && src->ne[0] > 1 ? (float) (node->ne[0] - 1) / (src->ne[0] - 1) : sf0;
+        sf1 = node->ne[1] > 1 && src->ne[1] > 1 ? (float) (node->ne[1] - 1) / (src->ne[1] - 1) : sf1;
+    }
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "copy/upscale.loom";
+    desc.symbol = "ggml_upscale_f32";
+    desc.config = { ggml_hrx_elementwise_wg_config(ctx->device),
+                    { "ggml.upscale.mode", (flags & 0xFF) == GGML_SCALE_MODE_BILINEAR ? "1" : "0" } };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, node->ne[0], node->ne[1], node->ne[2], src->ne[0], src->ne[1],
+            s[0], s[1], s[2], s[3], ggml_hrx_span(src),
+            ggml_hrx_up_bits(sf0), ggml_hrx_up_bits(sf1), ggml_hrx_up_bits(pixel_offset),
+        },
+        { src, node });
 }

@@ -9,6 +9,14 @@
 
 #define GGML_HRX_TOP_K_MAX_ROW 65536
 
+// sparse/indexer_rows.loom: the most keys of a subgroup, and the subgroups that a small node is split into (a
+// subgroup takes its keys one after the other).
+#define GGML_HRX_IXR_CHUNK 64
+#define GGML_HRX_IXR_SUBGROUPS 1024
+// The fewest keys for sparse/indexer_rows.loom: with 8 or more tokens, and with fewer tokens.
+#define GGML_HRX_IXR_MIN_KEYS 1024
+#define GGML_HRX_IXR_MIN_KEYS_1 10240
+
 static int64_t ggml_hrx_sp_span(const ggml_tensor * t) {
     return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
 }
@@ -61,6 +69,34 @@ bool ggml_hrx_op_lightning_indexer(ggml_backend_hrx_context * ctx, const ggml_te
     ggml_hrx_sp_strides(k, GGML_TYPE_F32, ks);
     ggml_hrx_sp_strides(w, GGML_TYPE_F32, ws);
     ggml_hrx_sp_strides(m, GGML_TYPE_F16, ms);
+    // 128 values and at most 4 heads on wave32: sparse/indexer_rows.loom loads each key row once for all heads.
+    // sparse/indexer.loom loads it once for each head and each token, 16 bytes for each lane, which is slower when
+    // the keys are many. Qwen4-35B-A3B, tokens / s with indexer.loom / indexer_rows.loom:
+    // - 512 tokens: 640 keys (depth 2048) 1309 / 1273, 2100 keys (depth 8192) 1004 / 1042, 15000 keys (depth 60000)
+    //   377 / 427;
+    // - 1 token: 2100 keys 42.0 / 41.8, 7500 keys (depth 30000) 40.4 / 39.8, 11250 keys 38.5 / 38.4, 15000 keys
+    //   34.7 / 37.4.
+    const int64_t rows_min = q->ne[2] >= 8 ? GGML_HRX_IXR_MIN_KEYS : GGML_HRX_IXR_MIN_KEYS_1;
+    const int64_t n_tokens = q->ne[2];
+    const int64_t n_stream = q->ne[3];
+    const int64_t max_yz   = ctx->device->arch->max_workgroups_yz;
+    if (ctx->device->arch->wave32 && q->ne[0] == 128 && q->ne[1] <= 4 && n_tokens <= max_yz && n_stream <= max_yz &&
+        k->ne[2] >= rows_min) {
+        ggml_hrx_kernel_desc desc;
+        desc.file   = "sparse/indexer_rows.loom";
+        desc.symbol = "ggml_lightning_indexer_rows";
+        const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>({ GGML_HRX_IXR_CHUNK, n / GGML_HRX_IXR_SUBGROUPS, (k->ne[2] + 7) / 8 }));
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc),
+            { (k->ne[2] + 8 * chunk - 1) / (8 * chunk), n_tokens, n_stream },
+            {
+                q->ne[1], n_tokens, k->ne[2],
+                qs[1], qs[2], qs[3], ggml_hrx_sp_span(q),
+                ks[2], ks[3], ggml_hrx_sp_span(k),
+                ws[0], ws[1], ws[3], ggml_hrx_sp_span(w),
+                ms[1], ms[3], m->ne[3], ggml_hrx_sp_span(m), n, chunk,
+            },
+            { q, k, w, m, node });
+    }
     return ggml_hrx_dispatch(ctx, ggml_hrx_sp_kernel(ctx, "ggml_lightning_indexer_f32"), { n },
         {
             n, q->ne[0], q->ne[1], q->ne[2], k->ne[2],

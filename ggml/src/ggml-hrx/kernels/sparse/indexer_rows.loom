@@ -1,0 +1,181 @@
+// LIGHTNING_INDEXER (see sparse/indexer.loom) for n_embd = 128 and at most 4 heads on wave32 targets.
+// A subgroup takes chunk keys of one token: lane l holds the values 4 l .. 4 l + 3 of the 4 query heads for
+// the whole loop and loads the same values of each key row, so a key row is one load of 512 bytes for all heads.
+// Workgroup (x, y, z) is (group of 8 subgroups of keys, token, stream). Strides and spans are in elements.
+
+target.decl @ggml_wave32
+
+// 4 values at index, or zeros if they are not in the buffer or use is false.
+func.def inline @ggml_hrx_ixr_load4(%use: i1, %buf: buffer, %span: index, %index: index) -> (vector<4xf32>) {
+  %c3 = index.constant 3 : index
+  %b0 = index.constant 0 : offset
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %i = index.assume %index [range(%index, 0, 2147483640)] : index
+  %last = index.add %i, %c3 : index
+  %in = index.cmp ult, %last, %span : index
+  %ok = scalar.andi %use, %in : i1
+  %v = scf.if %ok -> (vector<4xf32>) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = vector.load %view[%i] : view<[%span]xf32> -> vector<4xf32>
+    scf.yield %x : vector<4xf32>
+  } else {
+    scf.yield %zero4 : vector<4xf32>
+  }
+  func.return %v : vector<4xf32>
+}
+
+// The value at index, or 0 if it is not in the buffer or use is false.
+func.def inline @ggml_hrx_ixr_load1(%use: i1, %buf: buffer, %span: index, %index: index) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %i = index.assume %index [range(%index, 0, 2147483646)] : index
+  %in = index.cmp ult, %i, %span : index
+  %ok = scalar.andi %use, %in : i1
+  %v = scf.if %ok -> (f32) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = view.load %view[%i] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  func.return %v : f32
+}
+
+// max(dot(q, k), 0) * w of one head: the sum over the lanes of the subgroup.
+func.def inline @ggml_hrx_ixr_head(%q4: vector<4xf32>, %k4: vector<4xf32>, %w: f32) -> (f32) {
+  %zero = scalar.constant 0.0 : f32
+  %p = vector.mulf %q4, %k4 : vector<4xf32>
+  %lane_dot = vector.reduce<addf> %p, %zero : vector<4xf32>, f32
+  %dot = kernel.subgroup.reduce<addf> %lane_dot : f32
+  %relu = scalar.maxnumf %dot, %zero : f32
+  %r = scalar.mulf %relu, %w : f32
+  func.return %r : f32
+}
+
+kernel.def target(@ggml_wave32) export("ggml_lightning_indexer_rows") @ggml_lightning_indexer_rows(%n_groups: index, %n_tokens: index, %n_stream: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  kernel.launch.config workgroups(%n_groups, %n_tokens, %n_stream) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_head_in: index, %n_tokens_in: index, %n_kv_in: index,
+         %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index,
+         %k2_in: index, %k3_in: index, %k_span_in: index,
+         %w0_in: index, %w1_in: index, %w3_in: index, %w_span_in: index,
+         %m1_in: index, %m3_in: index, %m_ne3_in: index, %m_span_in: index, %d_span_in: index, %chunk_in: index,
+         %q: buffer, %k: buffer, %w: buffer, %mask: buffer, %dst: buffer) {
+  %n_head = index.assume %n_head_in [range(%n_head_in, 1, 4)] : index
+  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 2147483646)] : index
+  %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483646)] : index
+  %q1 = index.assume %q1_in [range(%q1_in, 0, 2147483646)] : index
+  %q2 = index.assume %q2_in [range(%q2_in, 0, 2147483646)] : index
+  %q3 = index.assume %q3_in [range(%q3_in, 0, 2147483646)] : index
+  %q_span = index.assume %q_span_in [range(%q_span_in, 4, 2147483644)] : index
+  %k2 = index.assume %k2_in [range(%k2_in, 0, 2147483646)] : index
+  %k3 = index.assume %k3_in [range(%k3_in, 0, 2147483646)] : index
+  %k_span = index.assume %k_span_in [range(%k_span_in, 4, 2147483644)] : index
+  %w0 = index.assume %w0_in [range(%w0_in, 0, 2147483646)] : index
+  %w1 = index.assume %w1_in [range(%w1_in, 0, 2147483646)] : index
+  %w3 = index.assume %w3_in [range(%w3_in, 0, 2147483646)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483646)] : index
+  %m1 = index.assume %m1_in [range(%m1_in, 0, 2147483646)] : index
+  %m3 = index.assume %m3_in [range(%m3_in, 0, 2147483646)] : index
+  %m_ne3 = index.assume %m_ne3_in [range(%m_ne3_in, 1, 2147483646)] : index
+  %m_span = index.assume %m_span_in [range(%m_span_in, 1, 2147483646)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
+  %chunk = index.assume %chunk_in [range(%chunk_in, 1, 65536)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %true = scalar.constant true : i1
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %sg = index.div %t, %c32 : index
+  %lane = index.rem %t, %c32 : index
+  %gx = kernel.workgroup.id<x> : index
+  %tok = kernel.workgroup.id<y> : index
+  %s = kernel.workgroup.id<z> : index
+  %d = index.mul %lane, %c4 : index
+
+  // The query and weight of each head. A head past n_head has weight 0.
+  %qo2 = index.mul %tok, %q2 : index
+  %qo3 = index.mul %s, %q3 : index
+  %q_tok = index.add %qo2, %qo3 : index
+  %q_tok_d = index.add %q_tok, %d : index
+  %wo1 = index.mul %tok, %w1 : index
+  %wo3 = index.mul %s, %w3 : index
+  %w_tok = index.add %wo1, %wo3 : index
+  %h1_on = index.cmp ugt, %n_head, %c1 : index
+  %h2_on = index.cmp ugt, %n_head, %c2 : index
+  %h3_on = index.cmp ugt, %n_head, %c3 : index
+  %qh1 = index.add %q_tok_d, %q1 : index
+  %qh2 = index.add %qh1, %q1 : index
+  %qh3 = index.add %qh2, %q1 : index
+  %wh1 = index.add %w_tok, %w0 : index
+  %wh2 = index.add %wh1, %w0 : index
+  %wh3 = index.add %wh2, %w0 : index
+  %qv0 = func.call @ggml_hrx_ixr_load4(%true, %q, %q_span, %q_tok_d) : (i1, buffer, index, index) -> (vector<4xf32>)
+  %qv1 = func.call @ggml_hrx_ixr_load4(%h1_on, %q, %q_span, %qh1) : (i1, buffer, index, index) -> (vector<4xf32>)
+  %qv2 = func.call @ggml_hrx_ixr_load4(%h2_on, %q, %q_span, %qh2) : (i1, buffer, index, index) -> (vector<4xf32>)
+  %qv3 = func.call @ggml_hrx_ixr_load4(%h3_on, %q, %q_span, %qh3) : (i1, buffer, index, index) -> (vector<4xf32>)
+  %wv0 = func.call @ggml_hrx_ixr_load1(%true, %w, %w_span, %w_tok) : (i1, buffer, index, index) -> (f32)
+  %wv1 = func.call @ggml_hrx_ixr_load1(%h1_on, %w, %w_span, %wh1) : (i1, buffer, index, index) -> (f32)
+  %wv2 = func.call @ggml_hrx_ixr_load1(%h2_on, %w, %w_span, %wh2) : (i1, buffer, index, index) -> (f32)
+  %wv3 = func.call @ggml_hrx_ixr_load1(%h3_on, %w, %w_span, %wh3) : (i1, buffer, index, index) -> (f32)
+
+  %sub0 = index.mul %gx, %c8 : index
+  %sub = index.add %sub0, %sg : index
+  %key0 = index.mul %sub, %chunk : index
+  %ko3 = index.mul %s, %k3 : index
+  %k_s = index.add %ko3, %d : index
+  %sm = index.rem %s, %m_ne3 : index
+  %mo1 = index.mul %tok, %m1 : index
+  %mo3 = index.mul %sm, %m3 : index
+  %m_row = index.add %mo1, %mo3 : index
+  %do0 = index.mul %s, %n_tokens : index
+  %do1 = index.add %do0, %tok : index
+  %d_row = index.mul %do1, %n_kv : index
+  %first = index.cmp eq, %lane, %c0 : index
+  scf.for %j = [%c0 to %chunk step %c1] {
+    %ik = index.add %key0, %j : index
+    %in = index.cmp ult, %ik, %n_kv : index
+    scf.if %in {
+      %ko2 = index.mul %ik, %k2 : index
+      %ki = index.add %ko2, %k_s : index
+      %k4 = func.call @ggml_hrx_ixr_load4(%true, %k, %k_span, %ki) : (i1, buffer, index, index) -> (vector<4xf32>)
+      %r0 = func.call @ggml_hrx_ixr_head(%qv0, %k4, %wv0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %r1 = func.call @ggml_hrx_ixr_head(%qv1, %k4, %wv1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %r2 = func.call @ggml_hrx_ixr_head(%qv2, %k4, %wv2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %r3 = func.call @ggml_hrx_ixr_head(%qv3, %k4, %wv3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %a1 = scalar.addf %r0, %r1 : f32
+      %a2 = scalar.addf %a1, %r2 : f32
+      %score = scalar.addf %a2, %r3 : f32
+      scf.if %first {
+        %mi_raw = index.add %m_row, %ik : index
+        %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483646)] : index
+        %m_ok = index.cmp ult, %mi, %m_span : index
+        %mv = scf.if %m_ok -> (f32) {
+          %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
+          %mh = view.load %m_view[%mi] : view<[%m_span]xf16> -> f16
+          %mf = scalar.extf %mh : f16 to f32
+          scf.yield %mf : f32
+        } else {
+          scf.yield %zero : f32
+        }
+        %res = scalar.addf %score, %mv : f32
+        %di_raw = index.add %d_row, %ik : index
+        %di = index.assume %di_raw [range(%di_raw, 0, 2147483646)] : index
+        %d_ok = index.cmp ult, %di, %d_span : index
+        scf.if %d_ok {
+          %d_view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xf32>
+          view.store %res, %d_view[%di] : f32, view<[%d_span]xf32>
+        }
+      }
+    }
+  }
+  kernel.return
+}
