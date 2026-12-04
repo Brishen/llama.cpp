@@ -639,6 +639,9 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_GET_ROWS: return ggml_hrx_op_get_rows(ctx, node);
         case GGML_OP_DSV4_HC_PRE:  return ggml_hrx_op_dsv4_hc_pre(ctx, node);
         case GGML_OP_DSV4_HC_POST: return ggml_hrx_op_dsv4_hc_post(ctx, node);
+        case GGML_OP_LIGHTNING_INDEXER: return ggml_hrx_op_lightning_indexer(ctx, node);
+        case GGML_OP_TOP_K:        return ggml_hrx_op_top_k(ctx, node);
+        case GGML_OP_TOP_K_MASK:   return ggml_hrx_op_top_k_mask(ctx, node);
         case GGML_OP_SSM_CONV:     return ggml_hrx_op_ssm_conv(ctx, node);
         case GGML_OP_GATED_DELTA_NET: return ggml_hrx_op_gated_delta_net(ctx, node);
         default:               return false;
@@ -1011,6 +1014,9 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_GET_ROWS:  return ggml_hrx_supports_get_rows(ctx, op);
         case GGML_OP_DSV4_HC_PRE:  return ggml_hrx_supports_dsv4_hc_pre(ctx, op);
         case GGML_OP_DSV4_HC_POST: return ggml_hrx_supports_dsv4_hc_post(ctx, op);
+        case GGML_OP_LIGHTNING_INDEXER: return ggml_hrx_supports_lightning_indexer(ctx, op);
+        case GGML_OP_TOP_K:        return ggml_hrx_supports_top_k(ctx, op);
+        case GGML_OP_TOP_K_MASK:   return ggml_hrx_supports_top_k_mask(ctx, op);
         case GGML_OP_SSM_CONV:     return ggml_hrx_supports_ssm_conv(ctx, op);
         case GGML_OP_GATED_DELTA_NET: return ggml_hrx_supports_gated_delta_net(ctx, op);
         default:                return false;

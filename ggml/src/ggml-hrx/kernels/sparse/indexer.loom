@@ -1,0 +1,446 @@
+// Ops of the sparse attention indexer: LIGHTNING_INDEXER, TOP_K and TOP_K_MASK. Strides and spans are in elements.
+
+// TOP_K_MASK: 1: the mask and dst are f16, 0: f32.
+config.decl @ggml.tkm.f16 : %value: index where [range(%value, 0, 1)]
+
+// TOP_K_MASK: 1: score is given (a pick is live when its score is above -inf).
+config.decl @ggml.tkm.score : %value: index where [range(%value, 0, 1)]
+
+// TOP_K_MASK: 1: blocks is given (the cells of each pick).
+config.decl @ggml.tkm.blocks : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+func.def inline @ggml_hrx_ix_at(%i1: index, %i2: index, %i3: index, %s1: index, %s2: index, %s3: index) -> (index) {
+  %o1 = index.mul %i1, %s1 : index
+  %o2 = index.mul %i2, %s2 : index
+  %o3 = index.mul %i3, %s3 : index
+  %o12 = index.add %o1, %o2 : index
+  %o = index.add %o12, %o3 : index
+  func.return %o : index
+}
+
+func.def inline @ggml_hrx_ix_f32(%buf: buffer, %span: index, %i_raw: index, %fill: f32) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %span : index
+  %v = scf.if %ok -> (f32) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = view.load %view[%i] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    scf.yield %fill : f32
+  }
+  func.return %v : f32
+}
+
+func.def inline @ggml_hrx_ix_f16(%buf: buffer, %span: index, %i_raw: index, %fill: f32) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %span : index
+  %v = scf.if %ok -> (f32) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf16>
+    %h = view.load %view[%i] : view<[%span]xf16> -> f16
+    %x = scalar.extf %h : f16 to f32
+    scf.yield %x : f32
+  } else {
+    scf.yield %fill : f32
+  }
+  func.return %v : f32
+}
+
+// The value at i, or -1 if i is not in the buffer.
+func.def inline @ggml_hrx_ix_i32(%buf: buffer, %span: index, %i_raw: index) -> (i32) {
+  %b0 = index.constant 0 : offset
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %span : index
+  %v = scf.if %ok -> (i32) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xi32>
+    %x = view.load %view[%i] : view<[%span]xi32> -> i32
+    scf.yield %x : i32
+  } else {
+    %m1 = scalar.constant -1 : i32
+    scf.yield %m1 : i32
+  }
+  func.return %v : i32
+}
+
+// LIGHTNING_INDEXER: q [n_embd, n_head, n_tokens, n_stream] f32, k [n_embd, 1, n_kv, n_stream] f32,
+// w [n_head, n_tokens, 1, n_stream] f32, mask [n_kv, n_tokens, 1, m3] f16, dst [n_kv, n_tokens, 1, n_stream] f32.
+// dst[ik, t, s] = sum over h of max(dot(q[:, h, t, s], k[:, ik, s]), 0) * w[h, t, s] + mask[ik, t, s % m3].
+// One work item computes one value. n_embd is a multiple of 4. dst holds its values in order.
+kernel.def target(@ggml_wave64) export("ggml_lightning_indexer_f32") @ggml_lightning_indexer_f32(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %n_embd_in: index, %n_head_in: index, %n_tokens_in: index, %n_kv_in: index,
+         %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index,
+         %k2_in: index, %k3_in: index, %k_span_in: index,
+         %w0_in: index, %w1_in: index, %w3_in: index, %w_span_in: index,
+         %m1_in: index, %m3_in: index, %m_ne3_in: index, %m_span_in: index,
+         %q: buffer, %k: buffer, %w: buffer, %mask: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483646)] : index
+  %n_embd = index.assume %n_embd_in [range(%n_embd_in, 4, 2147483644), multiple_of(%n_embd_in, 4)] : index
+  %n_head = index.assume %n_head_in [range(%n_head_in, 1, 65535)] : index
+  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 2147483646)] : index
+  %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483646)] : index
+  %q1 = index.assume %q1_in [range(%q1_in, 0, 2147483646)] : index
+  %q2 = index.assume %q2_in [range(%q2_in, 0, 2147483646)] : index
+  %q3 = index.assume %q3_in [range(%q3_in, 0, 2147483646)] : index
+  %q_span = index.assume %q_span_in [range(%q_span_in, 4, 2147483644)] : index
+  %k2 = index.assume %k2_in [range(%k2_in, 0, 2147483646)] : index
+  %k3 = index.assume %k3_in [range(%k3_in, 0, 2147483646)] : index
+  %k_span = index.assume %k_span_in [range(%k_span_in, 4, 2147483644)] : index
+  %w0 = index.assume %w0_in [range(%w0_in, 0, 2147483646)] : index
+  %w1 = index.assume %w1_in [range(%w1_in, 0, 2147483646)] : index
+  %w3 = index.assume %w3_in [range(%w3_in, 0, 2147483646)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483646)] : index
+  %m1 = index.assume %m1_in [range(%m1_in, 0, 2147483646)] : index
+  %m3 = index.assume %m3_in [range(%m3_in, 0, 2147483646)] : index
+  %m_ne3 = index.assume %m_ne3_in [range(%m_ne3_in, 1, 2147483646)] : index
+  %m_span = index.assume %m_span_in [range(%m_span_in, 1, 2147483646)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i_raw = index.add %base, %item : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %q_view = buffer.view %q[%b0] : buffer -> view<[%q_span]xf32>
+  %k_view = buffer.view %k[%b0] : buffer -> view<[%k_span]xf32>
+  %d_view = buffer.view %dst[%b0] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %ik = index.rem %i, %n_kv : index
+    %r = index.div %i, %n_kv : index
+    %t = index.rem %r, %n_tokens : index
+    %s = index.div %r, %n_tokens : index
+    %chunks = index.div %n_embd, %c4 : index
+    %kb = func.call @ggml_hrx_ix_at(%c0, %ik, %s, %c0, %k2, %k3) : (index, index, index, index, index, index) -> (index)
+    %sm = index.rem %s, %m_ne3 : index
+    %mi0 = func.call @ggml_hrx_ix_at(%t, %c0, %sm, %m1, %c0, %m3) : (index, index, index, index, index, index) -> (index)
+    %mi = index.add %mi0, %ik : index
+    %score = scf.for %h = [%c0 to %n_head step %c1](%acc = %zero : f32) -> (f32) {
+      %qb = func.call @ggml_hrx_ix_at(%h, %t, %s, %q1, %q2, %q3) : (index, index, index, index, index, index) -> (index)
+      %wi = func.call @ggml_hrx_ix_at(%h, %t, %s, %w0, %w1, %w3) : (index, index, index, index, index, index) -> (index)
+      %dot4 = scf.for %c = [%c0 to %chunks step %c1](%a4 = %zero4 : vector<4xf32>) -> (vector<4xf32>) {
+        %c4c = index.mul %c, %c4 : index
+        %qi_raw = index.add %qb, %c4c : index
+        %ki_raw = index.add %kb, %c4c : index
+        %qi = index.assume %qi_raw [range(%qi_raw, 0, 2147483640)] : index
+        %ki = index.assume %ki_raw [range(%ki_raw, 0, 2147483640)] : index
+        %q_last = index.add %qi, %c3 : index
+        %k_last = index.add %ki, %c3 : index
+        %q_ok = index.cmp ult, %q_last, %q_span : index
+        %k_ok = index.cmp ult, %k_last, %k_span : index
+        %ok = scalar.andi %q_ok, %k_ok : i1
+        %next = scf.if %ok -> (vector<4xf32>) {
+          %qv = vector.load %q_view[%qi] : view<[%q_span]xf32> -> vector<4xf32>
+          %kv = vector.load %k_view[%ki] : view<[%k_span]xf32> -> vector<4xf32>
+          %a = vector.fmaf %qv, %kv, %a4 : vector<4xf32>
+          scf.yield %a : vector<4xf32>
+        } else {
+          scf.yield %a4 : vector<4xf32>
+        }
+        scf.yield %next : vector<4xf32>
+      }
+      %qk = vector.reduce<addf> %dot4, %zero : vector<4xf32>, f32
+      %relu = scalar.maxnumf %qk, %zero : f32
+      %wv = func.call @ggml_hrx_ix_f32(%w, %w_span, %wi, %zero) : (buffer, index, index, f32) -> (f32)
+      %rw = scalar.mulf %relu, %wv : f32
+      %acc1 = scalar.addf %acc, %rw : f32
+      scf.yield %acc1 : f32
+    }
+    %mv = func.call @ggml_hrx_ix_f16(%mask, %m_span, %mi, %zero) : (buffer, index, index, f32) -> (f32)
+    %res = scalar.addf %score, %mv : f32
+    view.store %res, %d_view[%i] : f32, view<[%n]xf32>
+  }
+  kernel.return
+}
+
+// TOP_K: the indices of the k largest values of each row of src (n values, f32), in any order. src and dst hold
+// their rows in order. One work item takes one value: it counts the values of the row that go before it (larger,
+// or equal with a smaller index) and stores its index at that rank if the rank is less than k.
+kernel.def target(@ggml_wave64) export("ggml_top_k_f32") @ggml_top_k_f32(%n_items: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n_items, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_items_in: index, %n_in: index, %k_in: index, %d_span_in: index, %src: buffer, %dst: buffer) {
+  %n_items = index.assume %n_items_in [range(%n_items_in, 1, 2147483646)] : index
+  %n = index.assume %n_in [range(%n_in, 1, 2147483646)] : index
+  %k = index.assume %k_in [range(%k_in, 1, 2147483646)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %b0 = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i_raw = index.add %base, %item : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %i, %n_items : index
+  %s_view = buffer.view %src[%b0] : buffer -> view<[%n_items]xf32>
+  %d_view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xi32>
+  scf.if %in_bounds {
+    %e = index.rem %i, %n : index
+    %row = index.div %i, %n : index
+    %row_base = index.mul %row, %n : index
+    %v = view.load %s_view[%i] : view<[%n_items]xf32> -> f32
+    %v4 = vector.splat %v : vector<4xf32>
+    %e_i = index.cast %e : index to i32
+    %e4 = vector.splat %e_i : vector<4xi32>
+    %one_i = scalar.constant 1 : i32
+    %zero_i = scalar.constant 0 : i32
+    %ones4 = vector.splati 1 : vector<4xi32>
+    %zeros4 = vector.splati 0 : vector<4xi32>
+    %full = index.div %n, %c4 : index
+    %cnt4 = scf.for %c = [%c0 to %full step %c1](%acc = %zeros4 : vector<4xi32>) -> (vector<4xi32>) {
+      %j = index.mul %c, %c4 : index
+      %ji_raw = index.add %row_base, %j : index
+      %ji = index.assume %ji_raw [range(%ji_raw, 0, 2147483640)] : index
+      %last = index.add %ji, %c3 : index
+      %ok = index.cmp ult, %last, %n_items : index
+      %next = scf.if %ok -> (vector<4xi32>) {
+        %x = vector.load %s_view[%ji] : view<[%n_items]xf32> -> vector<4xf32>
+        %j_i = index.cast %j : index to i32
+        %j4 = vector.iota %j_i step %one_i : vector<4xi32>
+        %gt = vector.cmpf ogt, %x, %v4 : vector<4xf32> -> vector<4xi1>
+        %eq = vector.cmpf oeq, %x, %v4 : vector<4xf32> -> vector<4xi1>
+        %lt = vector.cmpi slt, %j4, %e4 : vector<4xi32> -> vector<4xi1>
+        %gt_i = vector.select %gt, %ones4, %zeros4 : vector<4xi32>
+        %eq_i = vector.select %eq, %ones4, %zeros4 : vector<4xi32>
+        %tie_i = vector.select %lt, %eq_i, %zeros4 : vector<4xi32>
+        %a0 = vector.addi %acc, %gt_i : vector<4xi32>
+        %a1 = vector.addi %a0, %tie_i : vector<4xi32>
+        scf.yield %a1 : vector<4xi32>
+      } else {
+        scf.yield %acc : vector<4xi32>
+      }
+      scf.yield %next : vector<4xi32>
+    }
+    %cnt_v = vector.reduce<addi> %cnt4, %zero_i : vector<4xi32>, i32
+    // The last n % 4 values.
+    %tail0 = index.mul %full, %c4 : index
+    %cnt = scf.for %j = [%tail0 to %n step %c1](%acc = %cnt_v : i32) -> (i32) {
+      %ji_raw = index.add %row_base, %j : index
+      %ji = index.assume %ji_raw [range(%ji_raw, 0, 2147483646)] : index
+      %ok = index.cmp ult, %ji, %n_items : index
+      %next = scf.if %ok -> (i32) {
+        %x = view.load %s_view[%ji] : view<[%n_items]xf32> -> f32
+        %gt = scalar.cmpf ogt, %x, %v : f32
+        %eq = scalar.cmpf oeq, %x, %v : f32
+        %lt = index.cmp ult, %j, %e : index
+        %tie = scalar.andi %eq, %lt : i1
+        %before = scalar.ori %gt, %tie : i1
+        %inc = scf.select %before, %one_i, %zero_i : i32
+        %a = scalar.addi %acc, %inc : i32
+        scf.yield %a : i32
+      } else {
+        scf.yield %acc : i32
+      }
+      scf.yield %next : i32
+    }
+    %rank = index.cast %cnt : i32 to index
+    %picked = index.cmp ult, %rank, %k : index
+    scf.if %picked {
+      %d_row = index.mul %row, %k : index
+      %di_raw = index.add %d_row, %rank : index
+      %di = index.assume %di_raw [range(%di_raw, 0, 2147483646)] : index
+      %d_ok = index.cmp ult, %di, %d_span : index
+      scf.if %d_ok {
+        view.store %e_i, %d_view[%di] : i32, view<[%d_span]xi32>
+      }
+    }
+  }
+  kernel.return
+}
+
+// dst[row_base + c] = mask[mask_base + c] if c is a cell of the row.
+func.def inline @ggml_hrx_tkm_keep(%mask: buffer, %m_span: index, %mask_base: index, %dst: buffer, %d_span: index, %row_base: index, %n_kv: index, %cell: i32) {
+  %b0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %zero_i = scalar.constant 0 : i32
+  %neg = scalar.cmpi slt, %cell, %zero_i : i32
+  %safe = scf.select %neg, %zero_i, %cell : i32
+  %c = index.cast %safe : i32 to index
+  %lt = index.cmp ult, %c, %n_kv : index
+  %pos = scalar.cmpi sge, %cell, %zero_i : i32
+  %in = scalar.andi %lt, %pos : i1
+  scf.if %in {
+    %mi_raw = index.add %mask_base, %c : index
+    %di_raw = index.add %row_base, %c : index
+    %mi = index.assume %mi_raw [range(%mi_raw, 0, 2147483646)] : index
+    %di = index.assume %di_raw [range(%di_raw, 0, 2147483646)] : index
+    %m_ok = index.cmp ult, %mi, %m_span : index
+    %d_ok = index.cmp ult, %di, %d_span : index
+    %ok = scalar.andi %m_ok, %d_ok : i1
+    scf.if %ok {
+      %f16_cfg = config.get @ggml.tkm.f16 : index
+      %is_f16 = index.cmp ne, %f16_cfg, %c0 : index
+      scf.if %is_f16 {
+        %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
+        %d_view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xf16>
+        %x = view.load %m_view[%mi] : view<[%m_span]xf16> -> f16
+        view.store %x, %d_view[%di] : f16, view<[%d_span]xf16>
+      } else {
+        %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf32>
+        %d_view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xf32>
+        %x = view.load %m_view[%mi] : view<[%m_span]xf32> -> f32
+        view.store %x, %d_view[%di] : f32, view<[%d_span]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+// TOP_K_MASK, the part after the host has set all of dst to -inf: copies the mask cells of the live picks and the
+// extra cells. mask [n_kv, m1, m2, m3] repeats over the rows of dst [n_kv, ne1, ne2, ne3] (values in order).
+// top_k [n_top, rows] i32, score [n_pick, rows] f32, blocks [n_blk, n_pick] i32, extra [n_extra, rows] i32.
+// One work item takes one pick or one extra cell of one row: per_row = n_top + n_extra items for each row.
+// Two items can keep the same cell: they store the same value.
+kernel.def target(@ggml_wave64) export("ggml_top_k_mask") @ggml_top_k_mask(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %n_top_in: index, %n_extra_in: index, %n_blk_in: index, %n_pick_in: index, %n_kv_in: index,
+         %ne1_in: index, %ne2_in: index,
+         %mne1_in: index, %mne2_in: index, %mne3_in: index, %m1_in: index, %m2_in: index, %m3_in: index, %m_span_in: index,
+         %t0_in: index, %t1_in: index, %t2_in: index, %t3_in: index, %t_span_in: index,
+         %s0_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %s_span_in: index,
+         %bl0_in: index, %bl1_in: index, %bl_span_in: index,
+         %e0_in: index, %e1_in: index, %e2_in: index, %e3_in: index, %e_span_in: index,
+         %d_span_in: index,
+         %mask: buffer, %top_k: buffer, %score: buffer, %blocks: buffer, %extra: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483646)] : index
+  %n_top = index.assume %n_top_in [range(%n_top_in, 0, 2147483646)] : index
+  %n_extra = index.assume %n_extra_in [range(%n_extra_in, 0, 2147483646)] : index
+  %n_blk = index.assume %n_blk_in [range(%n_blk_in, 1, 2147483646)] : index
+  %n_pick = index.assume %n_pick_in [range(%n_pick_in, 1, 2147483646)] : index
+  %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483646)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483646)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483646)] : index
+  %mne1 = index.assume %mne1_in [range(%mne1_in, 1, 2147483646)] : index
+  %mne2 = index.assume %mne2_in [range(%mne2_in, 1, 2147483646)] : index
+  %mne3 = index.assume %mne3_in [range(%mne3_in, 1, 2147483646)] : index
+  %m1 = index.assume %m1_in [range(%m1_in, 0, 2147483646)] : index
+  %m2 = index.assume %m2_in [range(%m2_in, 0, 2147483646)] : index
+  %m3 = index.assume %m3_in [range(%m3_in, 0, 2147483646)] : index
+  %m_span = index.assume %m_span_in [range(%m_span_in, 1, 2147483646)] : index
+  %t0 = index.assume %t0_in [range(%t0_in, 0, 2147483646)] : index
+  %t1 = index.assume %t1_in [range(%t1_in, 0, 2147483646)] : index
+  %t2 = index.assume %t2_in [range(%t2_in, 0, 2147483646)] : index
+  %t3 = index.assume %t3_in [range(%t3_in, 0, 2147483646)] : index
+  %t_span = index.assume %t_span_in [range(%t_span_in, 1, 2147483646)] : index
+  %s0 = index.assume %s0_in [range(%s0_in, 0, 2147483646)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483646)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483646)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483646)] : index
+  %s_span = index.assume %s_span_in [range(%s_span_in, 1, 2147483646)] : index
+  %bl0 = index.assume %bl0_in [range(%bl0_in, 0, 2147483646)] : index
+  %bl1 = index.assume %bl1_in [range(%bl1_in, 0, 2147483646)] : index
+  %bl_span = index.assume %bl_span_in [range(%bl_span_in, 1, 2147483646)] : index
+  %e0 = index.assume %e0_in [range(%e0_in, 0, 2147483646)] : index
+  %e1 = index.assume %e1_in [range(%e1_in, 0, 2147483646)] : index
+  %e2 = index.assume %e2_in [range(%e2_in, 0, 2147483646)] : index
+  %e3 = index.assume %e3_in [range(%e3_in, 0, 2147483646)] : index
+  %e_span = index.assume %e_span_in [range(%e_span_in, 1, 2147483646)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %has_score_cfg = config.get @ggml.tkm.score : index
+  %has_blocks_cfg = config.get @ggml.tkm.blocks : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %has_score = index.cmp ne, %has_score_cfg, %c0 : index
+  %has_blocks = index.cmp ne, %has_blocks_cfg, %c0 : index
+  %zero_i = scalar.constant 0 : i32
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i_raw = index.add %base, %item : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %per_row_raw = index.add %n_top, %n_extra : index
+  %per_row = index.assume %per_row_raw [range(%per_row_raw, 1, 2147483646)] : index
+  scf.if %in_bounds {
+    %j = index.rem %i, %per_row : index
+    %ir = index.div %i, %per_row : index
+    %i1 = index.rem %ir, %ne1 : index
+    %r1 = index.div %ir, %ne1 : index
+    %i2 = index.rem %r1, %ne2 : index
+    %i3 = index.div %r1, %ne2 : index
+    %mi1 = index.rem %i1, %mne1 : index
+    %mi2 = index.rem %i2, %mne2 : index
+    %mi3 = index.rem %i3, %mne3 : index
+    %mask_base = func.call @ggml_hrx_ix_at(%mi1, %mi2, %mi3, %m1, %m2, %m3) : (index, index, index, index, index, index) -> (index)
+    %row_base = index.mul %ir, %n_kv : index
+    %is_pick = index.cmp ult, %j, %n_top : index
+    scf.if %is_pick {
+      %tb = func.call @ggml_hrx_ix_at(%i1, %i2, %i3, %t1, %t2, %t3) : (index, index, index, index, index, index) -> (index)
+      %tj = index.mul %j, %t0 : index
+      %ti = index.add %tb, %tj : index
+      %p_i = func.call @ggml_hrx_ix_i32(%top_k, %t_span, %ti) : (buffer, index, index) -> (i32)
+      %p_neg = scalar.cmpi slt, %p_i, %zero_i : i32
+      %p_safe = scf.select %p_neg, %zero_i, %p_i : i32
+      %p = index.cast %p_safe : i32 to index
+      %p_lt = index.cmp ult, %p, %n_pick : index
+      %p_pos = scalar.cmpi sge, %p_i, %zero_i : i32
+      %p_ok = scalar.andi %p_lt, %p_pos : i1
+      scf.if %p_ok {
+        %live = scf.if %has_score -> (i1) {
+          %sb = func.call @ggml_hrx_ix_at(%i1, %i2, %i3, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+          %sp = index.mul %p, %s0 : index
+          %si = index.add %sb, %sp : index
+          %ninf_bits = scalar.constant -8388608 : i32
+          %ninf = scalar.bitcast %ninf_bits : i32 to f32
+          %sv = func.call @ggml_hrx_ix_f32(%score, %s_span, %si, %ninf) : (buffer, index, index, f32) -> (f32)
+          %above = scalar.cmpf ogt, %sv, %ninf : f32
+          scf.yield %above : i1
+        } else {
+          %yes = scalar.constant true : i1
+          scf.yield %yes : i1
+        }
+        scf.if %live {
+          scf.if %has_blocks {
+            %bp = index.mul %p, %bl1 : index
+            scf.for %kb = [%c0 to %n_blk step %c1] {
+              %bk = index.mul %kb, %bl0 : index
+              %bi = index.add %bp, %bk : index
+              %cell = func.call @ggml_hrx_ix_i32(%blocks, %bl_span, %bi) : (buffer, index, index) -> (i32)
+              func.call @ggml_hrx_tkm_keep(%mask, %m_span, %mask_base, %dst, %d_span, %row_base, %n_kv, %cell) : (buffer, index, index, buffer, index, index, index, i32)
+            }
+          } else {
+            func.call @ggml_hrx_tkm_keep(%mask, %m_span, %mask_base, %dst, %d_span, %row_base, %n_kv, %p_i) : (buffer, index, index, buffer, index, index, index, i32)
+          }
+        }
+      }
+    } else {
+      %je = index.sub %j, %n_top : index
+      %eb = func.call @ggml_hrx_ix_at(%i1, %i2, %i3, %e1, %e2, %e3) : (index, index, index, index, index, index) -> (index)
+      %ej = index.mul %je, %e0 : index
+      %ei = index.add %eb, %ej : index
+      %cell = func.call @ggml_hrx_ix_i32(%extra, %e_span, %ei) : (buffer, index, index) -> (i32)
+      func.call @ggml_hrx_tkm_keep(%mask, %m_span, %mask_base, %dst, %d_span, %row_base, %n_kv, %cell) : (buffer, index, index, buffer, index, index, index, i32)
+    }
+  }
+  kernel.return
+}
