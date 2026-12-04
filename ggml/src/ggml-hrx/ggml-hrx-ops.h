@@ -18,6 +18,8 @@ bool ggml_hrx_op_pad(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
 bool ggml_hrx_supports_im2col(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_im2col(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_upscale(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_upscale(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node);

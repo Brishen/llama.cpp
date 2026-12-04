@@ -242,7 +242,7 @@ static int64_t ggml_hrx_row_wg(int64_t ne0, bool vec, int64_t max) {
     return vec ? std::min<int64_t>(GGML_PAD(ne0 / 4, 64), max) : max;
 }
 
-// RMS_NORM, optionally fused with the MUL that follows it, and L2_NORM
+// RMS_NORM and NORM, optionally fused with the MUL that follows them, and L2_NORM
 
 static bool ggml_hrx_rows_contiguous(const ggml_tensor * t) {
     return t->nb[0] == sizeof(float);
@@ -294,7 +294,7 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     }
     const bool vec = node->ne[0] % 4 == 0;
     desc.config = { { "ggml.norm.fuse_mul", mul != nullptr ? "1" : "0" },
-                    { "ggml.norm.l2", node->op == GGML_OP_L2_NORM ? "1" : "0" },
+                    { "ggml.norm.l2", node->op == GGML_OP_L2_NORM ? "1" : node->op == GGML_OP_NORM ? "2" : "0" },
                     { "ggml.norm.vec", vec ? "1" : "0" },
                     { "ggml.norm.x16", x16 ? "1" : "0" },
                     { "ggml.norm.wg_size", std::to_string(ggml_hrx_row_wg(node->ne[0], vec, wide ? 1024 : 256)) } };
@@ -389,13 +389,14 @@ bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_
 
 // ROPE without YaRN
 
-// 0: one position for each token, 1: MROPE, 2: IMROPE. -1: not supported.
+// 0: one position for each token, 1: MROPE, 2: IMROPE, 3: VISION. -1: not supported.
 static int ggml_hrx_rope_multi(int mode) {
     switch (mode) {
         case GGML_ROPE_TYPE_NORMAL:
         case GGML_ROPE_TYPE_NEOX:   return 0;
         case GGML_ROPE_TYPE_MROPE:  return 1;
         case GGML_ROPE_TYPE_IMROPE: return 2;
+        case GGML_ROPE_TYPE_VISION: return 3;
         default:                    return -1;
     }
 }
@@ -424,6 +425,9 @@ bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tens
         return ff == nullptr || ff->type == GGML_TYPE_F32 ? ggml_hrx_supports_cpy(dev, op) : false;
     }
     if (ext_factor != 0.0f || n_dims < 0 || n_dims % 2 != 0 || n_dims > a->ne[0] || a->ne[0] % 2 != 0) {
+        return false;
+    }
+    if (mode == GGML_ROPE_TYPE_VISION && 2 * n_dims != a->ne[0]) {
         return false;
     }
     // The kernels rotate the first n_dims values. An offset (ggml_rope_set_offset) is not supported.
@@ -457,7 +461,8 @@ bool ggml_hrx_can_rope_norm(const ggml_hrx_device_context * dev, const ggml_tens
                             const ggml_tensor * rope) {
     const ggml_tensor * a = norm->src[0];
     const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
-    if (rope->src[0] != mul || !ggml_hrx_supports_rope(dev, rope) || ggml_get_op_params_i32(rope, 1) <= 0) {
+    if (rope->src[0] != mul || !ggml_hrx_supports_rope(dev, rope) || ggml_get_op_params_i32(rope, 1) <= 0 ||
+        ggml_get_op_params_i32(rope, 2) == GGML_ROPE_TYPE_VISION) {
         return false;
     }
     if (ggml_hrx_mem_overlap_part(rope, a) || ggml_hrx_mem_overlap(rope, w) || ggml_hrx_mem_overlap(rope, rope->src[1])) {
@@ -525,9 +530,13 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
     int64_t as[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
     ggml_hrx_ew_strides(a, as);
     ggml_hrx_ew_strides(node, ds);
-    const int   n_dims      = ggml_get_op_params_i32(node, 1);
     const int   mode        = ggml_get_op_params_i32(node, 2);
+    const bool  vision      = mode == GGML_ROPE_TYPE_VISION;
+    // VISION rotates the pairs (j, j + ne0 / 2) with n_dims = ne0 / 2 in the exponent: the kernels take it as
+    // n_dims = ne0 with 2 * log(freq_base).
+    const int   n_dims      = vision ? (int) node->ne[0] : ggml_get_op_params_i32(node, 1);
     const float freq_base   = ggml_get_op_params_f32(node, 5);
+    const float log_base    = (float) ((vision ? 2.0 : 1.0) * std::log((double) freq_base));
     const float freq_scale  = ggml_get_op_params_f32(node, 6);
     const float attn_factor = ggml_get_op_params_f32(node, 8);
 
@@ -550,7 +559,7 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
             {
                 n / 4, node->ne[0] / 8, node->ne[1], node->ne[2], ggml_nelements(node),
                 pos->ne[0], ff != nullptr ? ff->ne[0] : 1, sect[0], sect[1], sect[2], sect[3],
-                ggml_hrx_f32_bits((float) std::log((double) freq_base)), ggml_hrx_f32_bits(freq_scale), ggml_hrx_f32_bits(attn_factor),
+                ggml_hrx_f32_bits(log_base), ggml_hrx_f32_bits(freq_scale), ggml_hrx_f32_bits(attn_factor),
             },
             { a, pos, ff != nullptr ? ff : a, node });
     }
@@ -560,7 +569,7 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
             as[0], as[1], as[2], as[3], ggml_hrx_ew_span(a),
             ds[0], ds[1], ds[2], ds[3], ggml_hrx_ew_span(node),
             pos->ne[0], ff != nullptr ? ff->ne[0] : 1, sect[0], sect[1], sect[2], sect[3],
-            ggml_hrx_f32_bits((float) std::log((double) freq_base)), ggml_hrx_f32_bits(freq_scale), ggml_hrx_f32_bits(attn_factor),
+            ggml_hrx_f32_bits(log_base), ggml_hrx_f32_bits(freq_scale), ggml_hrx_f32_bits(attn_factor),
         },
         { a, pos, ff != nullptr ? ff : a, node });
 }

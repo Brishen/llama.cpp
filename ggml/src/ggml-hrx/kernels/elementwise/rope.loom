@@ -1,6 +1,8 @@
 // f32 RoPE without YaRN (ext_factor is 0). One work item rotates one pair. Strides are in elements.
 // theta = pos * freq_scale * freq_base^(-2j / n_dims) / freq_factor[j]. Values past n_dims are copied.
-// With sections (MROPE, IMROPE) the pairs are as in neox mode and the section of pair j gives pos.
+// With sections (MROPE, IMROPE, VISION) the pairs are as in neox mode and the section of pair j gives pos.
+// VISION rotates all pairs (j, j + ne0 / 2) with theta = pos * freq_base^(-2f / (ne0 / 2)), f = the index of j in
+// its section: the host passes n_dims = ne0 and 2 * log(freq_base).
 // The AMDGPU math policy has no exact f32 pow. The host passes log(freq_base) and the kernel uses exp.
 
 // 0: normal (pairs 2j, 2j + 1), 1: neox (pairs j, j + n_dims / 2).
@@ -8,8 +10,8 @@ config.decl @ggml.rope.neox : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.rope.freq_factors : %value: index where [range(%value, 0, 1)]
 
-// 0: one position for each token, 1: MROPE, 2: IMROPE (4 positions for each token, see motifs/rope.loom).
-config.decl @ggml.rope.multi : %value: index where [range(%value, 0, 2)]
+// 0: one position for each token, 1: MROPE, 2: IMROPE, 3: VISION (4 positions for each token, see motifs/rope.loom).
+config.decl @ggml.rope.multi : %value: index where [range(%value, 0, 3)]
 
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
@@ -29,6 +31,8 @@ func.decl @ggml_hrx_sincos(%x: f32) -> (f32, f32)
 
 // motifs/rope.loom
 func.decl @ggml_hrx_rope_pos(%pos: buffer, %pos_span: index, %i2: index, %ne2: index, %j: index, %multi: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (f32)
+
+func.decl @ggml_hrx_rope_fidx(%j: index, %multi: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (index)
 
 func.decl @ggml_hrx_rope_pos4(%pos: buffer, %pos_span: index, %i2: index, %ne2: index, %j: index, %multi: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (vector<4xf32>)
 
@@ -153,7 +157,8 @@ kernel.def target(@ggml_wave64) export("ggml_rope_f32") @ggml_rope_f32(%n: index
               %log_base = func.call @ggml_hrx_rope_bits_f32(%log_base_bits) : (index) -> (f32)
               %freq_scale = func.call @ggml_hrx_rope_bits_f32(%fscale_bits) : (index) -> (f32)
               %mscale = func.call @ggml_hrx_rope_bits_f32(%mscale_bits) : (index) -> (f32)
-              %j_i = index.cast %j : index to i32
+              %fj = func.call @ggml_hrx_rope_fidx(%j, %multi, %s0, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+              %j_i = index.cast %fj : index to i32
               %j_f = scalar.sitofp %j_i : i32 to f32
               %nd_i = index.cast %n_dims : index to i32
               %nd_f = scalar.sitofp %nd_i : i32 to f32
@@ -306,9 +311,30 @@ kernel.def target(@ggml_wave32) export("ggml_rope_f32_vec") @ggml_rope_f32_vec(%
         %freq_scale4 = vector.splat %freq_scale : vector<4xf32>
         %mscale4 = vector.splat %mscale : vector<4xf32>
         %one_i = scalar.constant 1 : i32
-        %j_i = index.cast %j : index to i32
-        %j4_i = vector.iota %j_i step %one_i : vector<4xi32>
-        %j_f = vector.sitofp %j4_i : vector<4xi32> to vector<4xf32>
+        %cv1 = index.constant 1 : index
+        %cv2 = index.constant 2 : index
+        %is_vis = index.cmp eq, %multi, %c3 : index
+        %j_f = scf.if %is_vis -> (vector<4xf32>) {
+          %jv1 = index.add %j, %cv1 : index
+          %jv2 = index.add %j, %cv2 : index
+          %jv3 = index.add %j, %c3 : index
+          %f0 = func.call @ggml_hrx_rope_fidx(%j, %multi, %s0, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+          %f1 = func.call @ggml_hrx_rope_fidx(%jv1, %multi, %s0, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+          %f2 = func.call @ggml_hrx_rope_fidx(%jv2, %multi, %s0, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+          %f3 = func.call @ggml_hrx_rope_fidx(%jv3, %multi, %s0, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+          %g0 = index.cast %f0 : index to i32
+          %g1 = index.cast %f1 : index to i32
+          %g2 = index.cast %f2 : index to i32
+          %g3 = index.cast %f3 : index to i32
+          %g4 = vector.from_elements %g0, %g1, %g2, %g3 : vector<4xi32>
+          %gf = vector.sitofp %g4 : vector<4xi32> to vector<4xf32>
+          scf.yield %gf : vector<4xf32>
+        } else {
+          %j_i = index.cast %j : index to i32
+          %j4_i = vector.iota %j_i step %one_i : vector<4xi32>
+          %jf = vector.sitofp %j4_i : vector<4xi32> to vector<4xf32>
+          scf.yield %jf : vector<4xf32>
+        }
         %e_num = vector.mulf %minus_2_4, %j_f : vector<4xf32>
         %expo = vector.divf %e_num, %nd4 : vector<4xf32>
         %pw_arg = vector.mulf %expo, %log_base4 : vector<4xf32>

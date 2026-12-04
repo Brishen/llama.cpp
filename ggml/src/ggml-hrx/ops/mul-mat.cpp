@@ -422,8 +422,10 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     // product (matmul/mul_mat_dot2.loom, f16 and bf16) or matmul/mul_mat_f32.loom.
     // f16 weights, 4096 x 4096, mul_mat_f32 against mul_mat_dot2: 1 column 91 -> 54 us, 4 columns 105 -> 78 us,
     // 8 columns 685 -> 106 us. 8192 x 8192 (not cached): 1 column 572 -> 564 us, 8 columns 2634 -> 601 us.
+    // The matrix-op kernels load float weights 8 at a time and give zeros past K, so K is a multiple of 8
+    // (Qwen4 vision tower ffn_down, bf16, K = 4304, 8464 columns: 39 ms with mul_mat_dot2, 3.6 ms with these).
     const bool float_w = ggml_hrx_mul_mat_float_weights(w->type);
-    if (float_w && !(x->ne[1] > std::max<int64_t>(8, mv.max_cols) && w->ne[0] % 32 == 0 &&
+    if (float_w && !(x->ne[1] > std::max<int64_t>(8, mv.max_cols) && w->ne[0] % 8 == 0 &&
                      ggml_hrx_mul_mat_wmma_arch(ctx->device) && ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
                      ggml_hrx_mul_mat_use_wmma(node, xs) && ggml_hrx_mul_mat_weight_strides(w, ws))) {
         if (ggml_hrx_mul_mat_use_dot2(node, xs)) {
