@@ -5,7 +5,9 @@
 #include <cstring>
 #include <string>
 
-// Ops of the sparse attention indexer: kernels/sparse/indexer.loom.
+// Ops of the sparse attention indexer: kernels/sparse/.
+
+#define GGML_HRX_TOP_K_MAX_ROW 65536
 
 static int64_t ggml_hrx_sp_span(const ggml_tensor * t) {
     return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
@@ -70,20 +72,23 @@ bool ggml_hrx_op_lightning_indexer(ggml_backend_hrx_context * ctx, const ggml_te
         { q, k, w, m, node });
 }
 
-// The kernel compares each value with all values of its row. The limit keeps rows of the size of a vocabulary
-// (sampling on the backend) on the CPU.
+// One workgroup takes one row (sparse/top_k.loom). The limit keeps rows of the size of a vocabulary (sampling on the
+// backend) on the CPU.
 bool ggml_hrx_supports_top_k(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
     const ggml_tensor * a = op->src[0];
     return a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 && ggml_is_contiguous(a) && ggml_is_contiguous(op) &&
-           a->ne[0] <= 16384 && ggml_nelements(a) < INT_MAX && !ggml_is_empty(op) && !ggml_is_empty(a);
+           a->ne[0] <= GGML_HRX_TOP_K_MAX_ROW && op->ne[0] <= a->ne[0] && ggml_nelements(a) < INT_MAX &&
+           ggml_nrows(a) < INT_MAX && !ggml_is_empty(op) && !ggml_is_empty(a);
 }
 
 bool ggml_hrx_op_top_k(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     const ggml_tensor * a = node->src[0];
-    const int64_t       n = ggml_nelements(a);
-    return ggml_hrx_dispatch(ctx, ggml_hrx_sp_kernel(ctx, "ggml_top_k_f32"), { n },
-        { n, a->ne[0], node->ne[0], ggml_nelements(node) }, { a, node });
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "sparse/top_k.loom";
+    desc.symbol = "ggml_top_k_f32";
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ggml_nrows(a) },
+        { a->ne[0], node->ne[0], ggml_nelements(a), ggml_nelements(node) }, { a, node });
 }
 
 bool ggml_hrx_supports_top_k_mask(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
