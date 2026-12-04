@@ -123,10 +123,12 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     // The kernel only moves 32-bit words, so I32 rows (gemma-4 E2B: the positions of the shared-KV layers) work too.
     const bool f32 = a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
     const bool i32 = a->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32;
-    // f16 rows give f32 values (an f16 cache of the sparse attention indexer).
+    // f16 and Q8_0 rows give f32 values (the cache of the sparse attention indexer has the type of the KV cache).
     const bool f16 = a->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32;
-    return (f32 || i32 || f16) && ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 &&
-           op->nb[0] == sizeof(float) && ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(ids, s) &&
+    const bool q8  = a->type == GGML_TYPE_Q8_0 && op->type == GGML_TYPE_F32 && a->ne[0] % 32 == 0 &&
+                     a->view_offs % 2 == 0 && ggml_nbytes(a) < INT_MAX;
+    return (f32 || i32 || f16 || q8) && ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 &&
+           op->nb[0] == sizeof(float) && (q8 || ggml_hrx_rows_strides(a, s)) && ggml_hrx_rows_strides(ids, s) &&
            ggml_hrx_rows_strides(op, s) && ids->ne[0] * ((a->ne[0] + 4095) / 4096) < INT_MAX && ids->ne[1] <= max_yz && ids->ne[2] <= max_yz &&
            !ggml_is_empty(op) && !ggml_is_empty(a);
 }
@@ -135,21 +137,29 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     const ggml_tensor * a   = node->src[0];
     const ggml_tensor * ids = node->src[1];
     int64_t             as[GGML_MAX_DIMS], rs[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
-    ggml_hrx_rows_strides(a, as);
+    const bool q8 = a->type == GGML_TYPE_Q8_0;
+    if (q8) {
+        // Q8_0 rows: strides in bytes.
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            as[i] = (int64_t) a->nb[i];
+        }
+    } else {
+        ggml_hrx_rows_strides(a, as);
+    }
     ggml_hrx_rows_strides(ids, rs);
     ggml_hrx_rows_strides(node, ds);
     ggml_hrx_kernel_desc desc;
     desc.file   = "moe/rows.loom";
     desc.symbol = "ggml_get_rows_f32";
     desc.libs   = { "motifs/math.loom" };
-    desc.config = { { "ggml.get_rows.src_type", a->type == GGML_TYPE_F16 ? "1" : "0" } };
+    desc.config = { { "ggml.get_rows.src_type", q8 ? "2" : a->type == GGML_TYPE_F16 ? "1" : "0" } };
     // A workgroup takes at most 4096 values of a row. A long row (a recurrent state, 524288 values) is many
     // workgroups (as one workgroup: 735 us in a 512-token batch of Qwen4).
     const int64_t seg_len = std::min<int64_t>(GGML_PAD(a->ne[0], 256), 4096);
     const int64_t segs    = (a->ne[0] + seg_len - 1) / seg_len;
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ids->ne[0] * segs, ids->ne[1], ids->ne[2] },
         {
-            a->ne[0], as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a),
+            a->ne[0], as[0], as[1], as[2], as[3], q8 ? (int64_t) ggml_nbytes(a) : ggml_hrx_rows_span(a),
             rs[0], rs[1], rs[2], ggml_hrx_rows_span(ids),
             ds[1], ds[2], ds[3], ggml_hrx_rows_span(node), a->ne[1], segs, seg_len,
         },
