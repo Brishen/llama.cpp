@@ -278,12 +278,14 @@ kernel.def target(@ggml_wave32) export("ggml_argsort_f32") @ggml_argsort_f32(%ne
 }
 
 // dst[j, i10, i11, i12] = src[j, ids[i10, i11, i12], i11, i12] (f32). Workgroup x, y, z = i10, i11, i12.
-kernel.def target(@ggml_wave32) export("ggml_get_rows_f32") @ggml_get_rows_f32(%n_ids0: index, %n_ids1: index, %n_ids2: index) {
+kernel.def target(@ggml_wave32) export("ggml_get_rows_f32") @ggml_get_rows_f32(%n_wg0: index, %n_ids1: index, %n_ids2: index) {
   %one = index.constant 1 : index
   %wg = index.constant 256 : index
-  kernel.launch.config workgroups(%n_ids0, %n_ids1, %n_ids2) workgroup_size(%wg, %one, %one) : index
-} launch(%ne0_in: index, %a0_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %r0_in: index, %r1_in: index, %r2_in: index, %r_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %n_rows_in: index, %src: buffer, %ids: buffer, %dst: buffer) {
+  kernel.launch.config workgroups(%n_wg0, %n_ids1, %n_ids2) workgroup_size(%wg, %one, %one) : index
+} launch(%ne0_in: index, %a0_in: index, %a1_in: index, %a2_in: index, %a3_in: index, %a_span_in: index, %r0_in: index, %r1_in: index, %r2_in: index, %r_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %n_rows_in: index, %segs_in: index, %seg_len_in: index, %src: buffer, %ids: buffer, %dst: buffer) {
   %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %segs = index.assume %segs_in [range(%segs_in, 1, 2147483647)] : index
+  %seg_len = index.assume %seg_len_in [range(%seg_len_in, 256, 2147483392), multiple_of(%seg_len_in, 256)] : index
   %a0 = index.assume %a0_in [range(%a0_in, 0, 2147483647)] : index
   %a1 = index.assume %a1_in [range(%a1_in, 0, 2147483647)] : index
   %a2 = index.assume %a2_in [range(%a2_in, 0, 2147483647)] : index
@@ -304,7 +306,11 @@ kernel.def target(@ggml_wave32) export("ggml_get_rows_f32") @ggml_get_rows_f32(%
   %zero_i = scalar.constant 0 : i32
   %t0 = kernel.workitem.id<x> : index
   %t = index.assume %t0 [range(%t0, 0, 255)] : index
-  %i10 = kernel.workgroup.id<x> : index
+  // Workgroup x: the row, and for a long row the segment of seg_len values.
+  %gx = kernel.workgroup.id<x> : index
+  %i10 = index.div %gx, %segs : index
+  %seg = index.rem %gx, %segs : index
+  %seg_base = index.mul %seg, %seg_len : index
   %i11 = kernel.workgroup.id<y> : index
   %i12 = kernel.workgroup.id<z> : index
   %src_noalias, %dst_noalias = buffer.assume.noalias %src, %dst : buffer, buffer
@@ -327,16 +333,21 @@ kernel.def target(@ggml_wave32) export("ggml_get_rows_f32") @ggml_get_rows_f32(%
   %src_type = config.get @ggml.get_rows.src_type : index
   %c0_st = index.constant 0 : index
   %src_f16 = index.cmp ne, %src_type, %c0_st : index
-  scf.for %j = [%t to %ne0 step %c256] {
-    %x = scf.if %src_f16 -> (f32) {
-      %xh = func.call @ggml_hrx_rows_load_f16(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
-      scf.yield %xh : f32
-    } else {
-      %xw = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
-      scf.yield %xw : f32
+  scf.for %j0 = [%t to %seg_len step %c256] {
+    %j = index.add %seg_base, %j0 : index
+    %j_in = index.cmp ult, %j, %ne0 : index
+    scf.if %j_in {
+      %x = scf.if %src_f16 -> (f32) {
+        %xh = func.call @ggml_hrx_rows_load_f16(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+        scf.yield %xh : f32
+      } else {
+        %xw = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+        scf.yield %xw : f32
+      }
+      %v = scf.select %row_in, %x, %zero : f32
+      func.call @ggml_hrx_rows_store(%dst_noalias, %d_span, %d_base, %j, %v) : (buffer, index, index, index, f32)
+  
     }
-    %v = scf.select %row_in, %x, %zero : f32
-    func.call @ggml_hrx_rows_store(%dst_noalias, %d_span, %d_base, %j, %v) : (buffer, index, index, index, f32)
   }
   kernel.return
 }

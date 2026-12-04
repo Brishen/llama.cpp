@@ -127,7 +127,7 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     const bool f16 = a->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32;
     return (f32 || i32 || f16) && ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 &&
            op->nb[0] == sizeof(float) && ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(ids, s) &&
-           ggml_hrx_rows_strides(op, s) && ids->ne[0] < INT_MAX && ids->ne[1] <= max_yz && ids->ne[2] <= max_yz &&
+           ggml_hrx_rows_strides(op, s) && ids->ne[0] * ((a->ne[0] + 4095) / 4096) < INT_MAX && ids->ne[1] <= max_yz && ids->ne[2] <= max_yz &&
            !ggml_is_empty(op) && !ggml_is_empty(a);
 }
 
@@ -143,11 +143,15 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     desc.symbol = "ggml_get_rows_f32";
     desc.libs   = { "motifs/math.loom" };
     desc.config = { { "ggml.get_rows.src_type", a->type == GGML_TYPE_F16 ? "1" : "0" } };
-    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ids->ne[0], ids->ne[1], ids->ne[2] },
+    // A workgroup takes at most 4096 values of a row. A long row (a recurrent state, 524288 values) is many
+    // workgroups (as one workgroup: 735 us in a 512-token batch of Qwen4).
+    const int64_t seg_len = std::min<int64_t>(GGML_PAD(a->ne[0], 256), 4096);
+    const int64_t segs    = (a->ne[0] + seg_len - 1) / seg_len;
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ids->ne[0] * segs, ids->ne[1], ids->ne[2] },
         {
             a->ne[0], as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a),
             rs[0], rs[1], rs[2], ggml_hrx_rows_span(ids),
-            ds[1], ds[2], ds[3], ggml_hrx_rows_span(node), a->ne[1],
+            ds[1], ds[2], ds[3], ggml_hrx_rows_span(node), a->ne[1], segs, seg_len,
         },
         { a, ids, node });
 }

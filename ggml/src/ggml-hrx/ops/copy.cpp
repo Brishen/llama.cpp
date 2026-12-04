@@ -2,6 +2,7 @@
 
 #include <climits>
 #include <string>
+#include <utility>
 
 // Must match the dst type codes in copy/cpy_f32.loom and rows/set_rows_f32.loom.
 static int ggml_hrx_cpy_dst_code(ggml_type type) {
@@ -235,19 +236,42 @@ static bool ggml_hrx_box_copy(ggml_backend_hrx_context * ctx, const ggml_tensor 
     if (n == 0) {
         return true;
     }
-    int64_t ss[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    int64_t ss[GGML_MAX_DIMS], ds[GGML_MAX_DIMS], bn[GGML_MAX_DIMS], sn[GGML_MAX_DIMS];
     ggml_hrx_elem_strides(src, ss);
     ggml_hrx_elem_strides(dst, ds);
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        bn[i] = ne[i];
+        sn[i] = src->ne[i];
+    }
+    // The kernel goes through dim 0 first. A transposed source has its short stride on dim 1: with dims 0 and 1
+    // swapped, the work items that follow each other read values that follow each other.
+    // Conv state of Qwen4 + 512 new columns of 8192 channels: 731 us -> 354 us.
+    if (bn[1] > 1 && ss[1] < ss[0]) {
+        std::swap(bn[0], bn[1]);
+        std::swap(sn[0], sn[1]);
+        std::swap(ss[0], ss[1]);
+        std::swap(ds[0], ds[1]);
+    }
 
     ggml_hrx_kernel_desc desc;
     desc.file   = "copy/box.loom";
     desc.symbol = "ggml_box_copy";
-    desc.config = { { "ggml.box.elem", std::to_string(ggml_hrx_box_elem(dst->type)) } };
+    bool repeat = false;
+    int  dims   = 1;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        repeat = repeat || sn[i] != bn[i];
+        if (bn[i] != 1) {
+            dims = i + 1;
+        }
+    }
+    desc.config = { { "ggml.box.elem", std::to_string(ggml_hrx_box_elem(dst->type)) },
+                    { "ggml.box.repeat", repeat ? "1" : "0" },
+                    { "ggml.box.dims", std::to_string(dims) } };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
         {
-            n, ne[0], ne[1], ne[2],
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3], ss[0], ss[1], ss[2], ss[3], ggml_hrx_span(src),
+            n, bn[0], bn[1], bn[2],
+            sn[0], sn[1], sn[2], sn[3], ss[0], ss[1], ss[2], ss[3], ggml_hrx_span(src),
             d_base, ds[0], ds[1], ds[2], ds[3], ggml_hrx_span(dst),
         },
         { src, dst });
