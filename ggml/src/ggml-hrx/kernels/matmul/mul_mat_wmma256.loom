@@ -19,6 +19,11 @@ config.decl @ggml.mul_mat.x_f16 : %value: index where [range(%value, 0, 1)]
 // subgroup computes both products for 16 rows. up has the type, shape and strides of weight.
 config.decl @ggml.mul_mat.geglu : %value: index where [range(%value, 0, 1)]
 
+// 1: the K range is split over the workgroups of dim z (z = batch * segs + segment, seg_len values of K for each
+// segment). Each workgroup stores its partial sums in order at z * part in dst, which is a scratch range, and
+// matmul/ksum.loom adds the segments. A product with few output tiles then has work for the whole device.
+config.decl @ggml.mul_mat.ksplit : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
 
 template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
@@ -64,7 +69,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmm
   %cols_round = index.add %n_cols, %c255 : index
   %col_tiles = index.div %cols_round, %c256 : index
   kernel.launch.config workgroups(%row_tiles, %col_tiles, %n_batch) workgroup_size(%wg_size, %one, %one) : index
-} launch(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s0_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %weight: buffer, %up: buffer, %input: buffer, %dst: buffer) {
+} launch(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s0_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %segs_in: index, %seg_len_in: index, %part_in: index, %weight: buffer, %up: buffer, %input: buffer, %dst: buffer) {
   %k_size = index.assume %k_size_in [range(%k_size_in, 1, 2147483647)] : index
   %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
   %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
@@ -106,7 +111,20 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmm
   %s = index.assume %s0 [range(%s0, 0, 15)] : index
   %row_tile = kernel.workgroup.id<x> : index
   %col_tile = kernel.workgroup.id<y> : index
-  %batch = kernel.workgroup.id<z> : index
+  %gz = kernel.workgroup.id<z> : index
+  %segs = index.assume %segs_in [range(%segs_in, 1, 65535)] : index
+  %seg_len = index.assume %seg_len_in [range(%seg_len_in, 64, 2147483584), multiple_of(%seg_len_in, 64)] : index
+  %part = index.assume %part_in [range(%part_in, 0, 2147483647)] : index
+  %ksplit_cfg = config.get @ggml.mul_mat.ksplit : index
+  %ks_c0 = index.constant 0 : index
+  %ksplit = index.cmp ne, %ksplit_cfg, %ks_c0 : index
+  %batch, %seg = scf.if %ksplit -> (index, index) {
+    %b = index.div %gz, %segs : index
+    %sg = index.rem %gz, %segs : index
+    scf.yield %b, %sg : index, index
+  } else {
+    scf.yield %gz, %ks_c0 : index, index
+  }
   %weight_noalias, %input_noalias, %dst_noalias = buffer.assume.noalias %weight, %input, %dst : buffer, buffer, buffer
   %w_stage = buffer.alloca<workgroup> align(16) %w_stage_bytes : buffer
   %x_stage = buffer.alloca<workgroup> align(16) %x_stage_bytes : buffer
@@ -122,7 +140,14 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmm
   %x_batch = index.add %x2, %x3 : index
   %d2 = index.mul %i12, %d_s2 : index
   %d3 = index.mul %i13, %d_s3 : index
-  %d_batch = index.add %d2, %d3 : index
+  %d_tensor = index.add %d2, %d3 : index
+  %d_part = index.mul %gz, %part : index
+  %d_batch = scf.select %ksplit, %d_part, %d_tensor : index
+  %k_begin = index.mul %seg, %seg_len : index
+  %k_seg_end = index.add %k_begin, %seg_len : index
+  %k_short = index.cmp ult, %k_seg_end, %k_size : index
+  %k_split_end = scf.select %k_short, %k_seg_end, %k_size : index
+  %k_end = scf.select %ksplit, %k_split_end, %k_size : index
   %fused = index.cmp ne, %geglu, %c0 : index
   %tile_rows = scf.select %fused, %c64, %c128 : index
   %tile_row0 = index.mul %row_tile, %tile_rows : index
@@ -186,7 +211,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmm
   %x_view_bf = buffer.view %x_stage[%b0] : buffer -> view<256x72xbf16>
   %zero8 = vector.splatf 0.0 : vector<8xf32>
   %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
-  %a00, %a01, %a10, %a11, %a20, %a21, %a30, %a31 = scf.for %k0 = [%c0 to %k_size step %c64](%i00 = %init : vector<8xf32>, %i01 = %init : vector<8xf32>, %i10 = %init : vector<8xf32>, %i11 = %init : vector<8xf32>, %i20 = %init : vector<8xf32>, %i21 = %init : vector<8xf32>, %i30 = %init : vector<8xf32>, %i31 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+  %a00, %a01, %a10, %a11, %a20, %a21, %a30, %a31 = scf.for %k0 = [%k_begin to %k_end step %c64](%i00 = %init : vector<8xf32>, %i01 = %init : vector<8xf32>, %i10 = %init : vector<8xf32>, %i11 = %init : vector<8xf32>, %i20 = %init : vector<8xf32>, %i21 = %init : vector<8xf32>, %i30 = %init : vector<8xf32>, %i31 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
     %wl, %wh = scf.if %w_from_up -> (vector<8xf16>, vector<8xf16>) {
       %ul, %uh = template.apply<@ggml.weight.wmma16>(%wtype, %up, %w_span, %w_base, %w_valid, %k0, %k_size, %w_part) : (index, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
       scf.yield %ul, %uh : vector<8xf16>, vector<8xf16>
