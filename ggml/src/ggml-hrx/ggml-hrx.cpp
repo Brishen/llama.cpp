@@ -628,6 +628,7 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_SQRT:
         case GGML_OP_UNARY:    return ggml_hrx_op_unary(ctx, node);
         case GGML_OP_GLU:      return ggml_hrx_op_glu(ctx, node);
+        case GGML_OP_L2_NORM:
         case GGML_OP_RMS_NORM: return ggml_hrx_op_rms_norm(ctx, node, nullptr);
         case GGML_OP_ROPE:     return ggml_hrx_op_rope(ctx, node);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_op_flash_attn(ctx, node);
@@ -638,6 +639,8 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_GET_ROWS: return ggml_hrx_op_get_rows(ctx, node);
         case GGML_OP_DSV4_HC_PRE:  return ggml_hrx_op_dsv4_hc_pre(ctx, node);
         case GGML_OP_DSV4_HC_POST: return ggml_hrx_op_dsv4_hc_post(ctx, node);
+        case GGML_OP_SSM_CONV:     return ggml_hrx_op_ssm_conv(ctx, node);
+        case GGML_OP_GATED_DELTA_NET: return ggml_hrx_op_gated_delta_net(ctx, node);
         default:               return false;
     }
 }
@@ -997,6 +1000,7 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_SQRT:
         case GGML_OP_UNARY:     return ggml_hrx_supports_unary(ctx, op);
         case GGML_OP_GLU:       return ggml_hrx_supports_glu(ctx, op);
+        case GGML_OP_L2_NORM:
         case GGML_OP_RMS_NORM:  return ggml_hrx_supports_rms_norm(ctx, op);
         case GGML_OP_ROPE:      return ggml_hrx_supports_rope(ctx, op);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_supports_flash_attn(ctx, op);
@@ -1007,6 +1011,8 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_GET_ROWS:  return ggml_hrx_supports_get_rows(ctx, op);
         case GGML_OP_DSV4_HC_PRE:  return ggml_hrx_supports_dsv4_hc_pre(ctx, op);
         case GGML_OP_DSV4_HC_POST: return ggml_hrx_supports_dsv4_hc_post(ctx, op);
+        case GGML_OP_SSM_CONV:     return ggml_hrx_supports_ssm_conv(ctx, op);
+        case GGML_OP_GATED_DELTA_NET: return ggml_hrx_supports_gated_delta_net(ctx, op);
         default:                return false;
     }
 }

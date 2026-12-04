@@ -242,7 +242,7 @@ static int64_t ggml_hrx_row_wg(int64_t ne0, bool vec, int64_t max) {
     return vec ? std::min<int64_t>(GGML_PAD(ne0 / 4, 64), max) : max;
 }
 
-// RMS_NORM, optionally fused with the MUL that follows it
+// RMS_NORM, optionally fused with the MUL that follows it, and L2_NORM
 
 static bool ggml_hrx_rows_contiguous(const ggml_tensor * t) {
     return t->nb[0] == sizeof(float);
@@ -294,6 +294,7 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     }
     const bool vec = node->ne[0] % 4 == 0;
     desc.config = { { "ggml.norm.fuse_mul", mul != nullptr ? "1" : "0" },
+                    { "ggml.norm.l2", node->op == GGML_OP_L2_NORM ? "1" : "0" },
                     { "ggml.norm.vec", vec ? "1" : "0" },
                     { "ggml.norm.x16", x16 ? "1" : "0" },
                     { "ggml.norm.wg_size", std::to_string(ggml_hrx_row_wg(node->ne[0], vec, wide ? 1024 : 256)) } };

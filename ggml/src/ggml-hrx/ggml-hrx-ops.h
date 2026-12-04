@@ -30,6 +30,12 @@ bool ggml_hrx_op_dsv4_hc_pre(ggml_backend_hrx_context * ctx, const ggml_tensor *
 bool ggml_hrx_supports_dsv4_hc_post(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_dsv4_hc_post(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
+// The recurrent layers (ops/recurrent.cpp).
+bool ggml_hrx_supports_ssm_conv(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_ssm_conv(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_gated_delta_net(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
 bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tensor * op); // GEGLU SWIGLU, two tensors
 bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
