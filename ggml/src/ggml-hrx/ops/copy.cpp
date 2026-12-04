@@ -153,6 +153,65 @@ static bool ggml_hrx_op_set_rows_q8_0(ggml_backend_hrx_context * ctx, const ggml
         { src, ids, node });
 }
 
+// dst types without a kernel that ggml can quantize (the KV cache types BF16, F8_E4M3, Q4_0, Q4_1, Q5_0, Q5_1 and
+// IQ4_NL): the host quantizes the rows with the reference code of ggml. The op waits for the stream.
+static bool ggml_hrx_supports_set_rows_host(const ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const ggml_tensor * ids = op->src[1];
+    return src->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I64 && ggml_is_contiguous(src) && ggml_is_contiguous(ids) &&
+           ggml_get_type_traits(op->type)->from_float_ref != nullptr && op->ne[0] % ggml_blck_size(op->type) == 0 &&
+           op->nb[0] == ggml_type_size(op->type) && op->ne[0] == src->ne[0] && ids->ne[0] == src->ne[1] && ids->ne[3] == 1;
+}
+
+static bool ggml_hrx_op_set_rows_host(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * src = node->src[0];
+    const ggml_tensor * ids = node->src[1];
+    if (ggml_nelements(src) == 0) {
+        return true;
+    }
+    static bool warned = false;
+    if (!warned) {
+        warned = true;
+        GGML_LOG_WARN("%s: SET_ROWS to %s rows runs on the host; f16 and q8_0 have kernels\n", __func__, ggml_type_name(node->type));
+    }
+    std::vector<float>   x(ggml_nelements(src));
+    std::vector<int64_t> idx(ggml_nelements(ids));
+    if (!ggml_hrx_read_tensor(ctx, src, x.data()) || !ggml_hrx_read_tensor(ctx, ids, idx.data()) || !ggml_hrx_read_wait(ctx)) {
+        return false;
+    }
+    const ggml_from_float_t from_float = ggml_get_type_traits(node->type)->from_float_ref;
+    const size_t            row_size   = ggml_row_size(node->type, node->ne[0]);
+    // Rows that follow each other in dst go in one write.
+    std::vector<uint8_t> run;
+    size_t               run_offset = 0;
+    bool                 ok         = true;
+    const auto           flush      = [&]() {
+        if (!run.empty()) {
+            ok = ok && ggml_hrx_write_tensor(ctx, node, run_offset, run.data(), run.size());
+            run.clear();
+        }
+    };
+    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
+            for (int64_t i = 0; i < src->ne[1]; ++i) {
+                const int64_t row = idx[i + ids->ne[0] * ((i2 % ids->ne[1]) + ids->ne[1] * (i3 % ids->ne[2]))];
+                if (row < 0 || row >= node->ne[1]) {
+                    continue;
+                }
+                const size_t offset = (size_t) row * node->nb[1] + (size_t) i2 * node->nb[2] + (size_t) i3 * node->nb[3];
+                if (offset != run_offset + run.size()) {
+                    flush();
+                    run_offset = offset;
+                }
+                run.resize(run.size() + row_size);
+                from_float(&x[(size_t) src->ne[0] * (i + src->ne[1] * (i2 + src->ne[2] * i3))], run.data() + run.size() - row_size, src->ne[0]);
+            }
+        }
+    }
+    flush();
+    return ok;
+}
+
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
     const ggml_tensor * src = op->src[0];
@@ -160,7 +219,10 @@ bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_
     if (op->type == GGML_TYPE_Q8_0) {
         return ggml_hrx_supports_set_rows_q8_0(op);
     }
-    if (src->type != GGML_TYPE_F32 || ggml_hrx_cpy_dst_code(op->type) < 0 || ids->type != GGML_TYPE_I64) {
+    if (ggml_hrx_cpy_dst_code(op->type) < 0) {
+        return ggml_hrx_supports_set_rows_host(op);
+    }
+    if (src->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I64) {
         return false;
     }
     int64_t s[GGML_MAX_DIMS];
@@ -173,6 +235,9 @@ bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     if (node->type == GGML_TYPE_Q8_0) {
         return ggml_hrx_op_set_rows_q8_0(ctx, node);
+    }
+    if (ggml_hrx_cpy_dst_code(node->type) < 0) {
+        return ggml_hrx_op_set_rows_host(ctx, node);
     }
     const ggml_tensor * src = node->src[0];
     const ggml_tensor * ids = node->src[1];

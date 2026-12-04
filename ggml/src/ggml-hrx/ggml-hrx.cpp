@@ -568,6 +568,35 @@ static void ggml_backend_hrx_get_tensor_async(ggml_backend_t backend, const ggml
     }
 }
 
+bool ggml_hrx_read_tensor(ggml_backend_hrx_context * ctx, const ggml_tensor * t, void * data) {
+    hrx_buffer_ref_t ref;
+    return ggml_hrx_tensor_ref(t, &ref) && ggml_hrx_wait_uploads(ctx) &&
+           GGML_HRX_CHECK(hrx_stream_copy_d2h(ctx->stream, ref.buffer, ref.offset, data, ref.length));
+}
+
+bool ggml_hrx_read_wait(ggml_backend_hrx_context * ctx) {
+    if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream))) {
+        return false;
+    }
+    ggml_hrx_stream_finish(ctx);
+    return true;
+}
+
+bool ggml_hrx_write_tensor(ggml_backend_hrx_context * ctx, const ggml_tensor * t, size_t offset, const void * data, size_t size) {
+    hrx_buffer_ref_t ref;
+    if (!ggml_hrx_tensor_ref(t, &ref) || offset > ref.length || size > ref.length - offset) {
+        return false;
+    }
+    // The stream copies the data now. The caller can reuse it.
+    for (size_t i = 0; i < size; i += GGML_HRX_UPDATE_CHUNK) {
+        const size_t n = std::min(GGML_HRX_UPDATE_CHUNK, size - i);
+        if (!GGML_HRX_CHECK(hrx_stream_update_buffer(ctx->stream, (const uint8_t *) data + i, n, ref.buffer, ref.offset + offset + i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void ggml_backend_hrx_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     auto * ctx = (ggml_backend_hrx_context *) backend->context;
     // The host copies of earlier get_tensor_async calls must be done when the event completes.

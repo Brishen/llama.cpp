@@ -132,6 +132,13 @@ bool ggml_hrx_tensor_ref(const ggml_tensor * t, hrx_buffer_ref_t * ref);
 // waits for the stream. Returns nullptr on failure.
 hrx_buffer_t ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size);
 
+// Host access in the middle of a graph, for ops without a kernel. ggml_hrx_read_tensor queues a copy of t to data;
+// the data is there after ggml_hrx_read_wait, which waits for all work of the stream.
+bool ggml_hrx_read_tensor(ggml_backend_hrx_context * ctx, const ggml_tensor * t, void * data);
+bool ggml_hrx_read_wait(ggml_backend_hrx_context * ctx);
+// Queues size bytes for t at a byte offset. The data is copied now.
+bool ggml_hrx_write_tensor(ggml_backend_hrx_context * ctx, const ggml_tensor * t, size_t offset, const void * data, size_t size);
+
 // Whether a and b share memory. A fused dispatch reads the sources of the nodes that it skips. The graph allocator
 // can give their memory to the result, because they are dead when the last node of the group runs.
 inline bool ggml_hrx_mem_overlap(const ggml_tensor * a, const ggml_tensor * b) {
