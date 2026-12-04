@@ -1,0 +1,58 @@
+// The sum of the partial products of a matmul whose K range was split over workgroups (mul_mat_wmma.loom with
+// @ggml.mul_mat.ksplit): dst[i] = sum over s < segs of parts[s * n + i]. f32, values in order, n a multiple of 4.
+// One work item computes 4 values.
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave32
+
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_ksum") @ggml_mul_mat_ksum(%n: index) {
+  %one = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %per_group = index.mul %wg_size, %c4 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %segs_in: index, %p_span_in: index, %parts: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %segs = index.assume %segs_in [range(%segs_in, 1, 4096)] : index
+  %p_span = index.assume %p_span_in [range(%p_span_in, 4, 2147483644)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %zero = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %i_raw = index.mul %lane, %c4 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_bounds = index.cmp ult, %i_last, %n : index
+  %p_view = buffer.view %parts[%zero] : buffer -> view<[%p_span]xf32>
+  %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %zero4 = vector.splatf 0.0 : vector<4xf32>
+    %sum = scf.for %s = [%c0 to %segs step %c1](%acc = %zero4 : vector<4xf32>) -> (vector<4xf32>) {
+      %so = index.mul %s, %n : index
+      %j_raw = index.add %so, %i : index
+      %j = index.assume %j_raw [range(%j_raw, 0, 2147483640)] : index
+      %j_last = index.add %j, %c3 : index
+      %ok = index.cmp ult, %j_last, %p_span : index
+      %next = scf.if %ok -> (vector<4xf32>) {
+        %x = vector.load %p_view[%j] : view<[%p_span]xf32> -> vector<4xf32>
+        %a = vector.addf %acc, %x : vector<4xf32>
+        scf.yield %a : vector<4xf32>
+      } else {
+        scf.yield %acc : vector<4xf32>
+      }
+      scf.yield %next : vector<4xf32>
+    }
+    vector.store %sum, %d_view[%i] : vector<4xf32>, view<[%n]xf32>
+  }
+  kernel.return
+}

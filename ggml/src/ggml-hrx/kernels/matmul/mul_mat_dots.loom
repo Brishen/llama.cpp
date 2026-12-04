@@ -1,0 +1,111 @@
+// MUL_MAT with one weight row of few values for each of many batches (a depthwise conv as a batched product):
+// w [K, 1, b2, b3] f32 or f16, x [K, n_cols, ne12, ne13] f32, dst [1, n_cols, ne12, ne13].
+// dst[col, batch] = sum over k of w[k, batch] * x[k, col, batch]. One work item computes one value; the general
+// kernels have a workgroup for each row and batch. Strides and spans are in elements. Dim 0 of w and x is in order.
+
+// 0: f32 weights, 1: f16.
+config.decl @ggml.mul_mat.dots_w16 : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_mul_mat_dots") @ggml_mul_mat_dots(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %k_size_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index,
+         %w_s2_in: index, %w_s3_in: index, %w_span_in: index,
+         %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index,
+         %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index,
+         %weight: buffer, %input: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483646)] : index
+  %k_size = index.assume %k_size_in [range(%k_size_in, 1, 64)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483646)] : index
+  %ne12 = index.assume %ne12_in [range(%ne12_in, 1, 2147483646)] : index
+  %r2 = index.assume %r2_in [range(%r2_in, 1, 2147483646)] : index
+  %r3 = index.assume %r3_in [range(%r3_in, 1, 2147483646)] : index
+  %w_s2 = index.assume %w_s2_in [range(%w_s2_in, 0, 2147483646)] : index
+  %w_s3 = index.assume %w_s3_in [range(%w_s3_in, 0, 2147483646)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483646)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483646)] : index
+  %x_s2 = index.assume %x_s2_in [range(%x_s2_in, 0, 2147483646)] : index
+  %x_s3 = index.assume %x_s3_in [range(%x_s3_in, 0, 2147483646)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 1, 2147483646)] : index
+  %d_s1 = index.assume %d_s1_in [range(%d_s1_in, 0, 2147483646)] : index
+  %d_s2 = index.assume %d_s2_in [range(%d_s2_in, 0, 2147483646)] : index
+  %d_s3 = index.assume %d_s3_in [range(%d_s3_in, 0, 2147483646)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %w16_cfg = config.get @ggml.mul_mat.dots_w16 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %w16 = index.cmp ne, %w16_cfg, %c0 : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i_raw = index.add %base, %item : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  scf.if %in_bounds {
+    %col = index.rem %i, %n_cols : index
+    %batch = index.div %i, %n_cols : index
+    %i12 = index.rem %batch, %ne12 : index
+    %i13 = index.div %batch, %ne12 : index
+    %i02 = index.div %i12, %r2 : index
+    %i03 = index.div %i13, %r3 : index
+    %w2 = index.mul %i02, %w_s2 : index
+    %w3 = index.mul %i03, %w_s3 : index
+    %w_base = index.add %w2, %w3 : index
+    %x1 = index.mul %col, %x_s1 : index
+    %x2 = index.mul %i12, %x_s2 : index
+    %x3 = index.mul %i13, %x_s3 : index
+    %x12 = index.add %x1, %x2 : index
+    %x_base = index.add %x12, %x3 : index
+    %d1 = index.mul %col, %d_s1 : index
+    %d2 = index.mul %i12, %d_s2 : index
+    %d3 = index.mul %i13, %d_s3 : index
+    %d12 = index.add %d1, %d2 : index
+    %d_raw = index.add %d12, %d3 : index
+    %sum = scf.for %k = [%c0 to %k_size step %c1](%acc = %zero : f32) -> (f32) {
+      %wi_raw = index.add %w_base, %k : index
+      %xi_raw = index.add %x_base, %k : index
+      %wi = index.assume %wi_raw [range(%wi_raw, 0, 2147483646)] : index
+      %xi = index.assume %xi_raw [range(%xi_raw, 0, 2147483646)] : index
+      %w_ok = index.cmp ult, %wi, %w_span : index
+      %x_ok = index.cmp ult, %xi, %x_span : index
+      %ok = scalar.andi %w_ok, %x_ok : i1
+      %next = scf.if %ok -> (f32) {
+        %x_view = buffer.view %input[%b0] : buffer -> view<[%x_span]xf32>
+        %xv = view.load %x_view[%xi] : view<[%x_span]xf32> -> f32
+        %wv = scf.if %w16 -> (f32) {
+          %w_view = buffer.view %weight[%b0] : buffer -> view<[%w_span]xf16>
+          %h = view.load %w_view[%wi] : view<[%w_span]xf16> -> f16
+          %f = scalar.extf %h : f16 to f32
+          scf.yield %f : f32
+        } else {
+          %w_view = buffer.view %weight[%b0] : buffer -> view<[%w_span]xf32>
+          %f = view.load %w_view[%wi] : view<[%w_span]xf32> -> f32
+          scf.yield %f : f32
+        }
+        %a = scalar.fmaf %wv, %xv, %acc : f32
+        scf.yield %a : f32
+      } else {
+        scf.yield %acc : f32
+      }
+      scf.yield %next : f32
+    }
+    %di = index.assume %d_raw [range(%d_raw, 0, 2147483646)] : index
+    %d_ok = index.cmp ult, %di, %d_span : index
+    scf.if %d_ok {
+      %d_view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xf32>
+      view.store %sum, %d_view[%di] : f32, view<[%d_span]xf32>
+    }
+  }
+  kernel.return
+}
