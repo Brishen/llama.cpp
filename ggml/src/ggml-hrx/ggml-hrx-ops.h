@@ -53,6 +53,10 @@ bool ggml_hrx_op_gated_delta_net(ggml_backend_hrx_context * ctx, const ggml_tens
 // The sparse attention indexer (ops/sparse.cpp).
 bool ggml_hrx_supports_lightning_indexer(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_lightning_indexer(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// Rows of a KV cache type without an attention kernel (kernels/rows/kv_rows.loom) as f16 or f32 rows of dst: the
+// rows that ids names, or all rows without ids.
+bool ggml_hrx_kv_rows_fits(const ggml_tensor * src);
+bool ggml_hrx_kv_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * src, const ggml_tensor * ids, const ggml_tensor * dst);
 bool ggml_hrx_supports_top_k(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_top_k(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 bool ggml_hrx_supports_top_k_mask(const ggml_hrx_device_context * dev, const ggml_tensor * op);

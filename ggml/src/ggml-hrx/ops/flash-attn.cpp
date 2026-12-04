@@ -56,6 +56,11 @@ static bool ggml_hrx_fa_kv_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DIM
     return ggml_nbytes(t) / 2 < INT_MAX;
 }
 
+// K or V of a type that only rows/kv_rows.loom reads: the op reads an f16 copy of all rows.
+static bool ggml_hrx_fa_kv_staged(const ggml_tensor * t) {
+    return ggml_hrx_fa_kv_type(t->type) < 0 && ggml_hrx_kv_rows_fits(t) && ggml_nelements(t) < INT_MAX;
+}
+
 // The most cells of a mask row that are not -inf, if the mask is the result of TOP_K_MASK. Else 0.
 static int64_t ggml_hrx_fa_mask_live_max(const ggml_tensor * mask) {
     if (mask == nullptr) {
@@ -83,8 +88,10 @@ bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggm
     if (op->src[4] != nullptr) {
         return false; // sinks
     }
-    if (q->type != GGML_TYPE_F32 || ggml_hrx_fa_kv_type(k->type) < 0 || ggml_hrx_fa_kv_type(v->type) < 0 ||
-        op->type != GGML_TYPE_F32) {
+    const bool k_staged = ggml_hrx_fa_kv_staged(k);
+    const bool v_staged = ggml_hrx_fa_kv_staged(v);
+    if (q->type != GGML_TYPE_F32 || (ggml_hrx_fa_kv_type(k->type) < 0 && !k_staged) ||
+        (ggml_hrx_fa_kv_type(v->type) < 0 && !v_staged) || op->type != GGML_TYPE_F32) {
         return false;
     }
     const int64_t d = q->ne[0];
@@ -108,18 +115,17 @@ bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggm
         return false;
     }
     int64_t s[GGML_MAX_DIMS];
-    if (!ggml_hrx_fa_strides(q, s) || !ggml_hrx_fa_kv_strides(k, s) || !ggml_hrx_fa_kv_strides(v, s) ||
-        !ggml_hrx_fa_strides(op, s) || (mask != nullptr && !ggml_hrx_fa_strides(mask, s))) {
+    if (!ggml_hrx_fa_strides(q, s) || (!k_staged && !ggml_hrx_fa_kv_strides(k, s)) ||
+        (!v_staged && !ggml_hrx_fa_kv_strides(v, s)) || !ggml_hrx_fa_strides(op, s) ||
+        (mask != nullptr && !ggml_hrx_fa_strides(mask, s))) {
         return false;
     }
     const int64_t max_yz = dev->arch->max_workgroups_yz;
     return q->ne[1] < INT_MAX && q->ne[2] <= max_yz && q->ne[3] <= max_yz;
 }
 
-bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * k, const ggml_tensor * v) {
     const ggml_tensor * q    = node->src[0];
-    const ggml_tensor * k    = node->src[1];
-    const ggml_tensor * v    = node->src[2];
     const ggml_tensor * mask = node->src[3];
     if (ggml_is_empty(node)) {
         return true;
@@ -508,4 +514,43 @@ bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, cdesc), { q->ne[1], q->ne[2], q->ne[3] },
         { q->ne[0], n_chunks, q->ne[1], q->ne[2], p_n, os[1], os[2], os[3], ggml_hrx_fa_span(node) },
         { p_ref, o_ref });
+}
+
+// A contiguous f16 tensor with the shape of t, without data.
+static ggml_tensor ggml_hrx_fa_f16_like(const ggml_tensor * t) {
+    ggml_tensor r = *t;
+    r.type  = GGML_TYPE_F16;
+    r.op    = GGML_OP_NONE;
+    r.nb[0] = sizeof(ggml_fp16_t);
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        r.nb[i] = r.nb[i - 1] * (size_t) r.ne[i - 1];
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        r.src[i] = nullptr;
+    }
+    return r;
+}
+
+bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * k        = node->src[1];
+    const ggml_tensor * v        = node->src[2];
+    const bool          k_staged = ggml_hrx_fa_kv_staged(k);
+    const bool          v_staged = ggml_hrx_fa_kv_staged(v);
+    if (ggml_is_empty(node) || (!k_staged && !v_staged)) {
+        return ggml_hrx_fa_run(ctx, node, k, v);
+    }
+    ggml_tensor                k16 = ggml_hrx_fa_f16_like(k);
+    ggml_tensor                v16 = ggml_hrx_fa_f16_like(v);
+    std::vector<ggml_tensor *> staged;
+    if (k_staged) {
+        staged.push_back(&k16);
+    }
+    if (v_staged) {
+        staged.push_back(&v16);
+    }
+    if (!ggml_hrx_stage(ctx, staged) || (k_staged && !ggml_hrx_kv_rows(ctx, k, nullptr, &k16)) ||
+        (v_staged && !ggml_hrx_kv_rows(ctx, v, nullptr, &v16))) {
+        return false;
+    }
+    return ggml_hrx_fa_run(ctx, node, k_staged ? &k16 : k, v_staged ? &v16 : v);
 }

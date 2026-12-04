@@ -93,6 +93,8 @@ struct ggml_backend_hrx_context {
     // Device memory for the intermediate values of one op (ggml_hrx_scratch).
     hrx_buffer_t scratch      = nullptr;
     size_t       scratch_size = 0;
+    // Device memory for copies of op inputs that the op reads as tensors (ggml_hrx_stage).
+    ggml_backend_buffer_t stage = nullptr;
     // The matmul input whose f16 or bf16 copy (matmul/x_f16.loom) is at the start of scratch, and the row stride of the copy.
     // nullptr when scratch has other content. The matmuls with the same input share the copy. A norm kernel can write
     // the copy of its result (ggml_hrx_mul_mat_x16_claim).
@@ -131,6 +133,10 @@ bool ggml_hrx_tensor_ref(const ggml_tensor * t, hrx_buffer_ref_t * ref);
 // buffer: the stream runs the dispatches in order, so an op can reuse it after the ops before it. Growing the buffer
 // waits for the stream. Returns nullptr on failure.
 hrx_buffer_t ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size);
+
+// Puts the data of each tensor (type, shape and strides are set) one after the other in the stage buffer of the
+// context. The content is lost at the next call.
+bool ggml_hrx_stage(ggml_backend_hrx_context * ctx, const std::vector<ggml_tensor *> & tensors);
 
 // Host access in the middle of a graph, for ops without a kernel. ggml_hrx_read_tensor queues a copy of t to data;
 // the data is there after ggml_hrx_read_wait, which waits for all work of the stream.

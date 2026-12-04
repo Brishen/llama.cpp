@@ -127,6 +127,11 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     const bool f16 = a->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32;
     const bool q8  = a->type == GGML_TYPE_Q8_0 && op->type == GGML_TYPE_F32 && a->ne[0] % 32 == 0 &&
                      a->view_offs % 2 == 0 && ggml_nbytes(a) < INT_MAX;
+    // The other KV cache types with a row decoder (rows/kv_rows.loom).
+    if (ggml_hrx_kv_rows_fits(a)) {
+        return op->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 && op->nb[0] == sizeof(float) &&
+               ggml_hrx_rows_strides(ids, s) && ggml_hrx_rows_strides(op, s) && ggml_nelements(op) / 8 < INT_MAX;
+    }
     return (f32 || i32 || f16 || q8) && ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 &&
            op->nb[0] == sizeof(float) && (q8 || ggml_hrx_rows_strides(a, s)) && ggml_hrx_rows_strides(ids, s) &&
            ggml_hrx_rows_strides(op, s) && ids->ne[0] * ((a->ne[0] + 4095) / 4096) < INT_MAX && ids->ne[1] <= max_yz && ids->ne[2] <= max_yz &&
@@ -137,6 +142,9 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     const ggml_tensor * a   = node->src[0];
     const ggml_tensor * ids = node->src[1];
     int64_t             as[GGML_MAX_DIMS], rs[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    if (ggml_hrx_kv_rows_fits(a)) {
+        return ggml_hrx_kv_rows(ctx, a, ids, node);
+    }
     const bool q8 = a->type == GGML_TYPE_Q8_0;
     if (q8) {
         // Q8_0 rows: strides in bytes.

@@ -382,6 +382,35 @@ hrx_buffer_t ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size) {
     return ctx->scratch;
 }
 
+bool ggml_hrx_stage(ggml_backend_hrx_context * ctx, const std::vector<ggml_tensor *> & tensors) {
+    size_t size = 0;
+    for (const ggml_tensor * t : tensors) {
+        size += GGML_PAD(ggml_nbytes(t), GGML_HRX_ALIGNMENT);
+    }
+    if (ctx->stage == nullptr || ggml_backend_buffer_get_size(ctx->stage) < size) {
+        // Dispatches in flight can still use the old buffer.
+        if (ctx->stage != nullptr) {
+            if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream))) {
+                return false;
+            }
+            ggml_backend_buffer_free(ctx->stage);
+        }
+        ctx->stage = ggml_backend_buft_alloc_buffer(&ctx->device->buft, std::max(size, (size_t) 1 << 20));
+        if (ctx->stage == nullptr) {
+            return false;
+        }
+    }
+    size_t offset = 0;
+    for (ggml_tensor * t : tensors) {
+        t->buffer    = ctx->stage;
+        t->view_src  = nullptr;
+        t->view_offs = 0;
+        t->data      = GGML_HRX_BASE + offset;
+        offset += GGML_PAD(ggml_nbytes(t), GGML_HRX_ALIGNMENT);
+    }
+    return true;
+}
+
 bool ggml_hrx_dispatch_refs(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel, const std::vector<int64_t> & workload,
                             const std::vector<int64_t> & scalars, const std::vector<hrx_buffer_ref_t> & refs) {
     if (kernel == nullptr) {
@@ -495,6 +524,9 @@ static void ggml_backend_hrx_free(ggml_backend_t backend) {
     ggml_hrx_readback_release(ctx);
     if (ctx->scratch != nullptr) {
         hrx_buffer_release(ctx->scratch);
+    }
+    if (ctx->stage != nullptr) {
+        ggml_backend_buffer_free(ctx->stage);
     }
     delete ctx;
     delete backend;
