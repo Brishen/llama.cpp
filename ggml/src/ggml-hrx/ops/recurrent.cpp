@@ -41,7 +41,7 @@ bool ggml_hrx_op_ssm_conv(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     ggml_hrx_kernel_desc desc;
     desc.file   = "recurrent/ssm_conv.loom";
     desc.symbol = "ggml_ssm_conv_f32";
-    desc.config = { ggml_hrx_elementwise_wg_config(ctx->device) };
+    desc.config = { { "ggml.ssm_conv.k4", c->ne[0] == 4 ? "1" : "0" }, ggml_hrx_elementwise_wg_config(ctx->device) };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
         { n, c->ne[0], sx->ne[0], node->ne[0], node->ne[1], s[2], ggml_hrx_rec_span(sx), ggml_hrx_rec_span(c) },
         { sx, c, node });
@@ -115,10 +115,13 @@ bool ggml_hrx_op_gated_delta_net(ggml_backend_hrx_context * ctx, const ggml_tens
     ggml_hrx_rec_rows(pgb, pgs);
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = "recurrent/gdn.loom";
-    desc.symbol = "ggml_gated_delta_net_f32";
+    // Rows of 128 values: the kernel with the row in registers, 8 rows for each workgroup. Others: 64 rows in
+    // workgroup memory.
+    const bool reg = S == 128;
+    desc.file   = reg ? "recurrent/gdn_r.loom" : "recurrent/gdn.loom";
+    desc.symbol = reg ? "ggml_gated_delta_net_r_f32" : "ggml_gated_delta_net_f32";
     desc.config = { { "ggml.gdn.replay", replay ? "1" : "0" } };
-    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { (S + 63) / 64, H, v->ne[3] },
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { reg ? S / 8 : (S + 63) / 64, H, v->ne[3] },
         {
             S, H, v->ne[2], v->ne[3], q->ne[1], k->ne[1], ggml_get_op_params_i32(node, 0),
             qs[1], qs[2], qs[3], ggml_hrx_rec_span(q),
