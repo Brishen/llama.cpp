@@ -1,7 +1,10 @@
-// f32 RMS norm over dim 0. One workgroup computes one row. Rows are contiguous. Strides are in elements.
+// f32 RMS norm (or L2 norm) over dim 0. One workgroup computes one row. Rows are contiguous. Strides are in elements.
 // With fuse_mul, the result is multiplied by w. w repeats along dims 1 to 3 (ggml broadcast rules).
 
 config.decl @ggml.norm.fuse_mul : %value: index where [range(%value, 0, 1)]
+
+// 0: RMS norm, x / sqrt(mean(x^2) + eps). 1: L2 norm, x / max(sqrt(sum(x^2)), eps).
+config.decl @ggml.norm.l2 : %value: index where [range(%value, 0, 1)]
 
 // 1: the kernel also writes the result as the f16 input copy of the tile matmuls (see matmul/x_f16.loom): row
 // `row` of x16_stride halves, with zeros after ne0. The tensor has 2 dims.
@@ -139,7 +142,19 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %eps_i = index.cast %eps_bits : index to i32
   %eps = scalar.bitcast %eps_i : i32 to f32
   %me = scalar.addf %mean, %eps : f32
-  %scale = scalar.rsqrtf %me : f32
+  %l2_cfg = config.get @ggml.norm.l2 : index
+  %l2_c0 = index.constant 0 : index
+  %l2 = index.cmp ne, %l2_cfg, %l2_c0 : index
+  %scale = scf.if %l2 -> (f32) {
+    %one_f = scalar.constant 1.0 : f32
+    %len = scalar.sqrtf %sum : f32
+    %den = scalar.maxnumf %len, %eps : f32
+    %v = scalar.divf %one_f, %den : f32
+    scf.yield %v : f32
+  } else {
+    %v = scalar.rsqrtf %me : f32
+    scf.yield %v : f32
+  }
   scf.if %ok {
     // With vec, the 1-value loop below has no steps.
     %k_first = scf.select %vec, %ne0, %t : index

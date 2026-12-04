@@ -1,0 +1,250 @@
+// TOP_K: the indices of the k largest values of each row of src (n values, f32), in any order. src [n, rows] and
+// dst [k, rows] (i32) hold their rows in order. One workgroup of 256 work items takes one row:
+// 1. Each value has a 32-bit key with the order of the values. 32 passes find the key T of the k-th largest value,
+//    one bit in each pass: the bit is set if at least k keys are not less than the prefix with the bit.
+// 2. The values above T and the first values equal to T fill the k places. A work item takes each 256th run of
+//    4 values. The sums of the counts of the work items before it give its first place.
+// A row with n not a multiple of 4 gets values with key 0 at the end. They are not picked, but they count as equal
+// if T is 0 (only a NaN with all bits set has that key).
+
+target.decl @ggml_wave64
+
+// Unsigned order of the keys = order of the values (-0 before +0).
+func.def inline @ggml_hrx_tk_key4(%x: vector<4xf32>) -> (vector<4xi32>) {
+  %bits = vector.bitcast %x : vector<4xf32> to vector<4xi32>
+  %zeros = vector.splati 0 : vector<4xi32>
+  %mag = vector.splati 2147483647 : vector<4xi32>
+  %sign = vector.splati -2147483648 : vector<4xi32>
+  %neg = vector.cmpi slt, %bits, %zeros : vector<4xi32> -> vector<4xi1>
+  %flip = vector.xori %bits, %mag : vector<4xi32>
+  %s = vector.select %neg, %flip, %bits : vector<4xi32>
+  %key = vector.xori %s, %sign : vector<4xi32>
+  func.return %key : vector<4xi32>
+}
+
+// Value e of the row, or the value with key 0 if e is not in the row.
+func.def inline @ggml_hrx_tk_value(%src: buffer, %span: index, %row_base: index, %n: index, %e: index) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %i_raw = index.add %row_base, %e : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %in_row = index.cmp ult, %e, %n : index
+  %in_span = index.cmp ult, %i, %span : index
+  %ok = scalar.andi %in_row, %in_span : i1
+  %v = scf.if %ok -> (f32) {
+    %view = buffer.view %src[%b0] : buffer -> view<[%span]xf32>
+    %x = view.load %view[%i] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    %all = scalar.constant -1 : i32
+    %pad = scalar.bitcast %all : i32 to f32
+    scf.yield %pad : f32
+  }
+  func.return %v : f32
+}
+
+// The keys of the values 4 c .. 4 c + 3 of the row.
+func.def inline @ggml_hrx_tk_keys(%src: buffer, %span: index, %row_base: index, %n: index, %c: index) -> (vector<4xi32>) {
+  %b0 = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %e0 = index.mul %c, %c4 : index
+  %e3 = index.add %e0, %c3 : index
+  %i_raw = index.add %row_base, %e0 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_row = index.cmp ult, %e3, %n : index
+  %in_span = index.cmp ult, %i_last, %span : index
+  %full = scalar.andi %in_row, %in_span : i1
+  %x = scf.if %full -> (vector<4xf32>) {
+    %view = buffer.view %src[%b0] : buffer -> view<[%span]xf32>
+    %v = vector.load %view[%i] : view<[%span]xf32> -> vector<4xf32>
+    scf.yield %v : vector<4xf32>
+  } else {
+    %e1 = index.add %e0, %c1 : index
+    %e2 = index.add %e0, %c2 : index
+    %x0 = func.call @ggml_hrx_tk_value(%src, %span, %row_base, %n, %e0) : (buffer, index, index, index, index) -> (f32)
+    %x1 = func.call @ggml_hrx_tk_value(%src, %span, %row_base, %n, %e1) : (buffer, index, index, index, index) -> (f32)
+    %x2 = func.call @ggml_hrx_tk_value(%src, %span, %row_base, %n, %e2) : (buffer, index, index, index, index) -> (f32)
+    %x3 = func.call @ggml_hrx_tk_value(%src, %span, %row_base, %n, %e3) : (buffer, index, index, index, index) -> (f32)
+    %v = vector.from_elements %x0, %x1, %x2, %x3 : vector<4xf32>
+    scf.yield %v : vector<4xf32>
+  }
+  %keys = func.call @ggml_hrx_tk_key4(%x) : (vector<4xf32>) -> (vector<4xi32>)
+  func.return %keys : vector<4xi32>
+}
+
+// Stores index e at the next place if its key is picked. run counts the picked values of this work item, eq_run
+// its values with key T. Returns the new counts.
+func.def inline @ggml_hrx_tk_pick(%dst: buffer, %d_span: index, %d_row: index, %k: index, %n: index, %e: index, %key: i32, %t_key: i32, %first: i32, %budget: i32, %run: i32, %eq_run: i32) -> (i32, i32) {
+  %b0 = index.constant 0 : offset
+  %one = scalar.constant 1 : i32
+  %zero = scalar.constant 0 : i32
+  %in_row = index.cmp ult, %e, %n : index
+  %gt = scalar.cmpi ugt, %key, %t_key : i32
+  %eq0 = scalar.cmpi eq, %key, %t_key : i32
+  %eq = scalar.andi %eq0, %in_row : i1
+  %left = scalar.cmpi slt, %eq_run, %budget : i32
+  %take_eq = scalar.andi %eq, %left : i1
+  %sel0 = scalar.ori %gt, %take_eq : i1
+  %sel = scalar.andi %sel0, %in_row : i1
+  %slot_i = scalar.addi %first, %run : i32
+  %slot = index.cast %slot_i : i32 to index
+  %slot_ok = index.cmp ult, %slot, %k : index
+  %store = scalar.andi %sel, %slot_ok : i1
+  scf.if %store {
+    %di_raw = index.add %d_row, %slot : index
+    %di = index.assume %di_raw [range(%di_raw, 0, 2147483646)] : index
+    %d_ok = index.cmp ult, %di, %d_span : index
+    scf.if %d_ok {
+      %view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xi32>
+      %e_i = index.cast %e : index to i32
+      view.store %e_i, %view[%di] : i32, view<[%d_span]xi32>
+    }
+  }
+  %run_inc = scf.select %sel, %one, %zero : i32
+  %eq_inc = scf.select %eq, %one, %zero : i32
+  %run2 = scalar.addi %run, %run_inc : i32
+  %eq_run2 = scalar.addi %eq_run, %eq_inc : i32
+  func.return %run2, %eq_run2 : i32, i32
+}
+
+kernel.def target(@ggml_wave64) export("ggml_top_k_f32") @ggml_top_k_f32(%n_rows: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%n_in: index, %k_in: index, %s_span_in: index, %d_span_in: index, %src: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483640)] : index
+  %k = index.assume %k_in [range(%k_in, 1, 2147483640)] : index
+  %s_span = index.assume %s_span_in [range(%s_span_in, 1, 2147483646)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %zero_i = scalar.constant 0 : i32
+  %one_i = scalar.constant 1 : i32
+  %zeros4 = vector.splati 0 : vector<4xi32>
+  %ones4 = vector.splati 1 : vector<4xi32>
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %row = kernel.workgroup.id<x> : index
+  %row_base = index.mul %row, %n : index
+  %d_row = index.mul %row, %k : index
+  %n3 = index.add %n, %c3 : index
+  %n_chunks = index.div %n3, %c4 : index
+  %nc255 = index.add %n_chunks, %c255 : index
+  %steps = index.div %nc255, %c256 : index
+  %k_i = index.cast %k : index to i32
+
+  // The key of the k-th largest value.
+  %t_key = scf.for %b = [%c0 to %c32 step %c1](%p = %zero_i : i32) -> (i32) {
+    %shift_x = index.sub %c31, %b : index
+    %shift = index.cast %shift_x : index to i32
+    %bit = scalar.shli %one_i, %shift : i32
+    %cand = scalar.ori %p, %bit : i32
+    %cand4 = vector.splat %cand : vector<4xi32>
+    %cnt4 = scf.for %m = [%c0 to %steps step %c1](%acc = %zeros4 : vector<4xi32>) -> (vector<4xi32>) {
+      %cm = index.mul %m, %c256 : index
+      %c = index.add %cm, %t : index
+      %in = index.cmp ult, %c, %n_chunks : index
+      %next = scf.if %in -> (vector<4xi32>) {
+        %keys = func.call @ggml_hrx_tk_keys(%src, %s_span, %row_base, %n, %c) : (buffer, index, index, index, index) -> (vector<4xi32>)
+        %ge = vector.cmpi uge, %keys, %cand4 : vector<4xi32> -> vector<4xi1>
+        %inc = vector.select %ge, %ones4, %zeros4 : vector<4xi32>
+        %a = vector.addi %acc, %inc : vector<4xi32>
+        scf.yield %a : vector<4xi32>
+      } else {
+        scf.yield %acc : vector<4xi32>
+      }
+      scf.yield %next : vector<4xi32>
+    }
+    %cnt = vector.reduce<addi> %cnt4, %zero_i : vector<4xi32>, i32
+    %total = kernel.workgroup.reduce<addi> %cnt : i32
+    %enough = scalar.cmpi sge, %total, %k_i : i32
+    %p2 = scf.select %enough, %cand, %p : i32
+    scf.yield %p2 : i32
+  }
+
+  // This work item's values above T and equal to T.
+  %t4 = vector.splat %t_key : vector<4xi32>
+  %g4, %e4 = scf.for %m = [%c0 to %steps step %c1](%ga = %zeros4 : vector<4xi32>, %ea = %zeros4 : vector<4xi32>) -> (vector<4xi32>, vector<4xi32>) {
+    %cm = index.mul %m, %c256 : index
+    %c = index.add %cm, %t : index
+    %in = index.cmp ult, %c, %n_chunks : index
+    %gn, %en = scf.if %in -> (vector<4xi32>, vector<4xi32>) {
+      %keys = func.call @ggml_hrx_tk_keys(%src, %s_span, %row_base, %n, %c) : (buffer, index, index, index, index) -> (vector<4xi32>)
+      %gt = vector.cmpi ugt, %keys, %t4 : vector<4xi32> -> vector<4xi1>
+      %eq = vector.cmpi eq, %keys, %t4 : vector<4xi32> -> vector<4xi1>
+      %g_inc = vector.select %gt, %ones4, %zeros4 : vector<4xi32>
+      %e_inc = vector.select %eq, %ones4, %zeros4 : vector<4xi32>
+      %g2 = vector.addi %ga, %g_inc : vector<4xi32>
+      %e2 = vector.addi %ea, %e_inc : vector<4xi32>
+      scf.yield %g2, %e2 : vector<4xi32>, vector<4xi32>
+    } else {
+      scf.yield %ga, %ea : vector<4xi32>, vector<4xi32>
+    }
+    scf.yield %gn, %en : vector<4xi32>, vector<4xi32>
+  }
+  %g_local = vector.reduce<addi> %g4, %zero_i : vector<4xi32>, i32
+  %e_local = vector.reduce<addi> %e4, %zero_i : vector<4xi32>, i32
+  %g_total = kernel.workgroup.reduce<addi> %g_local : i32
+  %need = scalar.subi %k_i, %g_total : i32
+
+  // The counts of the work items before this one.
+  %mem_bytes = index.constant 2048 : offset
+  %mem = buffer.alloca<workgroup> align(16) %mem_bytes : buffer
+  %counts = buffer.view %mem[%b0] : buffer -> view<256x2xi32>
+  view.store %g_local, %counts[%t, %c0] : i32, view<256x2xi32>
+  view.store %e_local, %counts[%t, %c1] : i32, view<256x2xi32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %g_before, %e_before = scf.for %j = [%c0 to %c256 step %c1](%gs = %zero_i : i32, %es = %zero_i : i32) -> (i32, i32) {
+    %ji = index.assume %j [range(%j, 0, 255)] : index
+    %gj = view.load %counts[%ji, %c0] : view<256x2xi32> -> i32
+    %ej = view.load %counts[%ji, %c1] : view<256x2xi32> -> i32
+    %before = index.cmp ult, %j, %t : index
+    %gj_m = scf.select %before, %gj, %zero_i : i32
+    %ej_m = scf.select %before, %ej, %zero_i : i32
+    %gs2 = scalar.addi %gs, %gj_m : i32
+    %es2 = scalar.addi %es, %ej_m : i32
+    scf.yield %gs2, %es2 : i32, i32
+  }
+  // The values equal to T that the work items before this one take, and those that are left for this one.
+  %eq_taken = scalar.minsi %e_before, %need : i32
+  %first = scalar.addi %g_before, %eq_taken : i32
+  %left = scalar.subi %need, %e_before : i32
+  %budget = scalar.maxsi %left, %zero_i : i32
+
+  %run_end, %eq_end = scf.for %m = [%c0 to %steps step %c1](%run = %zero_i : i32, %eq_run = %zero_i : i32) -> (i32, i32) {
+    %cm = index.mul %m, %c256 : index
+    %c = index.add %cm, %t : index
+    %in = index.cmp ult, %c, %n_chunks : index
+    %run_n, %eq_n = scf.if %in -> (i32, i32) {
+      %keys = func.call @ggml_hrx_tk_keys(%src, %s_span, %row_base, %n, %c) : (buffer, index, index, index, index) -> (vector<4xi32>)
+      %k0 = vector.extract %keys[0] : vector<4xi32> -> i32
+      %k1 = vector.extract %keys[1] : vector<4xi32> -> i32
+      %k2 = vector.extract %keys[2] : vector<4xi32> -> i32
+      %k3 = vector.extract %keys[3] : vector<4xi32> -> i32
+      %e0 = index.mul %c, %c4 : index
+      %e1 = index.add %e0, %c1 : index
+      %e2 = index.add %e0, %c2 : index
+      %e3 = index.add %e0, %c3 : index
+      %r0, %q0 = func.call @ggml_hrx_tk_pick(%dst, %d_span, %d_row, %k, %n, %e0, %k0, %t_key, %first, %budget, %run, %eq_run) : (buffer, index, index, index, index, index, i32, i32, i32, i32, i32, i32) -> (i32, i32)
+      %r1, %q1 = func.call @ggml_hrx_tk_pick(%dst, %d_span, %d_row, %k, %n, %e1, %k1, %t_key, %first, %budget, %r0, %q0) : (buffer, index, index, index, index, index, i32, i32, i32, i32, i32, i32) -> (i32, i32)
+      %r2, %q2 = func.call @ggml_hrx_tk_pick(%dst, %d_span, %d_row, %k, %n, %e2, %k2, %t_key, %first, %budget, %r1, %q1) : (buffer, index, index, index, index, index, i32, i32, i32, i32, i32, i32) -> (i32, i32)
+      %r3, %q3 = func.call @ggml_hrx_tk_pick(%dst, %d_span, %d_row, %k, %n, %e3, %k3, %t_key, %first, %budget, %r2, %q2) : (buffer, index, index, index, index, index, i32, i32, i32, i32, i32, i32) -> (i32, i32)
+      scf.yield %r3, %q3 : i32, i32
+    } else {
+      scf.yield %run, %eq_run : i32, i32
+    }
+    scf.yield %run_n, %eq_n : i32, i32
+  }
+  kernel.return
+}

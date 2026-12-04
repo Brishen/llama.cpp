@@ -4,6 +4,9 @@
 
 target.decl @ggml_wave32
 
+// GET_ROWS source: 0: 32-bit values (f32 or i32, moved as they are), 1: f16 (the result is f32).
+config.decl @ggml.get_rows.src_type : %value: index where [range(%value, 0, 1)]
+
 // motifs/math.loom
 func.decl @ggml_hrx_exp(%x: f32) -> (f32)
 
@@ -32,6 +35,24 @@ func.def inline @ggml_hrx_rows_load(%src: buffer, %span: index, %base: index, %s
   %v = scf.if %ok -> (f32) {
     %view = buffer.view %src[%b0] : buffer -> view<[%span]xf32>
     %x = view.load %view[%i] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    scf.yield %fill : f32
+  }
+  func.return %v : f32
+}
+
+// ggml_hrx_rows_load for f16 values.
+func.def inline @ggml_hrx_rows_load_f16(%src: buffer, %span: index, %base: index, %s0: index, %j: index, %fill: f32) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %oj = index.mul %j, %s0 : index
+  %i_raw = index.add %base, %oj : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %span : index
+  %v = scf.if %ok -> (f32) {
+    %view = buffer.view %src[%b0] : buffer -> view<[%span]xf16>
+    %h = view.load %view[%i] : view<[%span]xf16> -> f16
+    %x = scalar.extf %h : f16 to f32
     scf.yield %x : f32
   } else {
     scf.yield %fill : f32
@@ -303,8 +324,17 @@ kernel.def target(@ggml_wave32) export("ggml_get_rows_f32") @ggml_get_rows_f32(%
   %row_in = index.cmp ult, %row, %n_rows : index
   %a_base = func.call @ggml_hrx_rows_base(%row, %i11, %i12, %a1, %a2, %a3) : (index, index, index, index, index, index) -> (index)
   %d_base = func.call @ggml_hrx_rows_base(%i10, %i11, %i12, %d1, %d2, %d3) : (index, index, index, index, index, index) -> (index)
+  %src_type = config.get @ggml.get_rows.src_type : index
+  %c0_st = index.constant 0 : index
+  %src_f16 = index.cmp ne, %src_type, %c0_st : index
   scf.for %j = [%t to %ne0 step %c256] {
-    %x = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+    %x = scf.if %src_f16 -> (f32) {
+      %xh = func.call @ggml_hrx_rows_load_f16(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+      scf.yield %xh : f32
+    } else {
+      %xw = func.call @ggml_hrx_rows_load(%src_noalias, %a_span, %a_base, %a0, %j, %zero) : (buffer, index, index, index, index, f32) -> (f32)
+      scf.yield %xw : f32
+    }
     %v = scf.select %row_in, %x, %zero : f32
     func.call @ggml_hrx_rows_store(%dst_noalias, %d_span, %d_base, %j, %v) : (buffer, index, index, index, f32)
   }

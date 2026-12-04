@@ -618,6 +618,10 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_DUP:
         case GGML_OP_CONT:     return ggml_hrx_op_cpy(ctx, node);
         case GGML_OP_SET_ROWS: return ggml_hrx_op_set_rows(ctx, node);
+        case GGML_OP_REPEAT:   return ggml_hrx_op_repeat(ctx, node);
+        case GGML_OP_CONCAT:   return ggml_hrx_op_concat(ctx, node);
+        case GGML_OP_PAD:      return ggml_hrx_op_pad(ctx, node);
+        case GGML_OP_IM2COL:   return ggml_hrx_op_im2col(ctx, node);
         case GGML_OP_MUL_MAT:  return ggml_hrx_op_mul_mat(ctx, node);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
@@ -625,8 +629,10 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_DIV:      return ggml_hrx_op_binary(ctx, node);
         case GGML_OP_SCALE:
         case GGML_OP_CLAMP:
+        case GGML_OP_SQRT:
         case GGML_OP_UNARY:    return ggml_hrx_op_unary(ctx, node);
         case GGML_OP_GLU:      return ggml_hrx_op_glu(ctx, node);
+        case GGML_OP_L2_NORM:
         case GGML_OP_RMS_NORM: return ggml_hrx_op_rms_norm(ctx, node, nullptr);
         case GGML_OP_ROPE:     return ggml_hrx_op_rope(ctx, node);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_op_flash_attn(ctx, node);
@@ -635,6 +641,13 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_SUM_ROWS: return ggml_hrx_op_sum_rows(ctx, node);
         case GGML_OP_ARGSORT:  return ggml_hrx_op_argsort(ctx, node);
         case GGML_OP_GET_ROWS: return ggml_hrx_op_get_rows(ctx, node);
+        case GGML_OP_DSV4_HC_PRE:  return ggml_hrx_op_dsv4_hc_pre(ctx, node);
+        case GGML_OP_DSV4_HC_POST: return ggml_hrx_op_dsv4_hc_post(ctx, node);
+        case GGML_OP_LIGHTNING_INDEXER: return ggml_hrx_op_lightning_indexer(ctx, node);
+        case GGML_OP_TOP_K:        return ggml_hrx_op_top_k(ctx, node);
+        case GGML_OP_TOP_K_MASK:   return ggml_hrx_op_top_k_mask(ctx, node);
+        case GGML_OP_SSM_CONV:     return ggml_hrx_op_ssm_conv(ctx, node);
+        case GGML_OP_GATED_DELTA_NET: return ggml_hrx_op_gated_delta_net(ctx, node);
         default:               return false;
     }
 }
@@ -984,6 +997,10 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_DUP:
         case GGML_OP_CONT:      return ggml_hrx_supports_cpy(ctx, op);
         case GGML_OP_SET_ROWS:  return ggml_hrx_supports_set_rows(ctx, op);
+        case GGML_OP_REPEAT:    return ggml_hrx_supports_repeat(ctx, op);
+        case GGML_OP_CONCAT:    return ggml_hrx_supports_concat(ctx, op);
+        case GGML_OP_PAD:       return ggml_hrx_supports_pad(ctx, op);
+        case GGML_OP_IM2COL:    return ggml_hrx_supports_im2col(ctx, op);
         case GGML_OP_MUL_MAT:   return ggml_hrx_supports_mul_mat(ctx, op);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
@@ -991,8 +1008,10 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_DIV:       return ggml_hrx_supports_binary(ctx, op);
         case GGML_OP_SCALE:
         case GGML_OP_CLAMP:
+        case GGML_OP_SQRT:
         case GGML_OP_UNARY:     return ggml_hrx_supports_unary(ctx, op);
         case GGML_OP_GLU:       return ggml_hrx_supports_glu(ctx, op);
+        case GGML_OP_L2_NORM:
         case GGML_OP_RMS_NORM:  return ggml_hrx_supports_rms_norm(ctx, op);
         case GGML_OP_ROPE:      return ggml_hrx_supports_rope(ctx, op);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_supports_flash_attn(ctx, op);
@@ -1001,6 +1020,13 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_SUM_ROWS:  return ggml_hrx_supports_sum_rows(ctx, op);
         case GGML_OP_ARGSORT:   return ggml_hrx_supports_argsort(ctx, op);
         case GGML_OP_GET_ROWS:  return ggml_hrx_supports_get_rows(ctx, op);
+        case GGML_OP_DSV4_HC_PRE:  return ggml_hrx_supports_dsv4_hc_pre(ctx, op);
+        case GGML_OP_DSV4_HC_POST: return ggml_hrx_supports_dsv4_hc_post(ctx, op);
+        case GGML_OP_LIGHTNING_INDEXER: return ggml_hrx_supports_lightning_indexer(ctx, op);
+        case GGML_OP_TOP_K:        return ggml_hrx_supports_top_k(ctx, op);
+        case GGML_OP_TOP_K_MASK:   return ggml_hrx_supports_top_k_mask(ctx, op);
+        case GGML_OP_SSM_CONV:     return ggml_hrx_supports_ssm_conv(ctx, op);
+        case GGML_OP_GATED_DELTA_NET: return ggml_hrx_supports_gated_delta_net(ctx, op);
         default:                return false;
     }
 }

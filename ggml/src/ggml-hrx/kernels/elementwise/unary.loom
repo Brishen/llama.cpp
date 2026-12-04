@@ -1,7 +1,8 @@
 // f32 unary and gated ops. Strides are in elements. Float parameters arrive as their bit patterns.
 
-// 0: scale (x * s + b), 1: tanh, 2: gelu (tanh approximation), 3: silu.
-config.decl @ggml.unary.op : %value: index where [range(%value, 0, 4)]
+// 0: scale (x * s + b), 1: tanh, 2: gelu (tanh approximation), 3: silu, 4: clamp, 5: sigmoid, 6: softplus, 7: sqrt,
+// 8: sgn, 9: abs.
+config.decl @ggml.unary.op : %value: index where [range(%value, 0, 9)]
 
 // 0: geglu, 1: swiglu.
 config.decl @ggml.glu.op : %value: index where [range(%value, 0, 1)]
@@ -70,6 +71,64 @@ func.def inline @ggml_hrx_silu(%x: f32) -> (f32) {
   func.return %r : f32
 }
 
+// 1 / (1 + exp(-x))
+func.def inline @ggml_hrx_sigmoid(%x: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %nx = scalar.negf %x : f32
+  %e = func.call @ggml_hrx_exp(%nx) : (f32) -> (f32)
+  %den = scalar.addf %one, %e : f32
+  %r = scalar.divf %one, %den : f32
+  func.return %r : f32
+}
+
+// log1p(exp(x)). The result is x above 20.
+func.def inline @ggml_hrx_softplus(%x: f32) -> (f32) {
+  %max = scalar.constant 20.0 : f32
+  %xc = scalar.minnumf %x, %max : f32
+  %l = scalar.softplusf<afn> %xc : f32
+  %big = scalar.cmpf ogt, %x, %max : f32
+  %r = scf.select %big, %x, %l : f32
+  func.return %r : f32
+}
+
+// The ops 5 to 9.
+func.def inline @ggml_hrx_unary_more(%x: f32, %op: index) -> (f32) {
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %is_sigmoid = index.cmp eq, %op, %c5 : index
+  %r = scf.if %is_sigmoid -> (f32) {
+    %v = func.call @ggml_hrx_sigmoid(%x) : (f32) -> (f32)
+    scf.yield %v : f32
+  } else {
+    %is_softplus = index.cmp eq, %op, %c6 : index
+    %r1 = scf.if %is_softplus -> (f32) {
+      %v = func.call @ggml_hrx_softplus(%x) : (f32) -> (f32)
+      scf.yield %v : f32
+    } else {
+      %is_sqrt = index.cmp eq, %op, %c7 : index
+      %r2 = scf.if %is_sqrt -> (f32) {
+        %v = scalar.sqrtf %x : f32
+        scf.yield %v : f32
+      } else {
+        %is_sgn = index.cmp eq, %op, %c8 : index
+        %r3 = scf.if %is_sgn -> (f32) {
+          %v = scalar.signf %x : f32
+          scf.yield %v : f32
+        } else {
+          %v = scalar.absf %x : f32
+          scf.yield %v : f32
+        }
+        scf.yield %r3 : f32
+      }
+      scf.yield %r2 : f32
+    }
+    scf.yield %r1 : f32
+  }
+  func.return %r : f32
+}
+
 kernel.def target(@ggml_wave64) export("ggml_unary_f32") @ggml_unary_f32(%n: index) {
   %one = index.constant 1 : index
   %wg_size = config.get @ggml.elementwise.wg_size : index
@@ -104,6 +163,7 @@ kernel.def target(@ggml_wave64) export("ggml_unary_f32") @ggml_unary_f32(%n: ind
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   scf.if %in_bounds {
     %i0, %i1, %i2, %i3 = func.call @ggml_hrx_un_coords(%i, %ne0, %ne1, %ne2) : (index, index, index, index) -> (index, index, index, index)
     %a_idx = func.call @ggml_hrx_un_offset(%i0, %i1, %i2, %i3, %a0, %a1, %a2, %a3) : (index, index, index, index, index, index, index, index) -> (index)
@@ -139,12 +199,19 @@ kernel.def target(@ggml_wave64) export("ggml_unary_f32") @ggml_unary_f32(%n: ind
                 %v = func.call @ggml_hrx_silu(%x) : (f32) -> (f32)
                 scf.yield %v : f32
               } else {
-                // CLAMP: p0 = min, p1 = max.
-                %lo = func.call @ggml_hrx_bits_f32(%p0_bits) : (index) -> (f32)
-                %hi = func.call @ggml_hrx_bits_f32(%p1_bits) : (index) -> (f32)
-                %v0 = scalar.maxnumf %x, %lo : f32
-                %v = scalar.minnumf %v0, %hi : f32
-                scf.yield %v : f32
+                %is_clamp = index.cmp eq, %op, %c4 : index
+                %r4 = scf.if %is_clamp -> (f32) {
+                  // p0 = min, p1 = max.
+                  %lo = func.call @ggml_hrx_bits_f32(%p0_bits) : (index) -> (f32)
+                  %hi = func.call @ggml_hrx_bits_f32(%p1_bits) : (index) -> (f32)
+                  %v0 = scalar.maxnumf %x, %lo : f32
+                  %v = scalar.minnumf %v0, %hi : f32
+                  scf.yield %v : f32
+                } else {
+                  %v = func.call @ggml_hrx_unary_more(%x, %op) : (f32, index) -> (f32)
+                  scf.yield %v : f32
+                }
+                scf.yield %r4 : f32
               }
               scf.yield %r3 : f32
             }
@@ -258,6 +325,61 @@ func.def inline @ggml_hrx_silu4(%x: vector<4xf32>) -> (vector<4xf32>) {
   func.return %r : vector<4xf32>
 }
 
+func.def inline @ggml_hrx_sigmoid4(%x: vector<4xf32>) -> (vector<4xf32>) {
+  %one = vector.splatf 1.0 : vector<4xf32>
+  %nx = vector.negf %x : vector<4xf32>
+  %e = vector.expf<afn> %nx : vector<4xf32>
+  %den = vector.addf %one, %e : vector<4xf32>
+  %r = vector.divf %one, %den : vector<4xf32>
+  func.return %r : vector<4xf32>
+}
+
+func.def inline @ggml_hrx_softplus4(%x: vector<4xf32>) -> (vector<4xf32>) {
+  %max = vector.splatf 20.0 : vector<4xf32>
+  %xc = vector.minnumf %x, %max : vector<4xf32>
+  %l = vector.softplusf<afn> %xc : vector<4xf32>
+  %big = vector.cmpf ogt, %x, %max : vector<4xf32> -> vector<4xi1>
+  %r = vector.select %big, %x, %l : vector<4xf32>
+  func.return %r : vector<4xf32>
+}
+
+func.def inline @ggml_hrx_unary_more4(%x: vector<4xf32>, %op: index) -> (vector<4xf32>) {
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %is_sigmoid = index.cmp eq, %op, %c5 : index
+  %r = scf.if %is_sigmoid -> (vector<4xf32>) {
+    %v = func.call @ggml_hrx_sigmoid4(%x) : (vector<4xf32>) -> (vector<4xf32>)
+    scf.yield %v : vector<4xf32>
+  } else {
+    %is_softplus = index.cmp eq, %op, %c6 : index
+    %r1 = scf.if %is_softplus -> (vector<4xf32>) {
+      %v = func.call @ggml_hrx_softplus4(%x) : (vector<4xf32>) -> (vector<4xf32>)
+      scf.yield %v : vector<4xf32>
+    } else {
+      %is_sqrt = index.cmp eq, %op, %c7 : index
+      %r2 = scf.if %is_sqrt -> (vector<4xf32>) {
+        %v = vector.sqrtf %x : vector<4xf32>
+        scf.yield %v : vector<4xf32>
+      } else {
+        %is_sgn = index.cmp eq, %op, %c8 : index
+        %r3 = scf.if %is_sgn -> (vector<4xf32>) {
+          %v = vector.signf %x : vector<4xf32>
+          scf.yield %v : vector<4xf32>
+        } else {
+          %v = vector.absf %x : vector<4xf32>
+          scf.yield %v : vector<4xf32>
+        }
+        scf.yield %r3 : vector<4xf32>
+      }
+      scf.yield %r2 : vector<4xf32>
+    }
+    scf.yield %r1 : vector<4xf32>
+  }
+  func.return %r : vector<4xf32>
+}
+
 // Contiguous form of ggml_unary_f32: src0 and dst hold n values in order. n is a multiple of 4.
 // One work item computes 4 values.
 kernel.def target(@ggml_wave32) export("ggml_unary_f32_vec") @ggml_unary_f32_vec(%n: index) {
@@ -315,13 +437,20 @@ kernel.def target(@ggml_wave32) export("ggml_unary_f32_vec") @ggml_unary_f32_vec
             %v = func.call @ggml_hrx_silu4(%x) : (vector<4xf32>) -> (vector<4xf32>)
             scf.yield %v : vector<4xf32>
           } else {
-            %lo = func.call @ggml_hrx_bits_f32(%p0_bits) : (index) -> (f32)
-            %hi = func.call @ggml_hrx_bits_f32(%p1_bits) : (index) -> (f32)
-            %lo4 = vector.splat %lo : vector<4xf32>
-            %hi4 = vector.splat %hi : vector<4xf32>
-            %v0 = vector.maxnumf %x, %lo4 : vector<4xf32>
-            %v = vector.minnumf %v0, %hi4 : vector<4xf32>
-            scf.yield %v : vector<4xf32>
+            %is_clamp = index.cmp eq, %op, %c4 : index
+            %r4 = scf.if %is_clamp -> (vector<4xf32>) {
+              %lo = func.call @ggml_hrx_bits_f32(%p0_bits) : (index) -> (f32)
+              %hi = func.call @ggml_hrx_bits_f32(%p1_bits) : (index) -> (f32)
+              %lo4 = vector.splat %lo : vector<4xf32>
+              %hi4 = vector.splat %hi : vector<4xf32>
+              %v0 = vector.maxnumf %x, %lo4 : vector<4xf32>
+              %v = vector.minnumf %v0, %hi4 : vector<4xf32>
+              scf.yield %v : vector<4xf32>
+            } else {
+              %v = func.call @ggml_hrx_unary_more4(%x, %op) : (vector<4xf32>, index) -> (vector<4xf32>)
+              scf.yield %v : vector<4xf32>
+            }
+            scf.yield %r4 : vector<4xf32>
           }
           scf.yield %r3 : vector<4xf32>
         }

@@ -1,0 +1,100 @@
+// Copies a box of values without a change of the bits: REPEAT and the parts of CONCAT.
+// The box has b0 x b1 x b2 x b3 values. Value (c0, c1, c2, c3) of the box comes from src at (c % src ne) and goes
+// to dst at d_base + sum of c * dst stride. Strides, d_base and spans are in elements. One work item moves one value.
+
+// The element: 0: 32 bits (f32, i32), 1: 16 bits (f16, bf16, i16).
+config.decl @ggml.box.elem : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_box_copy") @ggml_box_copy(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %b0_in: index, %b1_in: index, %b2_in: index,
+         %sn0_in: index, %sn1_in: index, %sn2_in: index, %sn3_in: index,
+         %s0_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %s_span_in: index,
+         %d_base_in: index, %d0_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index,
+         %src: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 2147483646)] : index
+  %b0 = index.assume %b0_in [range(%b0_in, 1, 2147483646)] : index
+  %b1 = index.assume %b1_in [range(%b1_in, 1, 2147483646)] : index
+  %b2 = index.assume %b2_in [range(%b2_in, 1, 2147483646)] : index
+  %sn0 = index.assume %sn0_in [range(%sn0_in, 1, 2147483646)] : index
+  %sn1 = index.assume %sn1_in [range(%sn1_in, 1, 2147483646)] : index
+  %sn2 = index.assume %sn2_in [range(%sn2_in, 1, 2147483646)] : index
+  %sn3 = index.assume %sn3_in [range(%sn3_in, 1, 2147483646)] : index
+  %s0 = index.assume %s0_in [range(%s0_in, 0, 2147483646)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483646)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483646)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483646)] : index
+  %s_span = index.assume %s_span_in [range(%s_span_in, 1, 2147483646)] : index
+  %d_base = index.assume %d_base_in [range(%d_base_in, 0, 2147483646)] : index
+  %d0 = index.assume %d0_in [range(%d0_in, 0, 2147483646)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483646)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483646)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483646)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %elem = config.get @ggml.box.elem : index
+  %c0 = index.constant 0 : index
+  %zero = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i = index.add %base, %item : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  scf.if %in_bounds {
+    %i0 = index.rem %i, %b0 : index
+    %q0 = index.div %i, %b0 : index
+    %i1 = index.rem %q0, %b1 : index
+    %q1 = index.div %q0, %b1 : index
+    %i2 = index.rem %q1, %b2 : index
+    %i3 = index.div %q1, %b2 : index
+    %a0 = index.rem %i0, %sn0 : index
+    %a1 = index.rem %i1, %sn1 : index
+    %a2 = index.rem %i2, %sn2 : index
+    %a3 = index.rem %i3, %sn3 : index
+    %so0 = index.mul %a0, %s0 : index
+    %so1 = index.mul %a1, %s1 : index
+    %so2 = index.mul %a2, %s2 : index
+    %so3 = index.mul %a3, %s3 : index
+    %so01 = index.add %so0, %so1 : index
+    %so23 = index.add %so2, %so3 : index
+    %s_idx = index.add %so01, %so23 : index
+    %do0 = index.mul %i0, %d0 : index
+    %do1 = index.mul %i1, %d1 : index
+    %do2 = index.mul %i2, %d2 : index
+    %do3 = index.mul %i3, %d3 : index
+    %do01 = index.add %do0, %do1 : index
+    %do23 = index.add %do2, %do3 : index
+    %do = index.add %do01, %do23 : index
+    %d_idx = index.add %d_base, %do : index
+    %s_off = index.assume %s_idx [range(%s_idx, 0, 2147483646)] : index
+    %d_off = index.assume %d_idx [range(%d_idx, 0, 2147483646)] : index
+    %s_ok = index.cmp ult, %s_off, %s_span : index
+    scf.if %s_ok {
+      %d_ok = index.cmp ult, %d_off, %d_span : index
+      scf.if %d_ok {
+        %is_32 = index.cmp eq, %elem, %c0 : index
+        scf.if %is_32 {
+          %s_view = buffer.view %src[%zero] : buffer -> view<[%s_span]xi32>
+          %d_view = buffer.view %dst[%zero] : buffer -> view<[%d_span]xi32>
+          %x = view.load %s_view[%s_off] : view<[%s_span]xi32> -> i32
+          view.store %x, %d_view[%d_off] : i32, view<[%d_span]xi32>
+        } else {
+          %s_view = buffer.view %src[%zero] : buffer -> view<[%s_span]xi16>
+          %d_view = buffer.view %dst[%zero] : buffer -> view<[%d_span]xi16>
+          %x = view.load %s_view[%s_off] : view<[%s_span]xi16> -> i16
+          view.store %x, %d_view[%d_off] : i16, view<[%d_span]xi16>
+        }
+      }
+    }
+  }
+  kernel.return
+}

@@ -123,7 +123,9 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     // The kernel only moves 32-bit words, so I32 rows (gemma-4 E2B: the positions of the shared-KV layers) work too.
     const bool f32 = a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
     const bool i32 = a->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32;
-    return (f32 || i32) && ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 &&
+    // f16 rows give f32 values (an f16 cache of the sparse attention indexer).
+    const bool f16 = a->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32;
+    return (f32 || i32 || f16) && ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 &&
            op->nb[0] == sizeof(float) && ggml_hrx_rows_strides(a, s) && ggml_hrx_rows_strides(ids, s) &&
            ggml_hrx_rows_strides(op, s) && ids->ne[0] < INT_MAX && ids->ne[1] <= max_yz && ids->ne[2] <= max_yz &&
            !ggml_is_empty(op) && !ggml_is_empty(a);
@@ -136,7 +138,12 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     ggml_hrx_rows_strides(a, as);
     ggml_hrx_rows_strides(ids, rs);
     ggml_hrx_rows_strides(node, ds);
-    return ggml_hrx_dispatch(ctx, ggml_hrx_rows_kernel(ctx, "ggml_get_rows_f32"), { ids->ne[0], ids->ne[1], ids->ne[2] },
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "moe/rows.loom";
+    desc.symbol = "ggml_get_rows_f32";
+    desc.libs   = { "motifs/math.loom" };
+    desc.config = { { "ggml.get_rows.src_type", a->type == GGML_TYPE_F16 ? "1" : "0" } };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { ids->ne[0], ids->ne[1], ids->ne[2] },
         {
             a->ne[0], as[0], as[1], as[2], as[3], ggml_hrx_rows_span(a),
             rs[0], rs[1], rs[2], ggml_hrx_rows_span(ids),

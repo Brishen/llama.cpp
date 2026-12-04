@@ -7,6 +7,18 @@
 bool ggml_hrx_supports_cpy(const ggml_hrx_device_context * dev, const ggml_tensor * op); // CPY DUP CONT
 bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
+// The values move without a change of the bits (ops/copy.cpp).
+bool ggml_hrx_supports_repeat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_repeat(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_concat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_concat(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+bool ggml_hrx_supports_pad(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_pad(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+bool ggml_hrx_supports_im2col(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_im2col(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
@@ -21,8 +33,28 @@ bool ggml_hrx_mul_mat_x16_claim(ggml_backend_hrx_context * ctx, const ggml_tenso
 bool ggml_hrx_supports_binary(const ggml_hrx_device_context * dev, const ggml_tensor * op); // ADD SUB MUL DIV
 bool ggml_hrx_op_binary(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
-bool ggml_hrx_supports_unary(const ggml_hrx_device_context * dev, const ggml_tensor * op); // SCALE TANH GELU SILU
+bool ggml_hrx_supports_unary(const ggml_hrx_device_context * dev, const ggml_tensor * op); // SCALE CLAMP and the UNARY ops
 bool ggml_hrx_op_unary(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+// DSV4_HC_PRE with a gate and DSV4_HC_POST without comb (ops/hc.cpp).
+bool ggml_hrx_supports_dsv4_hc_pre(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_dsv4_hc_pre(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_dsv4_hc_post(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_dsv4_hc_post(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+// The recurrent layers (ops/recurrent.cpp).
+bool ggml_hrx_supports_ssm_conv(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_ssm_conv(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_gated_delta_net(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
+// The sparse attention indexer (ops/sparse.cpp).
+bool ggml_hrx_supports_lightning_indexer(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_lightning_indexer(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_top_k(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_top_k(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_top_k_mask(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_top_k_mask(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
 bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tensor * op); // GEGLU SWIGLU, two tensors
 bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
