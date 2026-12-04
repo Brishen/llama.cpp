@@ -3,11 +3,6 @@
 // output comes back from such rows.
 // Row (i1, i2, i3) of [ne1, ne2, ne3]: dst[0 .. w) = src[0 .. w), dst[w .. dw) = 0. w and dw are multiples of 8.
 // Strides and spans are in units. One work item moves 8 units.
-// With ggml.fa.rows16.list the source row is (list[i1], i2, i3): the K and V rows of the live keys of a mask
-// (attention/fa_live.loom).
-
-// 1: list (i32, l_span values) gives the source index of dim 1.
-config.decl @ggml.fa.rows16.list : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
@@ -22,8 +17,7 @@ kernel.def target(@ggml_wave64) export("ggml_fa_rows16") @ggml_fa_rows16(%n: ind
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
 } launch(%n_in: index, %w_in: index, %dw_in: index, %ne1_in: index, %ne2_in: index,
          %s1_in: index, %s2_in: index, %s3_in: index, %s_span_in: index,
-         %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %l_span_in: index,
-         %src: buffer, %dst: buffer, %list: buffer) {
+         %d1_in: index, %d2_in: index, %d3_in: index, %d_span_in: index, %src: buffer, %dst: buffer) {
   %n = index.assume %n_in [range(%n_in, 1, 2147483646)] : index
   %w = index.assume %w_in [range(%w_in, 8, 1024), multiple_of(%w_in, 8)] : index
   %dw = index.assume %dw_in [range(%dw_in, 8, 1024), multiple_of(%dw_in, 8)] : index
@@ -37,8 +31,6 @@ kernel.def target(@ggml_wave64) export("ggml_fa_rows16") @ggml_fa_rows16(%n: ind
   %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483646)] : index
   %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483646)] : index
   %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
-  %l_span = index.assume %l_span_in [range(%l_span_in, 1, 2147483646)] : index
-  %list_cfg = config.get @ggml.fa.rows16.list : index
   %wg_size = config.get @ggml.elementwise.wg_size : index
   %c7 = index.constant 7 : index
   %c8 = index.constant 8 : index
@@ -60,25 +52,7 @@ kernel.def target(@ggml_wave64) export("ggml_fa_rows16") @ggml_fa_rows16(%n: ind
     %i2 = index.rem %q1, %ne2 : index
     %i3 = index.div %q1, %ne2 : index
     %u = index.mul %chunk, %c8 : index
-    %c0 = index.constant 0 : index
-    %use_list = index.cmp ne, %list_cfg, %c0 : index
-    %i1s = scf.if %use_list -> (index) {
-      %l_ok = index.cmp ult, %i1, %l_span : index
-      %lv = scf.if %l_ok -> (index) {
-        %zero_i = scalar.constant 0 : i32
-        %l_view = buffer.view %list[%b0] : buffer -> view<[%l_span]xi32>
-        %li = view.load %l_view[%i1] : view<[%l_span]xi32> -> i32
-        %lp = scalar.maxsi %li, %zero_i : i32
-        %lx = index.cast %lp : i32 to index
-        scf.yield %lx : index
-      } else {
-        scf.yield %c0 : index
-      }
-      scf.yield %lv : index
-    } else {
-      scf.yield %i1 : index
-    }
-    %so1 = index.mul %i1s, %s1 : index
+    %so1 = index.mul %i1, %s1 : index
     %so2 = index.mul %i2, %s2 : index
     %so3 = index.mul %i3, %s3 : index
     %so12 = index.add %so1, %so2 : index
