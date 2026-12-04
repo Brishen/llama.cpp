@@ -1,0 +1,84 @@
+// RoPE positions. pos holds the position of token i2 at i2. With sections (ggml_rope_multi) it holds 4 values for
+// each token, at i2 + ne2 * section, and the pair index gives the section.
+
+// The section of pair j. multi 1: MROPE (sections one after the other), 2: IMROPE (sections 0, 1, 2 in turn).
+// s0 .. s3 are the section sizes in pairs.
+func.def inline @ggml_hrx_rope_section(%j: index, %multi: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %s01 = index.add %s0, %s1 : index
+  %s012 = index.add %s01, %s2 : index
+  %sd_raw = index.add %s012, %s3 : index
+  %sd = index.assume %sd_raw [range(%sd_raw, 1, 2147483647)] : index
+  %r = index.rem %j, %sd : index
+  %is_im = index.cmp eq, %multi, %c2 : index
+  %sec = scf.if %is_im -> (index) {
+    %m = index.rem %r, %c3 : index
+    %lim0 = index.mul %s0, %c3 : index
+    %lim1 = index.mul %s1, %c3 : index
+    %lim2 = index.mul %s2, %c3 : index
+    %m0 = index.cmp eq, %m, %c0 : index
+    %m1 = index.cmp eq, %m, %c1 : index
+    %in0 = index.cmp ult, %r, %lim0 : index
+    %in1 = index.cmp ult, %r, %lim1 : index
+    %in2 = index.cmp ult, %r, %lim2 : index
+    %in12 = scf.select %m1, %in1, %in2 : i1
+    %in = scf.select %m0, %in0, %in12 : i1
+    %v = scf.select %in, %m, %c3 : index
+    scf.yield %v : index
+  } else {
+    %ge0 = index.cmp uge, %r, %s0 : index
+    %ge1 = index.cmp uge, %r, %s01 : index
+    %ge2 = index.cmp uge, %r, %s012 : index
+    %a = scf.select %ge0, %c1, %c0 : index
+    %b = scf.select %ge1, %c2, %a : index
+    %v = scf.select %ge2, %c3, %b : index
+    scf.yield %v : index
+  }
+  func.return %sec : index
+}
+
+// The position that rotates pair j of token i2, as f32. multi 0: no sections.
+func.def inline @ggml_hrx_rope_pos(%pos: buffer, %pos_span: index, %i2: index, %ne2: index, %j: index, %multi: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (f32) {
+  %c0 = index.constant 0 : index
+  %b0 = index.constant 0 : offset
+  %is_multi = index.cmp ne, %multi, %c0 : index
+  %i_raw = scf.if %is_multi -> (index) {
+    %sec = func.call @ggml_hrx_rope_section(%j, %multi, %s0, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+    %o = index.mul %sec, %ne2 : index
+    %v = index.add %i2, %o : index
+    scf.yield %v : index
+  } else {
+    scf.yield %i2 : index
+  }
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %pos_span : index
+  %p = scf.if %ok -> (f32) {
+    %view = buffer.view %pos[%b0] : buffer -> view<[%pos_span]xi32>
+    %pi = view.load %view[%i] : view<[%pos_span]xi32> -> i32
+    %pv = scalar.sitofp %pi : i32 to f32
+    scf.yield %pv : f32
+  } else {
+    %pz = scalar.constant 0.0 : f32
+    scf.yield %pz : f32
+  }
+  func.return %p : f32
+}
+
+// The positions of the pairs j .. j + 3.
+func.def inline @ggml_hrx_rope_pos4(%pos: buffer, %pos_span: index, %i2: index, %ne2: index, %j: index, %multi: index, %s0: index, %s1: index, %s2: index, %s3: index) -> (vector<4xf32>) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %j1 = index.add %j, %c1 : index
+  %j2 = index.add %j, %c2 : index
+  %j3 = index.add %j, %c3 : index
+  %p0 = func.call @ggml_hrx_rope_pos(%pos, %pos_span, %i2, %ne2, %j, %multi, %s0, %s1, %s2, %s3) : (buffer, index, index, index, index, index, index, index, index, index) -> (f32)
+  %p1 = func.call @ggml_hrx_rope_pos(%pos, %pos_span, %i2, %ne2, %j1, %multi, %s0, %s1, %s2, %s3) : (buffer, index, index, index, index, index, index, index, index, index) -> (f32)
+  %p2 = func.call @ggml_hrx_rope_pos(%pos, %pos_span, %i2, %ne2, %j2, %multi, %s0, %s1, %s2, %s3) : (buffer, index, index, index, index, index, index, index, index, index) -> (f32)
+  %p3 = func.call @ggml_hrx_rope_pos(%pos, %pos_span, %i2, %ne2, %j3, %multi, %s0, %s1, %s2, %s3) : (buffer, index, index, index, index, index, index, index, index, index) -> (f32)
+  %v = vector.from_elements %p0, %p1, %p2, %p3 : vector<4xf32>
+  func.return %v : vector<4xf32>
+}

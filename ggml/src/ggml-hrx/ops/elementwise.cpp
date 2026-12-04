@@ -388,6 +388,24 @@ bool ggml_hrx_op_norm_chain(ggml_backend_hrx_context * ctx, const ggml_hrx_norm_
 
 // ROPE without YaRN
 
+// 0: one position for each token, 1: MROPE, 2: IMROPE. -1: not supported.
+static int ggml_hrx_rope_multi(int mode) {
+    switch (mode) {
+        case GGML_ROPE_TYPE_NORMAL:
+        case GGML_ROPE_TYPE_NEOX:   return 0;
+        case GGML_ROPE_TYPE_MROPE:  return 1;
+        case GGML_ROPE_TYPE_IMROPE: return 2;
+        default:                    return -1;
+    }
+}
+
+// The section sizes of ggml_rope_multi, as launch scalars.
+static void ggml_hrx_rope_sections(const ggml_tensor * op, int64_t s[GGML_MROPE_SECTIONS]) {
+    for (int i = 0; i < GGML_MROPE_SECTIONS; ++i) {
+        s[i] = ggml_get_op_params_i32(op, 11 + i);
+    }
+}
+
 bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * a   = op->src[0];
     const ggml_tensor * pos = op->src[1];
@@ -395,7 +413,8 @@ bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tens
     const int           n_dims = ggml_get_op_params_i32(op, 1);
     const int           mode   = ggml_get_op_params_i32(op, 2);
     const float         ext_factor = ggml_get_op_params_f32(op, 7);
-    if (mode != 0 && mode != GGML_ROPE_TYPE_NEOX) {
+    const int           multi  = ggml_hrx_rope_multi(mode);
+    if (multi < 0) {
         return false;
     }
     // n_dims 0 rotates nothing: a copy. llama-model-loader probes the device of rope_freqs with it; refusing put
@@ -410,8 +429,22 @@ bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tens
     if (ggml_get_op_params_i32(op, 15) != 0) {
         return false;
     }
-    if (pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) || pos->ne[0] != a->ne[2]) {
+    if (pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) || pos->ne[0] != (multi != 0 ? 4 : 1) * a->ne[2]) {
         return false;
+    }
+    if (multi != 0) {
+        int64_t sect[GGML_MROPE_SECTIONS];
+        ggml_hrx_rope_sections(op, sect);
+        int64_t sum = 0;
+        for (int64_t v : sect) {
+            if (v < 0 || v > 0xffffff) {
+                return false;
+            }
+            sum += v;
+        }
+        if (sum == 0) {
+            return false;
+        }
     }
     if (ff != nullptr && (ff->type != GGML_TYPE_F32 || !ggml_is_contiguous(ff) || ff->ne[0] < n_dims / 2)) {
         return false;
@@ -453,11 +486,14 @@ bool ggml_hrx_op_rope_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * n
     ggml_hrx_kernel_desc desc;
     desc.file   = "elementwise/rope_norm.loom";
     desc.symbol = "ggml_rope_norm_f32";
-    desc.libs   = { "motifs/math.loom" };
+    desc.libs   = { "motifs/math.loom", "motifs/rope.loom" };
     // The 4-pair form takes the pairs (j, j + ne0 / 2) from two runs of 4 values.
-    const bool vec = mode == GGML_ROPE_TYPE_NEOX && n_dims == a->ne[0] && a->ne[0] % 8 == 0;
+    const bool vec = mode != GGML_ROPE_TYPE_NORMAL && n_dims == a->ne[0] && a->ne[0] % 8 == 0;
+    int64_t    sect[GGML_MROPE_SECTIONS];
+    ggml_hrx_rope_sections(rope, sect);
     desc.config = {
-        { "ggml.rope.neox", mode == GGML_ROPE_TYPE_NEOX ? "1" : "0" },
+        { "ggml.rope.neox", mode != GGML_ROPE_TYPE_NORMAL ? "1" : "0" },
+        { "ggml.rope.multi", std::to_string(ggml_hrx_rope_multi(mode)) },
         { "ggml.rope.freq_factors", ff != nullptr ? "1" : "0" },
         { "ggml.rope_norm.vec", vec ? "1" : "0" },
         { "ggml.rope_norm.wg_size", std::to_string(ggml_hrx_row_wg(a->ne[0], vec, 256)) },
@@ -466,6 +502,7 @@ bool ggml_hrx_op_rope_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * n
         {
             a->ne[0], a->ne[0] / 2, a->ne[1], a->ne[2], n_dims,
             ggml_hrx_ew_span(a), a->ne[0], ggml_hrx_ew_span(rope), pos->ne[0], ff != nullptr ? ff->ne[0] : 1,
+            sect[0], sect[1], sect[2], sect[3],
             ggml_hrx_f32_bits(ggml_get_op_params_f32(norm, 0)),
             ggml_hrx_f32_bits((float) std::log((double) freq_base)), ggml_hrx_f32_bits(freq_scale),
             ggml_hrx_f32_bits(attn_factor),
@@ -496,9 +533,12 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
     ggml_hrx_kernel_desc desc;
     desc.file   = "elementwise/rope.loom";
     desc.symbol = "ggml_rope_f32";
-    desc.libs   = { "motifs/math.loom" };
+    desc.libs   = { "motifs/math.loom", "motifs/rope.loom" };
+    int64_t sect[GGML_MROPE_SECTIONS];
+    ggml_hrx_rope_sections(node, sect);
     desc.config = {
-        { "ggml.rope.neox", mode == GGML_ROPE_TYPE_NEOX ? "1" : "0" },
+        { "ggml.rope.neox", mode != GGML_ROPE_TYPE_NORMAL ? "1" : "0" },
+        { "ggml.rope.multi", std::to_string(ggml_hrx_rope_multi(mode)) },
         { "ggml.rope.freq_factors", ff != nullptr ? "1" : "0" },
     };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
@@ -508,7 +548,7 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
         return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n / 4 },
             {
                 n / 4, node->ne[0] / 8, node->ne[1], node->ne[2], ggml_nelements(node),
-                pos->ne[0], ff != nullptr ? ff->ne[0] : 1,
+                pos->ne[0], ff != nullptr ? ff->ne[0] : 1, sect[0], sect[1], sect[2], sect[3],
                 ggml_hrx_f32_bits((float) std::log((double) freq_base)), ggml_hrx_f32_bits(freq_scale), ggml_hrx_f32_bits(attn_factor),
             },
             { a, pos, ff != nullptr ? ff : a, node });
@@ -518,7 +558,7 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
             n, node->ne[0] / 2, node->ne[1], node->ne[2], n_dims,
             as[0], as[1], as[2], as[3], ggml_hrx_ew_span(a),
             ds[0], ds[1], ds[2], ds[3], ggml_hrx_ew_span(node),
-            pos->ne[0], ff != nullptr ? ff->ne[0] : 1,
+            pos->ne[0], ff != nullptr ? ff->ne[0] : 1, sect[0], sect[1], sect[2], sect[3],
             ggml_hrx_f32_bits((float) std::log((double) freq_base)), ggml_hrx_f32_bits(freq_scale), ggml_hrx_f32_bits(attn_factor),
         },
         { a, pos, ff != nullptr ? ff : a, node });
