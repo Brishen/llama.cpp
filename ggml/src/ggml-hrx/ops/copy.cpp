@@ -208,3 +208,73 @@ bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         },
         { src, ids, node });
 }
+
+// REPEAT and CONCAT (copy/box.loom): values of 32 or 16 bits move without a change of the bits.
+
+static int ggml_hrx_box_elem(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_I32:  return 0;
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_I16:  return 1;
+        default:             return -1;
+    }
+}
+
+static bool ggml_hrx_box_tensor(const ggml_tensor * t, ggml_type type) {
+    int64_t s[GGML_MAX_DIMS];
+    return t->type == type && ggml_hrx_elem_strides(t, s) && s[0] < INT_MAX && s[1] < INT_MAX && s[2] < INT_MAX &&
+           s[3] < INT_MAX && ggml_hrx_fits_i32(t);
+}
+
+// Copies src, repeated to the box ne, into dst from the element offset d_base.
+static bool ggml_hrx_box_copy(ggml_backend_hrx_context * ctx, const ggml_tensor * src, const ggml_tensor * dst,
+                              const int64_t ne[GGML_MAX_DIMS], int64_t d_base) {
+    const int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
+    if (n == 0) {
+        return true;
+    }
+    int64_t ss[GGML_MAX_DIMS], ds[GGML_MAX_DIMS];
+    ggml_hrx_elem_strides(src, ss);
+    ggml_hrx_elem_strides(dst, ds);
+
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "copy/box.loom";
+    desc.symbol = "ggml_box_copy";
+    desc.config = { { "ggml.box.elem", std::to_string(ggml_hrx_box_elem(dst->type)) } };
+    desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, ne[0], ne[1], ne[2],
+            src->ne[0], src->ne[1], src->ne[2], src->ne[3], ss[0], ss[1], ss[2], ss[3], ggml_hrx_span(src),
+            d_base, ds[0], ds[1], ds[2], ds[3], ggml_hrx_span(dst),
+        },
+        { src, dst });
+}
+
+bool ggml_hrx_supports_repeat(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    const ggml_tensor * src = op->src[0];
+    return ggml_hrx_box_elem(op->type) >= 0 && ggml_hrx_box_tensor(src, op->type) && ggml_hrx_box_tensor(op, op->type) &&
+           ggml_can_repeat(src, op) && !ggml_is_empty(src);
+}
+
+bool ggml_hrx_op_repeat(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    return ggml_hrx_box_copy(ctx, node->src[0], node, node->ne, 0);
+}
+
+bool ggml_hrx_supports_concat(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    return ggml_hrx_box_elem(op->type) >= 0 && ggml_hrx_box_tensor(op->src[0], op->type) &&
+           ggml_hrx_box_tensor(op->src[1], op->type) && ggml_hrx_box_tensor(op, op->type);
+}
+
+bool ggml_hrx_op_concat(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * a   = node->src[0];
+    const ggml_tensor * b   = node->src[1];
+    const int           dim = ggml_get_op_params_i32(node, 0);
+    int64_t             ds[GGML_MAX_DIMS];
+    ggml_hrx_elem_strides(node, ds);
+    return ggml_hrx_box_copy(ctx, a, node, a->ne, 0) && ggml_hrx_box_copy(ctx, b, node, b->ne, a->ne[dim] * ds[dim]);
+}

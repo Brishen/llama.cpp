@@ -7,6 +7,12 @@
 bool ggml_hrx_supports_cpy(const ggml_hrx_device_context * dev, const ggml_tensor * op); // CPY DUP CONT
 bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
+// The values move without a change of the bits (ops/copy.cpp).
+bool ggml_hrx_supports_repeat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_repeat(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_concat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_concat(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
