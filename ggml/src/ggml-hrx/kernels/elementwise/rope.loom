@@ -10,6 +10,7 @@ config.decl @ggml.rope.freq_factors : %value: index where [range(%value, 0, 1)]
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
 target.decl @ggml_wave64
+target.decl @ggml_wave32
 
 func.def inline @ggml_hrx_rope_bits_f32(%bits: index) -> (f32) {
   %b = index.cast %bits : index to i32
@@ -175,6 +176,165 @@ kernel.def target(@ggml_wave64) export("ggml_rope_f32") @ggml_rope_f32(%n: index
             view.store %y1, %d_view[%d_off1] : f32, view<[%d_span]xf32>
           }
         }
+      }
+    }
+  }
+  kernel.return
+}
+
+// Contiguous form: src0 and dst hold rows of ne0 values in order, all values are rotated (n_dims = ne0), and ne0 is
+// a multiple of 8. One work item rotates the pairs j .. j + 3 of a row. n counts work items; q = ne0 / 8 of them
+// make a row.
+kernel.def target(@ggml_wave32) export("ggml_rope_f32_vec") @ggml_rope_f32_vec(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %q_in: index, %ne1_in: index, %ne2_in: index, %span_in: index, %pos_span_in: index, %ff_span_in: index, %log_base_bits: index, %fscale_bits: index, %mscale_bits: index, %src0: buffer, %pos: buffer, %ff: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 1, 268435455)] : index
+  %q = index.assume %q_in [range(%q_in, 1, 268435455)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %span = index.assume %span_in [range(%span_in, 8, 2147483640)] : index
+  %pos_span = index.assume %pos_span_in [range(%pos_span_in, 1, 2147483647)] : index
+  %ff_span = index.assume %ff_span_in [range(%ff_span_in, 1, 2147483647)] : index
+  %neox = config.get @ggml.rope.neox : index
+  %has_ff = config.get @ggml.rope.freq_factors : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %wg_base = index.mul %group, %wg_size : index
+  %i = index.add %wg_base, %item : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %zero_off = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %a_view = buffer.view %src0[%zero_off] : buffer -> view<[%span]xf32>
+  %d_view = buffer.view %dst[%zero_off] : buffer -> view<[%span]xf32>
+  scf.if %in_bounds {
+    %jq = index.rem %i, %q : index
+    %row = index.div %i, %q : index
+    %j = index.mul %jq, %c4 : index
+    %half = index.mul %q, %c4 : index
+    %ne0 = index.mul %q, %c8 : index
+    %r1 = index.div %row, %ne1 : index
+    %i2 = index.rem %r1, %ne2 : index
+    %row_base = index.mul %row, %ne0 : index
+    %is_neox = index.cmp ne, %neox, %c0 : index
+    // The two runs of 4 values: neox (j, j + half), normal (2j, 2j + 4).
+    %two_j = index.add %j, %j : index
+    %two_j4 = index.add %two_j, %c4 : index
+    %j_half = index.add %j, %half : index
+    %e_a = scf.select %is_neox, %j, %two_j : index
+    %e_b = scf.select %is_neox, %j_half, %two_j4 : index
+    %ia = index.add %row_base, %e_a : index
+    %ib = index.add %row_base, %e_b : index
+    %off_a = index.assume %ia [range(%ia, 0, 2147483640)] : index
+    %off_b = index.assume %ib [range(%ib, 0, 2147483640)] : index
+    %last_a = index.add %off_a, %c3 : index
+    %last_b = index.add %off_b, %c3 : index
+    %ok_a = index.cmp ult, %last_a, %span : index
+    scf.if %ok_a {
+      %ok_b = index.cmp ult, %last_b, %span : index
+      scf.if %ok_b {
+        %va = vector.load %a_view[%off_a] : view<[%span]xf32> -> vector<4xf32>
+        %vb = vector.load %a_view[%off_b] : view<[%span]xf32> -> vector<4xf32>
+        %pos_ok = index.cmp ult, %i2, %pos_span : index
+        %pf = scf.if %pos_ok -> (f32) {
+          %pos_view = buffer.view %pos[%zero_off] : buffer -> view<[%pos_span]xi32>
+          %pi = view.load %pos_view[%i2] : view<[%pos_span]xi32> -> i32
+          %pv = scalar.sitofp %pi : i32 to f32
+          scf.yield %pv : f32
+        } else {
+          %pz = scalar.constant 0.0 : f32
+          scf.yield %pz : f32
+        }
+        %one4 = vector.splatf 1.0 : vector<4xf32>
+        %ff_on = index.cmp ne, %has_ff, %c0 : index
+        %ff_v = scf.if %ff_on -> (vector<4xf32>) {
+          %j_a = index.assume %j [range(%j, 0, 2147483640)] : index
+          %j_last = index.add %j_a, %c3 : index
+          %ff_ok = index.cmp ult, %j_last, %ff_span : index
+          %fv = scf.if %ff_ok -> (vector<4xf32>) {
+            %ff_view = buffer.view %ff[%zero_off] : buffer -> view<[%ff_span]xf32>
+            %f = vector.load %ff_view[%j_a] : view<[%ff_span]xf32> -> vector<4xf32>
+            scf.yield %f : vector<4xf32>
+          } else {
+            scf.yield %one4 : vector<4xf32>
+          }
+          scf.yield %fv : vector<4xf32>
+        } else {
+          scf.yield %one4 : vector<4xf32>
+        }
+        // x0 and x1 of the 4 pairs.
+        %x0, %x1 = scf.if %is_neox -> (vector<4xf32>, vector<4xf32>) {
+          scf.yield %va, %vb : vector<4xf32>, vector<4xf32>
+        } else {
+          %a0 = vector.extract %va[0] : vector<4xf32> -> f32
+          %a1 = vector.extract %va[1] : vector<4xf32> -> f32
+          %a2 = vector.extract %va[2] : vector<4xf32> -> f32
+          %a3 = vector.extract %va[3] : vector<4xf32> -> f32
+          %b0 = vector.extract %vb[0] : vector<4xf32> -> f32
+          %b1 = vector.extract %vb[1] : vector<4xf32> -> f32
+          %b2 = vector.extract %vb[2] : vector<4xf32> -> f32
+          %b3 = vector.extract %vb[3] : vector<4xf32> -> f32
+          %even = vector.from_elements %a0, %a2, %b0, %b2 : vector<4xf32>
+          %odd = vector.from_elements %a1, %a3, %b1, %b3 : vector<4xf32>
+          scf.yield %even, %odd : vector<4xf32>, vector<4xf32>
+        }
+        %log_base = func.call @ggml_hrx_rope_bits_f32(%log_base_bits) : (index) -> (f32)
+        %freq_scale = func.call @ggml_hrx_rope_bits_f32(%fscale_bits) : (index) -> (f32)
+        %mscale = func.call @ggml_hrx_rope_bits_f32(%mscale_bits) : (index) -> (f32)
+        %nd_i = index.cast %ne0 : index to i32
+        %nd_f = scalar.sitofp %nd_i : i32 to f32
+        %minus_2_4 = vector.splatf -2.0 : vector<4xf32>
+        %nd4 = vector.splat %nd_f : vector<4xf32>
+        %log_base4 = vector.splat %log_base : vector<4xf32>
+        %pf4 = vector.splat %pf : vector<4xf32>
+        %freq_scale4 = vector.splat %freq_scale : vector<4xf32>
+        %mscale4 = vector.splat %mscale : vector<4xf32>
+        %one_i = scalar.constant 1 : i32
+        %j_i = index.cast %j : index to i32
+        %j4_i = vector.iota %j_i step %one_i : vector<4xi32>
+        %j_f = vector.sitofp %j4_i : vector<4xi32> to vector<4xf32>
+        %e_num = vector.mulf %minus_2_4, %j_f : vector<4xf32>
+        %expo = vector.divf %e_num, %nd4 : vector<4xf32>
+        %pw_arg = vector.mulf %expo, %log_base4 : vector<4xf32>
+        %pw = vector.expf<afn> %pw_arg : vector<4xf32>
+        %th0 = vector.mulf %pf4, %pw : vector<4xf32>
+        %th1 = vector.divf %th0, %ff_v : vector<4xf32>
+        %theta = vector.mulf %th1, %freq_scale4 : vector<4xf32>
+        %cs0 = vector.cosf<afn> %theta : vector<4xf32>
+        %sn0 = vector.sinf<afn> %theta : vector<4xf32>
+        %cs = vector.mulf %cs0, %mscale4 : vector<4xf32>
+        %sn = vector.mulf %sn0, %mscale4 : vector<4xf32>
+        %x0c = vector.mulf %x0, %cs : vector<4xf32>
+        %x1s = vector.mulf %x1, %sn : vector<4xf32>
+        %y0 = vector.subf %x0c, %x1s : vector<4xf32>
+        %x0s = vector.mulf %x0, %sn : vector<4xf32>
+        %x1c = vector.mulf %x1, %cs : vector<4xf32>
+        %y1 = vector.addf %x0s, %x1c : vector<4xf32>
+        %ra, %rb = scf.if %is_neox -> (vector<4xf32>, vector<4xf32>) {
+          scf.yield %y0, %y1 : vector<4xf32>, vector<4xf32>
+        } else {
+          %p0 = vector.extract %y0[0] : vector<4xf32> -> f32
+          %p1 = vector.extract %y0[1] : vector<4xf32> -> f32
+          %p2 = vector.extract %y0[2] : vector<4xf32> -> f32
+          %p3 = vector.extract %y0[3] : vector<4xf32> -> f32
+          %q0 = vector.extract %y1[0] : vector<4xf32> -> f32
+          %q1 = vector.extract %y1[1] : vector<4xf32> -> f32
+          %q2 = vector.extract %y1[2] : vector<4xf32> -> f32
+          %q3 = vector.extract %y1[3] : vector<4xf32> -> f32
+          %lo = vector.from_elements %p0, %q0, %p1, %q1 : vector<4xf32>
+          %hi = vector.from_elements %p2, %q2, %p3, %q3 : vector<4xf32>
+          scf.yield %lo, %hi : vector<4xf32>, vector<4xf32>
+        }
+        vector.store %ra, %d_view[%off_a] : vector<4xf32>, view<[%span]xf32>
+        vector.store %rb, %d_view[%off_b] : vector<4xf32>, view<[%span]xf32>
       }
     }
   }

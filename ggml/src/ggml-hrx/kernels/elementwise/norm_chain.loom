@@ -10,7 +10,9 @@ config.decl @ggml.nc.norm2 : %value: index where [range(%value, 0, 1)]
 // 1: the kernel also writes y as the f16 input copy of the tile matmuls (see matmul/x_f16.loom): row `row` of
 // x16_stride halves, with zeros after ne0. Needs norm2.
 config.decl @ggml.nc.x16 : %value: index where [range(%value, 0, 1)]
-config.decl @ggml.nc.wg_size : %value: index where [range(%value, 256, 1024), multiple_of(%value, 256)]
+config.decl @ggml.nc.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+// 1: a work item takes 4 values in each step. ne0 is a multiple of 4.
+config.decl @ggml.nc.vec : %value: index where [range(%value, 0, 1)]
 
 target.decl @ggml_wave64
 
@@ -48,6 +50,51 @@ func.def inline @ggml_hrx_nc_store(%buf: buffer, %span: index, %i: index, %v: f3
   scf.if %in {
     %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
     view.store %v, %view[%ia] : f32, view<[%span]xf32>
+  }
+  func.return
+}
+
+// 4 values from i, or zeros if the range is not in the buffer.
+func.def inline @ggml_hrx_nc_load4(%buf: buffer, %span: index, %i: index) -> (vector<4xf32>) {
+  %b0 = index.constant 0 : offset
+  %c3 = index.constant 3 : index
+  %ia = index.assume %i [range(%i, 0, 2147483640)] : index
+  %last = index.add %ia, %c3 : index
+  %in = index.cmp ult, %last, %span : index
+  %v = scf.if %in -> (vector<4xf32>) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = vector.load %view[%ia] : view<[%span]xf32> -> vector<4xf32>
+    scf.yield %x : vector<4xf32>
+  } else {
+    %z = vector.splatf 0.0 : vector<4xf32>
+    scf.yield %z : vector<4xf32>
+  }
+  func.return %v : vector<4xf32>
+}
+
+func.def inline @ggml_hrx_nc_store4(%buf: buffer, %span: index, %i: index, %v: vector<4xf32>) {
+  %b0 = index.constant 0 : offset
+  %c3 = index.constant 3 : index
+  %ia = index.assume %i [range(%i, 0, 2147483640)] : index
+  %last = index.add %ia, %c3 : index
+  %in = index.cmp ult, %last, %span : index
+  scf.if %in {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    vector.store %v, %view[%ia] : vector<4xf32>, view<[%span]xf32>
+  }
+  func.return
+}
+
+func.def inline @ggml_hrx_nc_store16_4(%buf: buffer, %span: index, %i: index, %v: vector<4xf32>) {
+  %b0 = index.constant 0 : offset
+  %c3 = index.constant 3 : index
+  %ia = index.assume %i [range(%i, 0, 2147483640)] : index
+  %last = index.add %ia, %c3 : index
+  %in = index.cmp ult, %last, %span : index
+  scf.if %in {
+    %h = vector.fptrunc %v : vector<4xf32> to vector<4xf16>
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf16>
+    vector.store %h, %view[%ia] : vector<4xf16>, view<[%span]xf16>
   }
   func.return
 }
@@ -94,62 +141,151 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_chain_f32") @ggml_rms_norm
   %s_loaded = func.call @ggml_hrx_nc_load(%s, %s_span, %c0) : (buffer, index, index) -> (f32)
   %sv = scf.select %has_scale, %s_loaded, %one_f : f32
 
-  // Pass 1: rms of a.
-  %p1 = scf.for %k = [%t to %ne0 step %step](%acc = %zero : f32) -> (f32) {
-    %ai = index.add %a_base, %k : index
-    %x = func.call @ggml_hrx_nc_load(%a, %a_span, %ai) : (buffer, index, index) -> (f32)
-    %v = scalar.fmaf %x, %x, %acc : f32
-    scf.yield %v : f32
-  }
-  %sum1 = kernel.workgroup.reduce<addf> %p1 : f32
-  %mean1 = scalar.divf %sum1, %n_f : f32
-  %eps1_i = index.cast %eps1_bits : index to i32
-  %eps1 = scalar.bitcast %eps1_i : i32 to f32
-  %me1 = scalar.addf %mean1, %eps1 : f32
-  %scale1 = scalar.rsqrtf %me1 : f32
-
-  // Pass 2: r = (a * scale1 * w1 + b) * s, stored; sum of r^2.
-  %p2 = scf.for %k = [%t to %ne0 step %step](%acc = %zero : f32) -> (f32) {
-    %ai = index.add %a_base, %k : index
-    %bi = index.add %b_base, %k : index
-    %ri = index.add %r_base, %k : index
-    %x = func.call @ggml_hrx_nc_load(%a, %a_span, %ai) : (buffer, index, index) -> (f32)
-    %wv = func.call @ggml_hrx_nc_load(%w1, %w1_span, %k) : (buffer, index, index) -> (f32)
-    %bv = func.call @ggml_hrx_nc_load(%b, %b_span, %bi) : (buffer, index, index) -> (f32)
-    %xs = scalar.mulf %x, %scale1 : f32
-    %xw = scalar.mulf %xs, %wv : f32
-    %sum = scalar.addf %xw, %bv : f32
-    %rv = scalar.mulf %sum, %sv : f32
-    func.call @ggml_hrx_nc_store(%r, %r_span, %ri, %rv) : (buffer, index, index, f32)
-    %v = scalar.fmaf %rv, %rv, %acc : f32
-    scf.yield %v : f32
-  }
-  scf.if %norm2 {
-    %sum2 = kernel.workgroup.reduce<addf> %p2 : f32
-    %mean2 = scalar.divf %sum2, %n_f : f32
-    %eps2_i = index.cast %eps2_bits : index to i32
-    %eps2 = scalar.bitcast %eps2_i : i32 to f32
-    %me2 = scalar.addf %mean2, %eps2 : f32
-    %scale2 = scalar.rsqrtf %me2 : f32
-    // Pass 3: y = r * scale2 * w2 (this work item's own values of r).
-    scf.for %k = [%t to %ne0 step %step] {
-      %ri = index.add %r_base, %k : index
-      %yi = index.add %y_base, %k : index
-      %rv = func.call @ggml_hrx_nc_load(%r, %r_span, %ri) : (buffer, index, index) -> (f32)
-      %wv = func.call @ggml_hrx_nc_load(%w2, %w2_span, %k) : (buffer, index, index) -> (f32)
-      %rs = scalar.mulf %rv, %scale2 : f32
-      %yv = scalar.mulf %rs, %wv : f32
-      func.call @ggml_hrx_nc_store(%y, %y_span, %yi, %yv) : (buffer, index, index, f32)
+  %vec_cfg = config.get @ggml.nc.vec : index
+  %vec = index.cmp ne, %vec_cfg, %c0 : index
+  scf.if %vec {
+    // The same passes with 4 values in each step. All work items run the same number of steps; a step past the
+    // row does nothing.
+    %c4 = index.constant 4 : index
+    %t4 = index.mul %t, %c4 : index
+    %step4 = index.mul %step, %c4 : index
+    %zero4 = vector.splatf 0.0 : vector<4xf32>
+    %q1 = scf.for %k0 = [%c0 to %ne0 step %step4](%acc = %zero4 : vector<4xf32>) -> (vector<4xf32>) {
+      %k = index.add %k0, %t4 : index
+      %in_row = index.cmp ult, %k, %ne0 : index
+      %next = scf.if %in_row -> (vector<4xf32>) {
+        %ai = index.add %a_base, %k : index
+        %x = func.call @ggml_hrx_nc_load4(%a, %a_span, %ai) : (buffer, index, index) -> (vector<4xf32>)
+        %v = vector.fmaf %x, %x, %acc : vector<4xf32>
+        scf.yield %v : vector<4xf32>
+      } else {
+        scf.yield %acc : vector<4xf32>
+      }
+      scf.yield %next : vector<4xf32>
+    }
+    %p1 = vector.reduce<addf> %q1, %zero : vector<4xf32>, f32
+    %sum1 = kernel.workgroup.reduce<addf> %p1 : f32
+    %mean1 = scalar.divf %sum1, %n_f : f32
+    %eps1_i = index.cast %eps1_bits : index to i32
+    %eps1 = scalar.bitcast %eps1_i : i32 to f32
+    %me1 = scalar.addf %mean1, %eps1 : f32
+    %scale1 = scalar.rsqrtf %me1 : f32
+    %scale1_4 = vector.splat %scale1 : vector<4xf32>
+    %sv4 = vector.splat %sv : vector<4xf32>
+    %q2 = scf.for %k0 = [%c0 to %ne0 step %step4](%acc = %zero4 : vector<4xf32>) -> (vector<4xf32>) {
+      %k = index.add %k0, %t4 : index
+      %in_row = index.cmp ult, %k, %ne0 : index
+      %next = scf.if %in_row -> (vector<4xf32>) {
+        %ai = index.add %a_base, %k : index
+        %bi = index.add %b_base, %k : index
+        %ri = index.add %r_base, %k : index
+        %x = func.call @ggml_hrx_nc_load4(%a, %a_span, %ai) : (buffer, index, index) -> (vector<4xf32>)
+        %wv = func.call @ggml_hrx_nc_load4(%w1, %w1_span, %k) : (buffer, index, index) -> (vector<4xf32>)
+        %bv = func.call @ggml_hrx_nc_load4(%b, %b_span, %bi) : (buffer, index, index) -> (vector<4xf32>)
+        %xs = vector.mulf %x, %scale1_4 : vector<4xf32>
+        %xw = vector.mulf %xs, %wv : vector<4xf32>
+        %sum = vector.addf %xw, %bv : vector<4xf32>
+        %rv = vector.mulf %sum, %sv4 : vector<4xf32>
+        func.call @ggml_hrx_nc_store4(%r, %r_span, %ri, %rv) : (buffer, index, index, vector<4xf32>)
+        %v = vector.fmaf %rv, %rv, %acc : vector<4xf32>
+        scf.yield %v : vector<4xf32>
+      } else {
+        scf.yield %acc : vector<4xf32>
+      }
+      scf.yield %next : vector<4xf32>
+    }
+    scf.if %norm2 {
+      %p2 = vector.reduce<addf> %q2, %zero : vector<4xf32>, f32
+      %sum2 = kernel.workgroup.reduce<addf> %p2 : f32
+      %mean2 = scalar.divf %sum2, %n_f : f32
+      %eps2_i = index.cast %eps2_bits : index to i32
+      %eps2 = scalar.bitcast %eps2_i : i32 to f32
+      %me2 = scalar.addf %mean2, %eps2 : f32
+      %scale2 = scalar.rsqrtf %me2 : f32
+      %scale2_4 = vector.splat %scale2 : vector<4xf32>
+      scf.for %k0 = [%c0 to %ne0 step %step4] {
+        %k = index.add %k0, %t4 : index
+        %in_row = index.cmp ult, %k, %ne0 : index
+        scf.if %in_row {
+          %ri = index.add %r_base, %k : index
+          %yi = index.add %y_base, %k : index
+          %rv = func.call @ggml_hrx_nc_load4(%r, %r_span, %ri) : (buffer, index, index) -> (vector<4xf32>)
+          %wv = func.call @ggml_hrx_nc_load4(%w2, %w2_span, %k) : (buffer, index, index) -> (vector<4xf32>)
+          %rs = vector.mulf %rv, %scale2_4 : vector<4xf32>
+          %yv = vector.mulf %rs, %wv : vector<4xf32>
+          func.call @ggml_hrx_nc_store4(%y, %y_span, %yi, %yv) : (buffer, index, index, vector<4xf32>)
+          scf.if %x16_on {
+            %hi = index.add %h_base, %k : index
+            func.call @ggml_hrx_nc_store16_4(%x16, %x16_span, %hi, %yv) : (buffer, index, index, vector<4xf32>)
+          }
+        }
+      }
       scf.if %x16_on {
-        %hi = index.add %h_base, %k : index
-        func.call @ggml_hrx_nc_store16(%x16, %x16_span, %hi, %yv) : (buffer, index, index, f32)
+        %pad0 = index.add %ne0, %t : index
+        scf.for %k = [%pad0 to %x16_stride step %step] {
+          %hi = index.add %h_base, %k : index
+          func.call @ggml_hrx_nc_store16(%x16, %x16_span, %hi, %zero) : (buffer, index, index, f32)
+        }
       }
     }
-    scf.if %x16_on {
-      %pad0 = index.add %ne0, %t : index
-      scf.for %k = [%pad0 to %x16_stride step %step] {
-        %hi = index.add %h_base, %k : index
-        func.call @ggml_hrx_nc_store16(%x16, %x16_span, %hi, %zero) : (buffer, index, index, f32)
+  } else {
+    // Pass 1: rms of a.
+    %p1 = scf.for %k = [%t to %ne0 step %step](%acc = %zero : f32) -> (f32) {
+      %ai = index.add %a_base, %k : index
+      %x = func.call @ggml_hrx_nc_load(%a, %a_span, %ai) : (buffer, index, index) -> (f32)
+      %v = scalar.fmaf %x, %x, %acc : f32
+      scf.yield %v : f32
+    }
+    %sum1 = kernel.workgroup.reduce<addf> %p1 : f32
+    %mean1 = scalar.divf %sum1, %n_f : f32
+    %eps1_i = index.cast %eps1_bits : index to i32
+    %eps1 = scalar.bitcast %eps1_i : i32 to f32
+    %me1 = scalar.addf %mean1, %eps1 : f32
+    %scale1 = scalar.rsqrtf %me1 : f32
+
+    // Pass 2: r = (a * scale1 * w1 + b) * s, stored; sum of r^2.
+    %p2 = scf.for %k = [%t to %ne0 step %step](%acc = %zero : f32) -> (f32) {
+      %ai = index.add %a_base, %k : index
+      %bi = index.add %b_base, %k : index
+      %ri = index.add %r_base, %k : index
+      %x = func.call @ggml_hrx_nc_load(%a, %a_span, %ai) : (buffer, index, index) -> (f32)
+      %wv = func.call @ggml_hrx_nc_load(%w1, %w1_span, %k) : (buffer, index, index) -> (f32)
+      %bv = func.call @ggml_hrx_nc_load(%b, %b_span, %bi) : (buffer, index, index) -> (f32)
+      %xs = scalar.mulf %x, %scale1 : f32
+      %xw = scalar.mulf %xs, %wv : f32
+      %sum = scalar.addf %xw, %bv : f32
+      %rv = scalar.mulf %sum, %sv : f32
+      func.call @ggml_hrx_nc_store(%r, %r_span, %ri, %rv) : (buffer, index, index, f32)
+      %v = scalar.fmaf %rv, %rv, %acc : f32
+      scf.yield %v : f32
+    }
+    scf.if %norm2 {
+      %sum2 = kernel.workgroup.reduce<addf> %p2 : f32
+      %mean2 = scalar.divf %sum2, %n_f : f32
+      %eps2_i = index.cast %eps2_bits : index to i32
+      %eps2 = scalar.bitcast %eps2_i : i32 to f32
+      %me2 = scalar.addf %mean2, %eps2 : f32
+      %scale2 = scalar.rsqrtf %me2 : f32
+      // Pass 3: y = r * scale2 * w2 (this work item's own values of r).
+      scf.for %k = [%t to %ne0 step %step] {
+        %ri = index.add %r_base, %k : index
+        %yi = index.add %y_base, %k : index
+        %rv = func.call @ggml_hrx_nc_load(%r, %r_span, %ri) : (buffer, index, index) -> (f32)
+        %wv = func.call @ggml_hrx_nc_load(%w2, %w2_span, %k) : (buffer, index, index) -> (f32)
+        %rs = scalar.mulf %rv, %scale2 : f32
+        %yv = scalar.mulf %rs, %wv : f32
+        func.call @ggml_hrx_nc_store(%y, %y_span, %yi, %yv) : (buffer, index, index, f32)
+        scf.if %x16_on {
+          %hi = index.add %h_base, %k : index
+          func.call @ggml_hrx_nc_store16(%x16, %x16_span, %hi, %yv) : (buffer, index, index, f32)
+        }
+      }
+      scf.if %x16_on {
+        %pad0 = index.add %ne0, %t : index
+        scf.for %k = [%pad0 to %x16_stride step %step] {
+          %hi = index.add %h_base, %k : index
+          func.call @ggml_hrx_nc_store16(%x16, %x16_span, %hi, %zero) : (buffer, index, index, f32)
+        }
       }
     }
   }

@@ -3,6 +3,7 @@ config.decl @ggml.cpy.dst_type : %value: index where [range(%value, 0, 3)]
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
 target.decl @ggml_wave64
+target.decl @ggml_wave32
 
 kernel.def target(@ggml_wave64) export("ggml_cpy_f32") @ggml_cpy_f32(%n: index) {
   %one = index.constant 1 : index
@@ -128,6 +129,49 @@ kernel.def target(@ggml_wave64) export("ggml_cpy_f32_stream") @ggml_cpy_f32_stre
     scf.if %ok {
       %x = vector.load %src_view[%j] : view<[%n]xf32> -> vector<4xf32>
       vector.store %x, %dst_view[%j] : vector<4xf32>, view<[%n]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Contiguous form of ggml_cpy_f32: src and dst hold n values in order. n is a multiple of 4. dst is f32 or f16.
+// One work item copies 4 values.
+kernel.def target(@ggml_wave32) export("ggml_cpy_f32_vec") @ggml_cpy_f32_vec(%n: index) {
+  %one = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %per_group = index.mul %wg_size, %c4 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %src: buffer, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %dst_type = config.get @ggml.cpy.dst_type : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %i_raw = index.mul %lane, %c4 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_bounds = index.cmp ult, %i_last, %n : index
+  %zero = index.constant 0 : offset
+  %src_view = buffer.view %src[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %x = vector.load %src_view[%i] : view<[%n]xf32> -> vector<4xf32>
+    %is_f16 = index.cmp eq, %dst_type, %c1 : index
+    scf.if %is_f16 {
+      %h = vector.fptrunc %x : vector<4xf32> to vector<4xf16>
+      %dst_f16 = buffer.view %dst[%zero] : buffer -> view<[%n]xf16>
+      vector.store %h, %dst_f16[%i] : vector<4xf16>, view<[%n]xf16>
+    } else {
+      %dst_f32 = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+      vector.store %x, %dst_f32[%i] : vector<4xf32>, view<[%n]xf32>
     }
   }
   kernel.return

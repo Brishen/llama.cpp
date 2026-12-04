@@ -55,14 +55,22 @@ bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     const ggml_tensor * src    = node->src[0];
     const ggml_tensor * dst    = node;
     const int64_t       n      = ggml_nelements(dst);
-    const bool          stream = dst->type == GGML_TYPE_F32 && n % 4 == 0 && ggml_is_contiguous(src) && ggml_is_contiguous(dst);
-    const int64_t       groups = stream ? ggml_hrx_stream_groups(ctx->device, n) : 0;
+    const bool          vec4   = n > 0 && n % 4 == 0 && ggml_is_contiguous(src) && ggml_is_contiguous(dst);
+    const int64_t       groups = vec4 && dst->type == GGML_TYPE_F32 ? ggml_hrx_stream_groups(ctx->device, n) : 0;
     if (groups > 0) {
         ggml_hrx_kernel_desc desc;
         desc.file   = "copy/cpy_f32.loom";
         desc.symbol = "ggml_cpy_f32_stream";
         desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
         return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { groups }, { n, groups }, { src, dst });
+    }
+    if (vec4) {
+        ggml_hrx_kernel_desc desc;
+        desc.file   = "copy/cpy_f32.loom";
+        desc.symbol = "ggml_cpy_f32_vec";
+        desc.config = { { "ggml.cpy.dst_type", std::to_string(ggml_hrx_cpy_dst_code(dst->type)) } };
+        desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n }, { n }, { src, dst });
     }
 
     int64_t ss[GGML_MAX_DIMS];
@@ -182,14 +190,18 @@ bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     ggml_hrx_kernel_desc desc;
     desc.file   = "rows/set_rows_f32.loom";
     desc.symbol = "ggml_set_rows_f32";
-    desc.config = { { "ggml.set_rows.dst_type", std::to_string(ggml_hrx_cpy_dst_code(node->type)) } };
+    // A work item moves 4 values of a row if dim 0 is contiguous.
+    const bool    vec   = src->ne[0] % 4 == 0 && ss[0] == 1 && ds[0] == 1;
+    const int64_t width = vec ? 4 : 1;
+    desc.config = { { "ggml.set_rows.dst_type", std::to_string(ggml_hrx_cpy_dst_code(node->type)) },
+                    { "ggml.set_rows.vec", vec ? "1" : "0" } };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
 
     // node is the dst view. Its binding covers only the rows that the kernel can write.
-    return ggml_hrx_dispatch(ctx, kernel, { n },
+    return ggml_hrx_dispatch(ctx, kernel, { n / width },
         {
-            n, src->ne[0], src->ne[1], src->ne[2],
+            n / width, src->ne[0] / width, src->ne[1], src->ne[2],
             ss[0], ss[1], ss[2], ss[3], ggml_hrx_span(src),
             ids->ne[1], ids->ne[2], is[0], is[1], is[2], ggml_hrx_span(ids),
             node->ne[1], ds[0], ds[1], ds[2], ds[3], ggml_hrx_span(node),

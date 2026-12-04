@@ -8,7 +8,10 @@ config.decl @ggml.norm.fuse_mul : %value: index where [range(%value, 0, 1)]
 config.decl @ggml.norm.x16 : %value: index where [range(%value, 0, 1)]
 
 // Work items of the workgroup of a row: 256, or 1024 for wide rows with few rows (decode).
-config.decl @ggml.norm.wg_size : %value: index where [range(%value, 256, 1024), multiple_of(%value, 256)]
+config.decl @ggml.norm.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+// 1: a work item takes 4 values in each step. ne0 is a multiple of 4.
+config.decl @ggml.norm.vec : %value: index where [range(%value, 0, 1)]
 
 target.decl @ggml_wave64
 
@@ -85,18 +88,49 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %w_view = buffer.view %weight[%zero_off] : buffer -> view<[%w_span]xf32>
   %x16_on = index.cmp ne, %x16_cfg, %c0 : index
   %h_base = index.mul %row, %x16_stride : index
-  %partial = scf.for %k = [%t to %ne0 step %c256](%acc = %zero : f32) -> (f32) {
-    %idx = index.add %a_base, %k : index
-    %off = index.assume %idx [range(%idx, 0, 2147483646)] : index
-    %in = index.cmp ult, %off, %a_span : index
-    %next = scf.if %in -> (f32) {
-      %x = view.load %a_view[%off] : view<[%a_span]xf32> -> f32
-      %v = scalar.fmaf %x, %x, %acc : f32
-      scf.yield %v : f32
-    } else {
-      scf.yield %acc : f32
+  %vec_cfg = config.get @ggml.norm.vec : index
+  %vec = index.cmp ne, %vec_cfg, %c0 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %t4 = index.mul %t, %c4 : index
+  %step4 = index.mul %c256, %c4 : index
+  %partial = scf.if %vec -> (f32) {
+    %zero4 = vector.splatf 0.0 : vector<4xf32>
+    // All work items run the same number of steps. A step past the row does nothing.
+    %p4 = scf.for %k0 = [%c0 to %ne0 step %step4](%acc = %zero4 : vector<4xf32>) -> (vector<4xf32>) {
+      %k = index.add %k0, %t4 : index
+      %idx = index.add %a_base, %k : index
+      %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
+      %last = index.add %off, %c3 : index
+      %in_row = index.cmp ult, %k, %ne0 : index
+      %in_span = index.cmp ult, %last, %a_span : index
+      %in = scf.select %in_row, %in_span, %in_row : i1
+      %next = scf.if %in -> (vector<4xf32>) {
+        %x = vector.load %a_view[%off] : view<[%a_span]xf32> -> vector<4xf32>
+        %v = vector.fmaf %x, %x, %acc : vector<4xf32>
+        scf.yield %v : vector<4xf32>
+      } else {
+        scf.yield %acc : vector<4xf32>
+      }
+      scf.yield %next : vector<4xf32>
     }
-    scf.yield %next : f32
+    %p = vector.reduce<addf> %p4, %zero : vector<4xf32>, f32
+    scf.yield %p : f32
+  } else {
+    %p = scf.for %k = [%t to %ne0 step %c256](%acc = %zero : f32) -> (f32) {
+      %idx = index.add %a_base, %k : index
+      %off = index.assume %idx [range(%idx, 0, 2147483646)] : index
+      %in = index.cmp ult, %off, %a_span : index
+      %next = scf.if %in -> (f32) {
+        %x = view.load %a_view[%off] : view<[%a_span]xf32> -> f32
+        %v = scalar.fmaf %x, %x, %acc : f32
+        scf.yield %v : f32
+      } else {
+        scf.yield %acc : f32
+      }
+      scf.yield %next : f32
+    }
+    scf.yield %p : f32
   }
   %sum = kernel.workgroup.reduce<addf> %partial : f32
   %n_f = index.cast %ne0 : index to i32
@@ -107,7 +141,59 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%
   %me = scalar.addf %mean, %eps : f32
   %scale = scalar.rsqrtf %me : f32
   scf.if %ok {
-    scf.for %k = [%t to %ne0 step %c256] {
+    // With vec, the 1-value loop below has no steps.
+    %k_first = scf.select %vec, %ne0, %t : index
+    scf.if %vec {
+      %scale4 = vector.splat %scale : vector<4xf32>
+      scf.for %k0 = [%c0 to %ne0 step %step4] {
+        %k = index.add %k0, %t4 : index
+        %ai = index.add %a_base, %k : index
+        %di = index.add %d_base, %k : index
+        %wi = index.add %w_base, %k : index
+        %a_off = index.assume %ai [range(%ai, 0, 2147483640)] : index
+        %d_off = index.assume %di [range(%di, 0, 2147483640)] : index
+        %w_off = index.assume %wi [range(%wi, 0, 2147483640)] : index
+        %a_last = index.add %a_off, %c3 : index
+        %d_last = index.add %d_off, %c3 : index
+        %w_last = index.add %w_off, %c3 : index
+        %in_row = index.cmp ult, %k, %ne0 : index
+        %a_in_span = index.cmp ult, %a_last, %a_span : index
+        %a_in = scf.select %in_row, %a_in_span, %in_row : i1
+        scf.if %a_in {
+          %d_in = index.cmp ult, %d_last, %d_span : index
+          scf.if %d_in {
+            %x = vector.load %a_view[%a_off] : view<[%a_span]xf32> -> vector<4xf32>
+            %y = vector.mulf %x, %scale4 : vector<4xf32>
+            %r = scf.if %no_fuse -> (vector<4xf32>) {
+              scf.yield %y : vector<4xf32>
+            } else {
+              %w_in2 = index.cmp ult, %w_last, %w_span : index
+              %wy = scf.if %w_in2 -> (vector<4xf32>) {
+                %wv = vector.load %w_view[%w_off] : view<[%w_span]xf32> -> vector<4xf32>
+                %p = vector.mulf %y, %wv : vector<4xf32>
+                scf.yield %p : vector<4xf32>
+              } else {
+                scf.yield %y : vector<4xf32>
+              }
+              scf.yield %wy : vector<4xf32>
+            }
+            vector.store %r, %d_view[%d_off] : vector<4xf32>, view<[%d_span]xf32>
+            scf.if %x16_on {
+              %hi = index.add %h_base, %k : index
+              %h_off = index.assume %hi [range(%hi, 0, 2147483640)] : index
+              %h_last = index.add %h_off, %c3 : index
+              %h_in = index.cmp ult, %h_last, %x16_span : index
+              scf.if %h_in {
+                %h = vector.fptrunc %r : vector<4xf32> to vector<4xf16>
+                %h_view = buffer.view %x16[%zero_off] : buffer -> view<[%x16_span]xf16>
+                vector.store %h, %h_view[%h_off] : vector<4xf16>, view<[%x16_span]xf16>
+              }
+            }
+          }
+        }
+      }
+    }
+    scf.for %k = [%k_first to %ne0 step %c256] {
       %ai = index.add %a_base, %k : index
       %di = index.add %d_base, %k : index
       %wi = index.add %w_base, %k : index
