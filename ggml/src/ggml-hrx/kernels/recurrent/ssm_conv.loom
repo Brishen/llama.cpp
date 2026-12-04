@@ -3,6 +3,9 @@
 // the sequences of src (stride s3, in elements).
 // dst[i1, i2, i3] = sum over i0 < nc of src[i2 + i0, i1, i3] * w[i0, i1]. One work item computes one value.
 
+// 1: nc is 4. The 4 values of a window and of the kernel are one load each.
+config.decl @ggml.ssm_conv.k4 : %value: index where [range(%value, 0, 1)]
+
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
 target.decl @ggml_wave64
@@ -47,24 +50,48 @@ kernel.def target(@ggml_wave64) export("ggml_ssm_conv_f32") @ggml_ssm_conv_f32(%
     %so13 = index.add %so3, %so1 : index
     %s_base = index.add %so13, %i2 : index
     %w_base = index.mul %i1, %nc : index
-    %sum = scf.for %i0 = [%c0 to %nc step %c1](%acc = %zero : f32) -> (f32) {
-      %si_raw = index.add %s_base, %i0 : index
-      %wi_raw = index.add %w_base, %i0 : index
-      %si = index.assume %si_raw [range(%si_raw, 0, 2147483646)] : index
-      %wi = index.assume %wi_raw [range(%wi_raw, 0, 2147483646)] : index
-      %s_ok = index.cmp ult, %si, %s_span : index
-      %w_ok = index.cmp ult, %wi, %w_span : index
-      %ok = scalar.andi %s_ok, %w_ok : i1
-      %next = scf.if %ok -> (f32) {
-        %x = view.load %s_view[%si] : view<[%s_span]xf32> -> f32
-        %c = view.load %w_view[%wi] : view<[%w_span]xf32> -> f32
-        %xc = scalar.mulf %x, %c : f32
-        %a = scalar.addf %acc, %xc : f32
-        scf.yield %a : f32
+    %k4_cfg = config.get @ggml.ssm_conv.k4 : index
+    %k4 = index.cmp ne, %k4_cfg, %c0 : index
+    %sum = scf.if %k4 -> (f32) {
+      %c3 = index.constant 3 : index
+      %sb = index.assume %s_base [range(%s_base, 0, 2147483640)] : index
+      %wb = index.assume %w_base [range(%w_base, 0, 2147483640)] : index
+      %s_last = index.add %sb, %c3 : index
+      %w_last = index.add %wb, %c3 : index
+      %s_in = index.cmp ult, %s_last, %s_span : index
+      %w_in = index.cmp ult, %w_last, %w_span : index
+      %both = scalar.andi %s_in, %w_in : i1
+      %r = scf.if %both -> (f32) {
+        %x4 = vector.load %s_view[%sb] : view<[%s_span]xf32> -> vector<4xf32>
+        %c4 = vector.load %w_view[%wb] : view<[%w_span]xf32> -> vector<4xf32>
+        %p4 = vector.mulf %x4, %c4 : vector<4xf32>
+        %v = vector.reduce<addf> %p4, %zero : vector<4xf32>, f32
+        scf.yield %v : f32
       } else {
-        scf.yield %acc : f32
+        scf.yield %zero : f32
       }
-      scf.yield %next : f32
+      scf.yield %r : f32
+    } else {
+      %acc_n = scf.for %i0 = [%c0 to %nc step %c1](%acc = %zero : f32) -> (f32) {
+        %si_raw = index.add %s_base, %i0 : index
+        %wi_raw = index.add %w_base, %i0 : index
+        %si = index.assume %si_raw [range(%si_raw, 0, 2147483646)] : index
+        %wi = index.assume %wi_raw [range(%wi_raw, 0, 2147483646)] : index
+        %s_ok = index.cmp ult, %si, %s_span : index
+        %w_ok = index.cmp ult, %wi, %w_span : index
+        %ok = scalar.andi %s_ok, %w_ok : i1
+        %next = scf.if %ok -> (f32) {
+          %x = view.load %s_view[%si] : view<[%s_span]xf32> -> f32
+          %c = view.load %w_view[%wi] : view<[%w_span]xf32> -> f32
+          %xc = scalar.mulf %x, %c : f32
+          %a = scalar.addf %acc, %xc : f32
+          scf.yield %a : f32
+        } else {
+          scf.yield %acc : f32
+        }
+        scf.yield %next : f32
+      }
+      scf.yield %acc_n : f32
     }
     view.store %sum, %d_view[%i] : f32, view<[%n]xf32>
   }

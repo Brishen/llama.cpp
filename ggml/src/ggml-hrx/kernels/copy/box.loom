@@ -5,6 +5,12 @@
 // The element: 0: 32 bits (f32, i32), 1: 16 bits (f16, bf16, i16).
 config.decl @ggml.box.elem : %value: index where [range(%value, 0, 1)]
 
+// 1: the box is larger than src and the src index is the box index modulo the src size (REPEAT).
+config.decl @ggml.box.repeat : %value: index where [range(%value, 0, 1)]
+
+// The dims of the box that are not 1 are the first `dims` dims. The index of the others is 0, without a division.
+config.decl @ggml.box.dims : %value: index where [range(%value, 1, 4)]
+
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
 target.decl @ggml_wave64
@@ -50,16 +56,45 @@ kernel.def target(@ggml_wave64) export("ggml_box_copy") @ggml_box_copy(%n: index
   %i = index.add %base, %item : index
   %in_bounds = index.cmp ult, %i, %n : index
   scf.if %in_bounds {
-    %i0 = index.rem %i, %b0 : index
-    %q0 = index.div %i, %b0 : index
-    %i1 = index.rem %q0, %b1 : index
-    %q1 = index.div %q0, %b1 : index
-    %i2 = index.rem %q1, %b2 : index
-    %i3 = index.div %q1, %b2 : index
-    %a0 = index.rem %i0, %sn0 : index
-    %a1 = index.rem %i1, %sn1 : index
-    %a2 = index.rem %i2, %sn2 : index
-    %a3 = index.rem %i3, %sn3 : index
+    %dims = config.get @ggml.box.dims : index
+    %c1 = index.constant 1 : index
+    %c2 = index.constant 2 : index
+    %c3 = index.constant 3 : index
+    %one_dim = index.cmp eq, %dims, %c1 : index
+    %i0, %q0 = scf.if %one_dim -> (index, index) {
+      scf.yield %i, %c0 : index, index
+    } else {
+      %r = index.rem %i, %b0 : index
+      %q = index.div %i, %b0 : index
+      scf.yield %r, %q : index, index
+    }
+    %le2 = index.cmp ule, %dims, %c2 : index
+    %i1, %q1 = scf.if %le2 -> (index, index) {
+      scf.yield %q0, %c0 : index, index
+    } else {
+      %r = index.rem %q0, %b1 : index
+      %q = index.div %q0, %b1 : index
+      scf.yield %r, %q : index, index
+    }
+    %le3 = index.cmp ule, %dims, %c3 : index
+    %i2, %i3 = scf.if %le3 -> (index, index) {
+      scf.yield %q1, %c0 : index, index
+    } else {
+      %r = index.rem %q1, %b2 : index
+      %q = index.div %q1, %b2 : index
+      scf.yield %r, %q : index, index
+    }
+    %repeat_cfg = config.get @ggml.box.repeat : index
+    %repeat = index.cmp ne, %repeat_cfg, %c0 : index
+    %a0, %a1, %a2, %a3 = scf.if %repeat -> (index, index, index, index) {
+      %r0 = index.rem %i0, %sn0 : index
+      %r1 = index.rem %i1, %sn1 : index
+      %r2 = index.rem %i2, %sn2 : index
+      %r3 = index.rem %i3, %sn3 : index
+      scf.yield %r0, %r1, %r2, %r3 : index, index, index, index
+    } else {
+      scf.yield %i0, %i1, %i2, %i3 : index, index, index, index
+    }
     %so0 = index.mul %a0, %s0 : index
     %so1 = index.mul %a1, %s1 : index
     %so2 = index.mul %a2, %s2 : index

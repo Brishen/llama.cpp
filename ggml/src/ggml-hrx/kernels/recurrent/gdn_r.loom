@@ -1,0 +1,298 @@
+// GATED_DELTA_NET for state rows of 128 values, with the row in registers. Same op, tensors and launch values as
+// recurrent/gdn.loom (see there for the math, the replay and the state slots).
+// A workgroup is one subgroup of 32: 8 rows of one head of one sequence, and 4 work items for each row. Work item
+// (row, part) keeps the values 32 part .. 32 part + 31 of the row in a vector<32xf32> for all tokens. The 4 parts
+// of a row add their part of each dot product with 2 exchanges in the subgroup. No workgroup memory.
+
+// 1: replay.
+config.decl @ggml.gdn.replay : %value: index where [range(%value, 0, 1)]
+
+target.decl @ggml_wave32
+
+func.def inline @ggml_hrx_gdr_at(%i1: index, %i2: index, %i3: index, %s1: index, %s2: index, %s3: index) -> (index) {
+  %o1 = index.mul %i1, %s1 : index
+  %o2 = index.mul %i2, %s2 : index
+  %o3 = index.mul %i3, %s3 : index
+  %o12 = index.add %o1, %o2 : index
+  %o = index.add %o12, %o3 : index
+  func.return %o : index
+}
+
+// The value at i, or 0 if i is not in the buffer.
+func.def inline @ggml_hrx_gdr_load(%buf: buffer, %span: index, %i_raw: index) -> (f32) {
+  %b0 = index.constant 0 : offset
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483646)] : index
+  %ok = index.cmp ult, %i, %span : index
+  %v = scf.if %ok -> (f32) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = view.load %view[%i] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    %z = scalar.constant 0.0 : f32
+    scf.yield %z : f32
+  }
+  func.return %v : f32
+}
+
+// The 32 values from i, or zeros if they are not all in the buffer.
+func.def inline @ggml_hrx_gdr_load32(%buf: buffer, %span: index, %i_raw: index) -> (vector<32xf32>) {
+  %c0 = index.constant 0 : index
+  %c31 = index.constant 31 : index
+  %b4 = index.constant 4 : offset
+  %i = index.assume %i_raw [range(%i_raw, 0, 536870000)] : index
+  %last = index.add %i, %c31 : index
+  %ok = index.cmp ult, %last, %span : index
+  %v = scf.if %ok -> (vector<32xf32>) {
+    %byte = index.scale %i, %b4 : index, offset -> offset
+    %view = buffer.view %buf[%byte] : buffer -> view<32xf32>
+    %x = vector.load %view[%c0] : view<32xf32> -> vector<32xf32>
+    scf.yield %x : vector<32xf32>
+  } else {
+    %z = vector.splatf 0.0 : vector<32xf32>
+    scf.yield %z : vector<32xf32>
+  }
+  func.return %v : vector<32xf32>
+}
+
+func.def inline @ggml_hrx_gdr_store32(%buf: buffer, %span: index, %i_raw: index, %v: vector<32xf32>) {
+  %c0 = index.constant 0 : index
+  %c31 = index.constant 31 : index
+  %b4 = index.constant 4 : offset
+  %i = index.assume %i_raw [range(%i_raw, 0, 536870000)] : index
+  %last = index.add %i, %c31 : index
+  %ok = index.cmp ult, %last, %span : index
+  scf.if %ok {
+    %byte = index.scale %i, %b4 : index, offset -> offset
+    %view = buffer.view %buf[%byte] : buffer -> view<32xf32>
+    vector.store %v, %view[%c0] : vector<32xf32>, view<32xf32>
+  }
+  func.return
+}
+
+// The sum of x over the 4 work items of a row (lanes 4 r .. 4 r + 3).
+func.def inline @ggml_hrx_gdr_row_sum(%x: f32) -> (f32) {
+  %d1 = scalar.constant 1 : i32
+  %d2 = scalar.constant 2 : i32
+  %w = scalar.constant 32 : i32
+  %r1, %u1 = kernel.subgroup.shuffle<xor> %x, %d1, %w : f32, i32, i32
+  %s1 = scalar.addf %x, %r1 : f32
+  %r2, %u2 = kernel.subgroup.shuffle<xor> %s1, %d2, %w : f32, i32, i32
+  %s2 = scalar.addf %s1, %r2 : f32
+  func.return %s2 : f32
+}
+
+// One token for this part of the row: M *= eg, d = (vv - dot(M, k)) * bv, M += d * k. Returns the new part.
+func.def inline @ggml_hrx_gdr_step(%m: vector<32xf32>, %kv: vector<32xf32>, %eg: f32, %vv: f32, %bv: f32) -> (vector<32xf32>) {
+  %zero = scalar.constant 0.0 : f32
+  %eg32 = vector.splat %eg : vector<32xf32>
+  %ms = vector.mulf %m, %eg32 : vector<32xf32>
+  %p = vector.mulf %ms, %kv : vector<32xf32>
+  %dot_part = vector.reduce<addf> %p, %zero : vector<32xf32>, f32
+  %dot = func.call @ggml_hrx_gdr_row_sum(%dot_part) : (f32) -> (f32)
+  %diff = scalar.subf %vv, %dot : f32
+  %d = scalar.mulf %diff, %bv : f32
+  %d32 = vector.splat %d : vector<32xf32>
+  %m2 = vector.fmaf %kv, %d32, %ms : vector<32xf32>
+  func.return %m2 : vector<32xf32>
+}
+
+kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_r_f32") @ggml_gated_delta_net_r_f32(%blocks: index, %heads: index, %seqs: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 32 : index
+  kernel.launch.config workgroups(%blocks, %heads, %seqs) workgroup_size(%wg, %one, %one) : index
+} launch(%s_in: index, %h_in: index, %n_tokens_in: index, %n_seqs_in: index, %hq_in: index, %hk_in: index, %n_slots_in: index,
+         %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index,
+         %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index,
+         %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index,
+         %g1_in: index, %g2_in: index, %g3_in: index, %g_span_in: index,
+         %e1_in: index, %e2_in: index, %e3_in: index, %e_span_in: index,
+         %st3_in: index, %st_span_in: index, %d_span_in: index,
+         %n_pend_in: index, %keep_in: index,
+         %pk1_in: index, %pk2_in: index, %pk3_in: index, %pk_span_in: index,
+         %pv1_in: index, %pv2_in: index, %pv3_in: index, %pv_span_in: index,
+         %pg1_in: index, %pg2_in: index, %pg3_in: index, %pg_span_in: index, %nr_span_in: index,
+         %q: buffer, %k: buffer, %v: buffer, %g: buffer, %beta: buffer, %state: buffer,
+         %pk: buffer, %pv: buffer, %pgb: buffer, %n_rep: buffer, %dst: buffer) {
+  %s = index.assume %s_in [range(%s_in, 128, 128)] : index
+  %h = index.assume %h_in [range(%h_in, 1, 65535)] : index
+  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 2147483646)] : index
+  %n_seqs = index.assume %n_seqs_in [range(%n_seqs_in, 1, 65535)] : index
+  %hq = index.assume %hq_in [range(%hq_in, 1, 65535)] : index
+  %hk = index.assume %hk_in [range(%hk_in, 1, 65535)] : index
+  %n_slots = index.assume %n_slots_in [range(%n_slots_in, 1, 65535)] : index
+  %q1 = index.assume %q1_in [range(%q1_in, 0, 2147483646)] : index
+  %q2 = index.assume %q2_in [range(%q2_in, 0, 2147483646)] : index
+  %q3 = index.assume %q3_in [range(%q3_in, 0, 2147483646)] : index
+  %q_span = index.assume %q_span_in [range(%q_span_in, 1, 2147483646)] : index
+  %k1 = index.assume %k1_in [range(%k1_in, 0, 2147483646)] : index
+  %k2 = index.assume %k2_in [range(%k2_in, 0, 2147483646)] : index
+  %k3 = index.assume %k3_in [range(%k3_in, 0, 2147483646)] : index
+  %k_span = index.assume %k_span_in [range(%k_span_in, 1, 2147483646)] : index
+  %v1 = index.assume %v1_in [range(%v1_in, 0, 2147483646)] : index
+  %v2 = index.assume %v2_in [range(%v2_in, 0, 2147483646)] : index
+  %v3 = index.assume %v3_in [range(%v3_in, 0, 2147483646)] : index
+  %v_span = index.assume %v_span_in [range(%v_span_in, 1, 2147483646)] : index
+  %g1 = index.assume %g1_in [range(%g1_in, 0, 2147483646)] : index
+  %g2 = index.assume %g2_in [range(%g2_in, 0, 2147483646)] : index
+  %g3 = index.assume %g3_in [range(%g3_in, 0, 2147483646)] : index
+  %g_span = index.assume %g_span_in [range(%g_span_in, 1, 2147483646)] : index
+  %e1 = index.assume %e1_in [range(%e1_in, 0, 2147483646)] : index
+  %e2 = index.assume %e2_in [range(%e2_in, 0, 2147483646)] : index
+  %e3 = index.assume %e3_in [range(%e3_in, 0, 2147483646)] : index
+  %e_span = index.assume %e_span_in [range(%e_span_in, 1, 2147483646)] : index
+  %st3 = index.assume %st3_in [range(%st3_in, 0, 2147483646)] : index
+  %st_span = index.assume %st_span_in [range(%st_span_in, 1, 2147483646)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
+  %n_pend = index.assume %n_pend_in [range(%n_pend_in, 0, 1073741823)] : index
+  %keep_x = index.assume %keep_in [range(%keep_in, 0, 1)] : index
+  %pk1 = index.assume %pk1_in [range(%pk1_in, 0, 2147483646)] : index
+  %pk2 = index.assume %pk2_in [range(%pk2_in, 0, 2147483646)] : index
+  %pk3 = index.assume %pk3_in [range(%pk3_in, 0, 2147483646)] : index
+  %pk_span = index.assume %pk_span_in [range(%pk_span_in, 1, 2147483646)] : index
+  %pv1 = index.assume %pv1_in [range(%pv1_in, 0, 2147483646)] : index
+  %pv2 = index.assume %pv2_in [range(%pv2_in, 0, 2147483646)] : index
+  %pv3 = index.assume %pv3_in [range(%pv3_in, 0, 2147483646)] : index
+  %pv_span = index.assume %pv_span_in [range(%pv_span_in, 1, 2147483646)] : index
+  %pg1 = index.assume %pg1_in [range(%pg1_in, 0, 2147483646)] : index
+  %pg2 = index.assume %pg2_in [range(%pg2_in, 0, 2147483646)] : index
+  %pg3 = index.assume %pg3_in [range(%pg3_in, 0, 2147483646)] : index
+  %pg_span = index.assume %pg_span_in [range(%pg_span_in, 1, 2147483646)] : index
+  %nr_span = index.assume %nr_span_in [range(%nr_span_in, 1, 2147483646)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %blk = kernel.workgroup.id<x> : index
+  %iv1 = kernel.workgroup.id<y> : index
+  %iv3 = kernel.workgroup.id<z> : index
+  %part = index.rem %lane, %c4 : index
+  %r = index.div %lane, %c4 : index
+  %j0 = index.mul %blk, %c8 : index
+  %j = index.add %j0, %r : index
+  %eo = index.mul %part, %c32 : index
+  %first = index.cmp eq, %part, %c0 : index
+  %iq1 = index.rem %iv1, %hq : index
+  %ik1 = index.rem %iv1, %hk : index
+  %keep = index.cmp ne, %keep_x, %c0 : index
+
+  %ss = index.mul %s, %s : index
+  %sh = index.mul %s, %h : index
+  %seq_h = index.mul %iv3, %h : index
+  %seq_head = index.add %seq_h, %iv1 : index
+  // This part of row j of this head in the state tensors.
+  %row_in_head = index.mul %j, %s : index
+  %part_in_head = index.add %row_in_head, %eo : index
+  %st_seq = index.mul %iv3, %st3 : index
+  %st_head = index.mul %iv1, %ss : index
+  %st_sh = index.add %st_seq, %st_head : index
+  %st_i = index.add %st_sh, %part_in_head : index
+  %ssh = index.mul %ss, %h : index
+  %snap_size = index.mul %ssh, %n_seqs : index
+  %sht = index.mul %sh, %n_tokens : index
+  %scores = index.mul %sht, %n_seqs : index
+  %do_head = index.mul %seq_head, %ss : index
+  %do_sh = index.add %scores, %do_head : index
+  %do_i = index.add %do_sh, %part_in_head : index
+  // Score j of token 0.
+  %sc_seq = index.mul %iv3, %sht : index
+  %sc_head = index.mul %iv1, %s : index
+  %sc_sh = index.add %sc_seq, %sc_head : index
+  %sc0 = index.add %sc_sh, %j : index
+
+  %s_i = index.cast %s : index to i32
+  %s_f = scalar.sitofp %s_i : i32 to f32
+  %scale = scalar.rsqrtf %s_f : f32
+
+  %m_in = func.call @ggml_hrx_gdr_load32(%state, %st_span, %st_i) : (buffer, index, index) -> (vector<32xf32>)
+
+  %replay_cfg = config.get @ggml.gdn.replay : index
+  %replay = index.cmp ne, %replay_cfg, %c0 : index
+  %m_start = scf.if %replay -> (vector<32xf32>) {
+    %seq = index.assume %iv3 [range(%iv3, 0, 65535)] : index
+    %nr_ok = index.cmp ult, %seq, %nr_span : index
+    %nr_i = scf.if %nr_ok -> (i32) {
+      %nr_view = buffer.view %n_rep[%b0] : buffer -> view<[%nr_span]xi32>
+      %x = view.load %nr_view[%seq] : view<[%nr_span]xi32> -> i32
+      scf.yield %x : i32
+    } else {
+      %z = scalar.constant 0 : i32
+      scf.yield %z : i32
+    }
+    %zero_i = scalar.constant 0 : i32
+    %nr_pos = scalar.maxsi %nr_i, %zero_i : i32
+    %nr_x = index.cast %nr_pos : i32 to index
+    %nr_lt = index.cmp ult, %nr_x, %n_pend : index
+    %n_r = scf.select %nr_lt, %nr_x, %n_pend : index
+    %m_rep = scf.for %t = [%c0 to %n_r step %c1](%m = %m_in : vector<32xf32>) -> (vector<32xf32>) {
+      %tb = index.add %n_pend, %t : index
+      %kb0 = func.call @ggml_hrx_gdr_at(%ik1, %t, %iv3, %pk1, %pk2, %pk3) : (index, index, index, index, index, index) -> (index)
+      %kb = index.add %kb0, %eo : index
+      %vi0 = func.call @ggml_hrx_gdr_at(%iv1, %t, %iv3, %pv1, %pv2, %pv3) : (index, index, index, index, index, index) -> (index)
+      %vi = index.add %vi0, %j : index
+      %gi = func.call @ggml_hrx_gdr_at(%iv1, %t, %iv3, %pg1, %pg2, %pg3) : (index, index, index, index, index, index) -> (index)
+      %ei = func.call @ggml_hrx_gdr_at(%iv1, %tb, %iv3, %pg1, %pg2, %pg3) : (index, index, index, index, index, index) -> (index)
+      %kv = func.call @ggml_hrx_gdr_load32(%pk, %pk_span, %kb) : (buffer, index, index) -> (vector<32xf32>)
+      %gv = func.call @ggml_hrx_gdr_load(%pgb, %pg_span, %gi) : (buffer, index, index) -> (f32)
+      %bv = func.call @ggml_hrx_gdr_load(%pgb, %pg_span, %ei) : (buffer, index, index) -> (f32)
+      %vv = func.call @ggml_hrx_gdr_load(%pv, %pv_span, %vi) : (buffer, index, index) -> (f32)
+      %eg = scalar.expf<afn> %gv : f32
+      %m2 = func.call @ggml_hrx_gdr_step(%m, %kv, %eg, %vv, %bv) : (vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>)
+      scf.yield %m2 : vector<32xf32>
+    }
+    scf.if %keep {
+      func.call @ggml_hrx_gdr_store32(%dst, %d_span, %do_i, %m_rep) : (buffer, index, index, vector<32xf32>)
+    }
+    scf.yield %m_rep : vector<32xf32>
+  } else {
+    scf.yield %m_in : vector<32xf32>
+  }
+
+  %m_end = scf.for %t = [%c0 to %n_tokens step %c1](%m = %m_start : vector<32xf32>) -> (vector<32xf32>) {
+    %gi = func.call @ggml_hrx_gdr_at(%iv1, %t, %iv3, %g1, %g2, %g3) : (index, index, index, index, index, index) -> (index)
+    %ei = func.call @ggml_hrx_gdr_at(%iv1, %t, %iv3, %e1, %e2, %e3) : (index, index, index, index, index, index) -> (index)
+    %vi0 = func.call @ggml_hrx_gdr_at(%iv1, %t, %iv3, %v1, %v2, %v3) : (index, index, index, index, index, index) -> (index)
+    %vi = index.add %vi0, %j : index
+    %qb0 = func.call @ggml_hrx_gdr_at(%iq1, %t, %iv3, %q1, %q2, %q3) : (index, index, index, index, index, index) -> (index)
+    %kb0 = func.call @ggml_hrx_gdr_at(%ik1, %t, %iv3, %k1, %k2, %k3) : (index, index, index, index, index, index) -> (index)
+    %qb = index.add %qb0, %eo : index
+    %kb = index.add %kb0, %eo : index
+    %kv = func.call @ggml_hrx_gdr_load32(%k, %k_span, %kb) : (buffer, index, index) -> (vector<32xf32>)
+    %qv = func.call @ggml_hrx_gdr_load32(%q, %q_span, %qb) : (buffer, index, index) -> (vector<32xf32>)
+    %gv = func.call @ggml_hrx_gdr_load(%g, %g_span, %gi) : (buffer, index, index) -> (f32)
+    %bv = func.call @ggml_hrx_gdr_load(%beta, %e_span, %ei) : (buffer, index, index) -> (f32)
+    %vv = func.call @ggml_hrx_gdr_load(%v, %v_span, %vi) : (buffer, index, index) -> (f32)
+    %eg = scalar.expf<afn> %gv : f32
+    %m2 = func.call @ggml_hrx_gdr_step(%m, %kv, %eg, %vv, %bv) : (vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>)
+    %pq = vector.mulf %m2, %qv : vector<32xf32>
+    %dq_part = vector.reduce<addf> %pq, %zero : vector<32xf32>, f32
+    %dq = func.call @ggml_hrx_gdr_row_sum(%dq_part) : (f32) -> (f32)
+    %score = scalar.mulf %dq, %scale : f32
+    %sc_t = index.mul %t, %sh : index
+    %sc_raw = index.add %sc0, %sc_t : index
+    %sc = index.assume %sc_raw [range(%sc_raw, 0, 2147483646)] : index
+    %sc_in = index.cmp ult, %sc, %d_span : index
+    %sc_ok = scalar.andi %sc_in, %first : i1
+    scf.if %sc_ok {
+      %d_view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xf32>
+      view.store %score, %d_view[%sc] : f32, view<[%d_span]xf32>
+    }
+    // The state after this token goes to slot n_tokens - 1 - t, if there is one. Not with keep.
+    %t1 = index.add %t, %c1 : index
+    %slot = index.sub %n_tokens, %t1 : index
+    %in_slots = index.cmp ult, %slot, %n_slots : index
+    %no_keep = index.cmp eq, %keep_x, %c0 : index
+    %snap = scalar.andi %in_slots, %no_keep : i1
+    scf.if %snap {
+      %slot_o = index.mul %slot, %snap_size : index
+      %slot_i = index.add %do_i, %slot_o : index
+      func.call @ggml_hrx_gdr_store32(%dst, %d_span, %slot_i, %m2) : (buffer, index, index, vector<32xf32>)
+    }
+    scf.yield %m2 : vector<32xf32>
+  }
+  kernel.return
+}
