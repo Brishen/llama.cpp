@@ -2,6 +2,7 @@
 // are not -inf, for a mask that keeps few keys (TOP_K_MASK). For row r, list[r * cap + j] (i32) is the cell of live
 // key j and lmask[r * cap + j] (f16) its mask value, in any order; the places after the last live key up to cap get
 // cell 0 and -inf. The caller makes sure that at most cap cells of a row are live; more are dropped.
+// list[cnt_base + r] is the count of the live keys of row r (at most cap).
 // One workgroup of 256 work items takes one row. A work item takes each 256th run of 8 cells. It counts its live
 // cells, and the sum of the counts of the work items before it gives its first place.
 
@@ -124,12 +125,14 @@ kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n_rows: in
   %one = index.constant 1 : index
   %wg_size = index.constant 256 : index
   kernel.launch.config workgroups(%n_rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
-} launch(%n_kv_in: index, %cap_in: index, %m1_in: index, %m_span_in: index, %l_span_in: index, %mask: buffer, %list: buffer, %lmask: buffer) {
+} launch(%n_kv_in: index, %cap_in: index, %m1_in: index, %m_span_in: index, %l_span_in: index, %cnt_base_in: index, %c_span_in: index, %mask: buffer, %list: buffer, %lmask: buffer) {
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483000)] : index
   %cap = index.assume %cap_in [range(%cap_in, 1, 2147483000)] : index
   %m1 = index.assume %m1_in [range(%m1_in, 0, 2147483646)] : index
   %m_span = index.assume %m_span_in [range(%m_span_in, 1, 2147483646)] : index
   %l_span = index.assume %l_span_in [range(%l_span_in, 1, 2147483000)] : index
+  %cnt_base = index.assume %cnt_base_in [range(%cnt_base_in, 0, 2147483000)] : index
+  %c_span = index.assume %c_span_in [range(%c_span_in, 1, 2147483646)] : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -223,6 +226,15 @@ kernel.def target(@ggml_wave64) export("ggml_fa_live") @ggml_fa_live(%n_rows: in
   %cap_i = index.cast %cap : index to i32
   %total_c = scalar.minsi %total, %cap_i : i32
   %total_x = index.cast %total_c : i32 to index
+  %ci_raw = index.add %cnt_base, %row : index
+  %ci = index.assume %ci_raw [range(%ci_raw, 0, 2147483646)] : index
+  %ci_in = index.cmp ult, %ci, %c_span : index
+  %first_item = index.cmp eq, %t, %c0 : index
+  %ci_st = scalar.andi %ci_in, %first_item : i1
+  scf.if %ci_st {
+    %c_view = buffer.view %list[%b0] : buffer -> view<[%c_span]xi32>
+    view.store %total_c, %c_view[%ci] : i32, view<[%c_span]xi32>
+  }
   %pad0 = index.add %total_x, %t : index
   %l_view = buffer.view %list[%b0] : buffer -> view<[%l_span]xi32>
   %lm_view = buffer.view %lmask[%b0] : buffer -> view<[%l_span]xf16>
