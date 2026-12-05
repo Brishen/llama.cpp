@@ -16,6 +16,10 @@
 // The fewest keys for sparse/indexer_rows.loom: with 8 or more tokens, and with fewer tokens.
 #define GGML_HRX_IXR_MIN_KEYS 1024
 #define GGML_HRX_IXR_MIN_KEYS_1 10240
+// sparse/indexer_wmma.loom: the most blocks of 16 keys of a subgroup (a node gets 64 subgroups for each group of
+// 4 tokens or more), and the fewest tokens.
+#define GGML_HRX_IXW_CHUNK 16
+#define GGML_HRX_IXW_MIN_TOKENS 8
 
 static int64_t ggml_hrx_sp_span(const ggml_tensor * t) {
     return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
@@ -80,6 +84,31 @@ bool ggml_hrx_op_lightning_indexer(ggml_backend_hrx_context * ctx, const ggml_te
     const int64_t n_tokens = q->ne[2];
     const int64_t n_stream = q->ne[3];
     const int64_t max_yz   = ctx->device->arch->max_workgroups_yz;
+    // The matrix op with f16 queries and keys (sparse/indexer_wmma.loom), 4 tokens for each subgroup: the scores
+    // are a product of 4 n_tokens rows and n_kv columns with K = 128. sparse/indexer_rows.loom takes 4 subgroup
+    // reductions for each key and token. Qwen4-35B-A3B, 512 tokens, tokens / s with indexer_rows.loom / this:
+    // 2048 keys (depth 8192) 1097 / 1290, 7680 keys (depth 30000) 673 / 918 (the node: 21.8 ms before).
+    // 1 token at depth 30000 and batches of 4 tokens at depth 8192 are the same with both, so those keep the f32
+    // kernels and their results.
+    const int64_t n_tok_groups = (n_tokens + 3) / 4;
+    if (ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && ctx->device->arch->wave32 && q->ne[0] == 128 &&
+        q->ne[1] == 4 && ws[0] == 1 && n_tokens >= GGML_HRX_IXW_MIN_TOKENS && n_tok_groups <= max_yz && n_stream <= max_yz) {
+        ggml_hrx_kernel_desc desc;
+        desc.file   = "sparse/indexer_wmma.loom";
+        desc.symbol = "ggml_lightning_indexer_wmma";
+        const int64_t n_blocks = (k->ne[2] + 15) / 16;
+        const int64_t chunk    = std::max<int64_t>(1, std::min<int64_t>(GGML_HRX_IXW_CHUNK, n_blocks / 64));
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc),
+            { (n_blocks + 8 * chunk - 1) / (8 * chunk), n_tok_groups, n_stream },
+            {
+                n_tokens, k->ne[2],
+                qs[1], qs[2], qs[3], ggml_hrx_sp_span(q),
+                ks[2], ks[3], ggml_hrx_sp_span(k),
+                ws[1], ws[3], ggml_hrx_sp_span(w),
+                ms[1], ms[3], m->ne[3], ggml_hrx_sp_span(m), n, chunk,
+            },
+            { q, k, w, m, node });
+    }
     if (ctx->device->arch->wave32 && q->ne[0] == 128 && q->ne[1] <= 4 && n_tokens <= max_yz && n_stream <= max_yz &&
         k->ne[2] >= rows_min) {
         ggml_hrx_kernel_desc desc;
