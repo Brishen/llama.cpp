@@ -12701,6 +12701,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_lightning_indexer(128, nh, 2100, 64, 1, 1, GGML_TYPE_F32));
         test_cases.emplace_back(new test_lightning_indexer(128, nh, 1029, 40, 2, 2, GGML_TYPE_F32));
     }
+    // token counts that are not a multiple of 4, and fewer keys than a block of 16
+    for (int nb : {9, 13, 30}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 1029, nb, 1, 1, GGML_TYPE_F32));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 11, nb, 2, 1, GGML_TYPE_F32));
+    }
+
+    // MUL_MAT_ID with 16 tokens or more where experts have few tokens, many tokens or both: K of 16, 32 and 64 groups
+    // of 32 values, rows that are not a multiple of 32, skipped ids, broadcast src1, a weight scale
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  64, 8, false,  70,  40, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 130,  17,  512, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  24, 4, true,   33, 100, 1024, 0, true, false, 1));
+    }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
