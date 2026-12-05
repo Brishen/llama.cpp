@@ -1,0 +1,39 @@
+// FILL of a large tensor: n 32-bit words (a multiple of 4) get the same bit pattern (an f32 value, or an f16 value
+// twice). One work item stores 4 words. The fill of the stream (hrx_stream_fill_buffer) took 28 us for 2 MB
+// (the recurrent state of a Qwen4-35B-A3B layer, 30 for each graph); this takes about 5 us.
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave32
+
+kernel.def target(@ggml_wave32) export("ggml_fill_u32") @ggml_fill_u32(%n: index) {
+  %one = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %per_group = index.mul %wg_size, %c4 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %pattern_in: index, %dst: buffer) {
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %zero = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %i_raw = index.mul %lane, %c4 : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483640)] : index
+  %i_last = index.add %i, %c3 : index
+  %in_bounds = index.cmp ult, %i_last, %n : index
+  scf.if %in_bounds {
+    %p = index.cast %pattern_in : index to i32
+    %v = vector.splat %p : vector<4xi32>
+    %d_view = buffer.view %dst[%zero] : buffer -> view<[%n]xi32>
+    vector.store %v, %d_view[%i] : vector<4xi32>, view<[%n]xi32>
+  }
+  kernel.return
+}

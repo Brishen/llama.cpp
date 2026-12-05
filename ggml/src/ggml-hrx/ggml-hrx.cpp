@@ -650,6 +650,9 @@ static void ggml_backend_hrx_event_wait(ggml_backend_t backend, ggml_backend_eve
     }
 }
 
+// The fewest bytes of a FILL that takes the kernel of copy/fill.loom.
+#define GGML_HRX_FILL_KERNEL_MIN (256 * 1024)
+
 // llama.cpp runs FILL in place on recurrent state in device buffers. The CPU cannot run it there.
 static bool ggml_hrx_supports_fill(const ggml_tensor * op) {
     return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && ggml_is_contiguous(op);
@@ -669,6 +672,19 @@ static bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor *
     } else {
         pattern      = ggml_fp32_to_fp16(c);
         pattern_size = sizeof(ggml_fp16_t);
+    }
+    // A large fill takes a kernel (copy/fill.loom): between GPU timestamps the fill of the stream is 28 us for 2 MB
+    // (the recurrent state of a Qwen4-35B-A3B layer, 30 for each graph) and the kernel about 7 us. Qwen4, ms for a
+    // batch: 64 tokens 94.6 -> 92.7, 4 tokens 34.1 -> 33.7; decode is the same. Below GGML_HRX_FILL_KERNEL_MIN bytes
+    // both are one small operation (98 KB: 7 us either way).
+    if (size >= GGML_HRX_FILL_KERNEL_MIN && size % 16 == 0 && size / 4 < INT32_MAX && ctx->device->arch->wave32) {
+        const uint32_t word = pattern_size == sizeof(float) ? pattern : (pattern & 0xffffu) | (pattern << 16);
+        ggml_hrx_kernel_desc desc;
+        desc.file   = "copy/fill.loom";
+        desc.symbol = "ggml_fill_u32";
+        desc.config = { ggml_hrx_elementwise_wg_config(ctx->device) };
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { (int64_t) (size / 4) },
+                                 { (int64_t) (size / 4), (int64_t) word }, { node });
     }
     auto * bctx = (ggml_hrx_buffer_context *) ggml_hrx_tensor_buffer(node)->context;
     return GGML_HRX_CHECK(
