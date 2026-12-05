@@ -120,7 +120,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_list") @ggml_mul_mat_id_
   %wg = index.constant 256 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%wg, %one, %one) : index
 } launch(%n_as_in: index, %n_slots_in: index, %n_tokens_in: index, %ids_s0_in: index, %ids_s1_in: index, %ids_span_in: index, %t_max_in: index, %list_span_in: index, %tile_w_in: index, %ids: buffer, %list: buffer) {
-  %tile_w = index.assume %tile_w_in [range(%tile_w_in, 16, 128)] : index
+  %tile_w = index.assume %tile_w_in [range(%tile_w_in, 8, 128)] : index
   %n_as = index.assume %n_as_in [range(%n_as_in, 1, 1023)] : index
   %n_slots = index.assume %n_slots_in [range(%n_slots_in, 1, 65535)] : index
   %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 65535)] : index

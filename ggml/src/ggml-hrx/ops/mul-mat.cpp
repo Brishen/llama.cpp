@@ -446,32 +446,40 @@ static bool ggml_hrx_mul_mat_q8x_runs(const ggml_tensor * node, const int64_t xs
     return ggml_hrx_mul_mat_use_q8x(&nh, xs);
 }
 
-// matmul/mul_mat_direct.loom: the matrix op with fragments loaded from the buffers, without an input copy and staged
-// tiles. A product gets about GGML_HRX_DIRECT_SUBGROUPS subgroups through a split of K (matmul/ksum.loom adds the
-// partial sums), each with GGML_HRX_DIRECT_MIN_STEPS steps of 64 K values or more.
-// It takes two kinds of products:
-// - at most 512 rows, 17 to 128 columns: Qwen4-35B-A3B, ms for a batch without / with: 32 tokens 94.4 / 91.6,
-//   48 tokens 106.3 / 101.5, 64 tokens 119.3 / 114.5, 96 and 128 tokens the same. The gain is from the float weights
-//   (f32 router 2048 -> 256, bf16 2048 -> 128), which had ggml_mul_mat_f32 up to 64 columns; the Q8_0 products are
-//   the same as with the K split of ggml_mul_mat_wmma256.
-// - K of at most 512 with any number of rows, 9 to 64 columns: the 8-bit kernels for 9 to 16 columns have few lane
-//   groups with a short K (Qwen4 Q8_0 256 -> 8192, 79 for a batch: 7.0 ms of a 68 ms batch of 16 tokens). ms for a
-//   batch without / with: 12 tokens 60.3 / 55.0, 16 tokens 70.0 / 65.4, 24 tokens 89.9 / 79.0, 32 tokens 89.7 / 88.2.
-//   With 128 columns it was slower (147.9 / 151.3 ms).
-// With more rows and a long K each subgroup reads the whole input again and the tile kernels are faster (all products
-// up to 8192 rows: 96 tokens 131.5 / 136.1 ms, 128 tokens 146.8 / 159.0).
+// matmul/mul_mat_direct.loom: the matrix op with fragments loaded from the buffers (weights) and the f16 input copy,
+// without staged tiles. A product gets about GGML_HRX_DIRECT_SUBGROUPS subgroups through a split of K
+// (matmul/ksum.loom adds the partial sums), each with GGML_HRX_DIRECT_MIN_STEPS steps of 64 K values or more.
+// It takes
+// - 17 to 64 columns (one group of columns for a subgroup) and a weight of at most GGML_HRX_DIRECT_MAX_WEIGHTS values.
+//   Without the limit: gemma-4-12B q4_0 (3840 -> 15360) 24 / 48 / 64 tokens 294 -> 239, 445 -> 403, 575 -> 494
+//   tokens / s, gemma-4-31B Q4_K_M (5376 -> 21504) 112 -> 55, 144 -> 101, 183 -> 126. With it: gemma-4-12B 32 / 48 /
+//   64 tokens 321 -> 350, 445 -> 465, 576 -> 594, gemma-4-31B the same, gemma-4-E2B 24 / 32 / 48 / 64 tokens
+//   1601 -> 2188, 2030 -> 2798, 2961 -> 3861, 3843 -> 4722,
+// - 65 to 128 columns with at most 512 rows,
+// - 9 to 16 columns with K of at most 512: the 8-bit kernels for 9 to 16 columns have few lane groups with a short K
+//   (Qwen4 Q8_0 256 -> 8192, 79 for a batch: 7.0 ms of a 68 ms batch of 16 tokens).
+// Qwen4-35B-A3B UD-Q4_K_XL, us for a product with 64 columns, the kernels before / this (GPU timestamps between the
+// nodes): Q8_0 2048 -> 12288 341 / 288, 4096 -> 2048 145 / 115, 2048 -> 8192 264 / 184, 8192 -> 260 83 / 53,
+// 2048 -> 512 43 / 34, 256 -> 8192 52 / 42, f32 2048 -> 256 58 / 51.
+// ms for a batch without / with: 12 tokens 60.3 / 54.3, 16 tokens 70.0 / 57.1, 24 tokens 89.9 / 65.6, 32 tokens
+// 94.4 / 71.6, 48 tokens 106.3 / 85.9, 64 tokens 119.3 / 99.3, 96 tokens 129.5 / 123.3, 128 tokens 151.0 / 137.4.
+// With more rows and 65 to 128 columns the tile kernels are faster (96 tokens 123.3 / 125.9 ms, 128 tokens
+// 137.4 / 145.5): a subgroup reads the input columns again for each 16 rows.
 #define GGML_HRX_DIRECT_SUBGROUPS 512
+#define GGML_HRX_DIRECT_MAX_WEIGHTS (32 * 1024 * 1024)
 #define GGML_HRX_DIRECT_MIN_STEPS 2
 
 static bool ggml_hrx_mul_mat_direct_route(const ggml_hrx_device_context * dev, const ggml_tensor * node,
                                           const int64_t xs[GGML_MAX_DIMS]) {
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * x = node->src[1];
+    // One group of 64 columns, more columns for few rows, fewer columns for a short K.
+    const bool one_grp  = x->ne[1] >= 17 && x->ne[1] <= 64 && w->ne[0] * w->ne[1] <= GGML_HRX_DIRECT_MAX_WEIGHTS;
     const bool few_rows = w->ne[1] <= 512 && x->ne[1] >= 17 && x->ne[1] <= 128;
     const bool short_k  = w->ne[0] <= 512 && x->ne[1] >= 9 && x->ne[1] <= 64;
     int64_t ws[GGML_MAX_DIMS];
     // The partial sums have the order of dst, and matmul/ksum.loom takes 4 values at a time.
-    return dev->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && dev->arch->wave32 && (few_rows || short_k) &&
+    return dev->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && dev->arch->wave32 && (few_rows || one_grp || short_k) &&
            ggml_hrx_src1_allows(node, GGML_PREC_F16) && ggml_hrx_mul_mat_use_wmma(node, xs) &&
            ggml_hrx_mul_mat_wmma_weight_type(w->type) >= 2 && ggml_hrx_mul_mat_weight_strides(w, ws) &&
            w->ne[0] % 64 == 0 && w->ne[2] * w->ne[3] == 1 && x->ne[2] * x->ne[3] == 1 &&
@@ -487,12 +495,19 @@ bool ggml_hrx_mul_mat_reads_x16(const ggml_hrx_device_context * dev, const ggml_
     const ggml_tensor * x = node->src[1];
     int64_t xs[GGML_MAX_DIMS];
     if (node->op != GGML_OP_MUL_MAT || !ggml_hrx_supports_mul_mat(dev, node) || ggml_hrx_mul_mat_is_fwht(node) ||
-        ggml_hrx_mul_mat_float_weights(w->type) || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_hrx_elem_strides(x, xs)) {
+        x->ne[2] != 1 || x->ne[3] != 1 || !ggml_hrx_elem_strides(x, xs)) {
+        return false;
+    }
+    // matmul/mul_mat_direct.loom reads the f16 copy for all weight types.
+    if (ggml_hrx_mul_mat_direct_route(dev, node, xs)) {
+        return true;
+    }
+    if (ggml_hrx_mul_mat_float_weights(w->type)) {
         return false;
     }
     // More than 8 columns and not q8x: no vector kernel takes the product (see ggml_hrx_op_mul_mat).
     const ggml_hrx_mul_mat_vec_tune & mv = dev->tune->mul_mat_vec[w->type];
-    return x->ne[1] > std::max<int64_t>(8, mv.max_cols) && !ggml_hrx_mul_mat_direct_route(dev, node, xs) && !ggml_hrx_mul_mat_use_q8x(node, xs) &&
+    return x->ne[1] > std::max<int64_t>(8, mv.max_cols) && !ggml_hrx_mul_mat_use_q8x(node, xs) &&
            !ggml_hrx_mul_mat_q8x_runs(node, xs) && ggml_hrx_mul_mat_wmma_arch(dev) && ggml_hrx_mul_mat_use_wmma(node, xs) &&
            (ggml_hrx_mul_mat_tiles128(dev, w, x) || ggml_hrx_mul_mat_ksplit_route(dev, node));
 }
@@ -530,25 +545,29 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
                          "matmul/lib/mm_wmma.loom", "motifs/wmma.loom", "motifs/float.loom", "motifs/math.loom" };
         ddesc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_wmma_weight_type(w->type)) } };
         ggml_hrx_kernel * dkernel = ggml_hrx_get_kernel(ctx->device, ddesc);
-        hrx_buffer_ref_t w_ref, x_ref, d_ref;
-        if (!ggml_hrx_tensor_ref(w, &w_ref) || !ggml_hrx_tensor_ref(x, &x_ref) || !ggml_hrx_tensor_ref(node, &d_ref)) {
+        // The kernel reads the f16 copy of the input (matmul/x_f16.loom). The partial sums of a segment are part
+        // values in the order of dst; they are after the copy.
+        const int64_t x16_stride = ggml_hrx_mul_mat_x16_stride(w->ne[0]);
+        const int64_t x16_n      = n_cols * x16_stride;
+        const size_t  p_offset   = GGML_PAD((size_t) x16_n * sizeof(ggml_fp16_t), 256);
+        const size_t  p_bytes    = segs > 1 ? (size_t) (segs * part) * sizeof(float) : 0;
+        hrx_buffer_t  scratch    = ggml_hrx_mul_mat_x16(ctx, x, n_cols, 1, x->ne[2], xs, p_offset + p_bytes);
+        hrx_buffer_ref_t w_ref, d_ref;
+        if (scratch == nullptr || !ggml_hrx_tensor_ref(w, &w_ref) || !ggml_hrx_tensor_ref(node, &d_ref)) {
             return false;
         }
+        const hrx_buffer_ref_t x_ref  = { scratch, ctx->x16_offset, (size_t) x16_n * sizeof(ggml_fp16_t) };
+        const int64_t          x_s1   = x16_stride;
+        const int64_t          x_span = x16_n;
         if (segs == 1) {
             return ggml_hrx_dispatch_refs(ctx, dkernel, { n_rows, n_cols, 1 },
-                { w->ne[0], n_rows, n_cols, ws[1], (int64_t) (ggml_nbytes(w) / 2), xs[1], (int64_t) (ggml_nbytes(x) / sizeof(float)),
+                { w->ne[0], n_rows, n_cols, ws[1], (int64_t) (ggml_nbytes(w) / 2), x_s1, x_span,
                   ds[1], (int64_t) (ggml_nbytes(node) / sizeof(float)), seg_len, 0 },
                 { w_ref, x_ref, d_ref });
         }
-        // The partial sums of a segment are part values in the order of dst.
-        const size_t  p_bytes = (size_t) (segs * part) * sizeof(float);
-        hrx_buffer_t  scratch = ggml_hrx_scratch(ctx, p_bytes);
-        if (scratch == nullptr) {
-            return false;
-        }
-        const hrx_buffer_ref_t p_ref = { scratch, 0, p_bytes };
+        const hrx_buffer_ref_t p_ref = { scratch, ctx->x16_offset + p_offset, p_bytes };
         if (!ggml_hrx_dispatch_refs(ctx, dkernel, { n_rows, n_cols, segs },
-                { w->ne[0], n_rows, n_cols, ws[1], (int64_t) (ggml_nbytes(w) / 2), xs[1], (int64_t) (ggml_nbytes(x) / sizeof(float)),
+                { w->ne[0], n_rows, n_cols, ws[1], (int64_t) (ggml_nbytes(w) / 2), x_s1, x_span,
                   n_rows, segs * part, seg_len, part },
                 { w_ref, x_ref, p_ref })) {
             return false;
@@ -945,6 +964,17 @@ bool ggml_hrx_op_mul_mat_geglu(ggml_backend_hrx_context * ctx, const ggml_tensor
 // 128 tokens 160.8 / 159.0, 256 and 512 tokens the same.
 // Below 16 tokens ggml_mul_mat_id_q8r stays (4 tokens 35.9 / 40.4 ms, 8 tokens 42.4 / 47.8, 12 tokens 58.5 / 61.8).
 #define GGML_HRX_ID_Q8T_MAX_AVG 16
+// With at most this many entries for an expert on average the list has tiles of 8 entries and ggml_mul_mat_id_q8t
+// takes all of them, with no f16 input copy and no matrix-op pass: an expert with many entries is read again for
+// each 8, from the cache. Qwen4-35B-A3B, ms for a batch, both kernels / this: 16 tokens 60.3 / 54.9, 32 tokens
+// 87.4 / 81.3, 48 tokens 98.4 / 95.5, 64 tokens 110.8 / 110.2, 96 tokens 130.0 / 133.8 (with 3), 128 tokens
+// 147.6 / 159.6 (for all). gemma-4-26B-A4B: 16 tokens 43.8 / 40.7, 32 tokens 65.3 / 63.5, 64 tokens 76.9 / 81.7
+// (with 4).
+// What a batch of 64 tokens of Qwen4 costs in MUL_MAT_ID (GPU timestamps): the 8-bit tiles of the experts with few
+// entries 33.5 ms (176 to 187 GB/s of expert weights: memory bandwidth), the experts with more than 8 entries 16 to
+// 18 ms with either kernel, the list 3.3 ms before it was shared by the 3 products of a layer, the input codes
+// 1.5 ms.
+#define GGML_HRX_ID_Q8_ONLY_MAX_AVG 2
 
 // MUL_MAT_ID (mixture-of-experts): ggml_mul_mat_id_vec1 (mul_mat_vec1.loom) reads the expert of each slot and token on
 // the device and computes 8 rows of its matrix in each workgroup. The optional weight scale (src 3) is one value or
@@ -974,6 +1004,36 @@ bool ggml_hrx_supports_mul_mat_id(const ggml_hrx_device_context * dev, const ggm
     const int64_t max_yz = dev->arch->max_workgroups_yz;
     return ids->ne[0] <= max_yz && ids->ne[1] <= max_yz && ggml_nbytes(as) <= INT_MAX && ggml_nbytes(b) <= INT_MAX &&
            ggml_nbytes(op) <= INT_MAX;
+}
+
+// Device memory for the entry list of the grouped MUL_MAT_ID kernels. It is not in the scratch buffer: the nodes with
+// the same ids share the list, and other ops use the scratch buffer between them.
+static hrx_buffer_t ggml_hrx_id_list_buffer(ggml_backend_hrx_context * ctx, size_t size) {
+    if (size <= ctx->id_list_size) {
+        return ctx->id_list;
+    }
+    ctx->id_list_begin = nullptr;
+    // Dispatches in flight can still use the old buffer.
+    if (ctx->id_list != nullptr) {
+        if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream))) {
+            return nullptr;
+        }
+        hrx_buffer_release(ctx->id_list);
+        ctx->id_list      = nullptr;
+        ctx->id_list_size = 0;
+    }
+    size = std::max(size, (size_t) 1 << 16);
+    const hrx_buffer_params_t params = {
+        HRX_MEMORY_TYPE_DEVICE_LOCAL,
+        HRX_MEMORY_ACCESS_ALL,
+        HRX_BUFFER_USAGE_DEFAULT,
+    };
+    if (!GGML_HRX_CHECK(hrx_allocator_allocate_buffer(hrx_device_allocator(ctx->device->device), params, size, &ctx->id_list))) {
+        ctx->id_list = nullptr;
+        return nullptr;
+    }
+    ctx->id_list_size = size;
+    return ctx->id_list;
 }
 
 bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
@@ -1015,7 +1075,11 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         const int64_t x16_n      = n_tokens * ne11 * x16_stride;
         const size_t  x16_bytes  = ((size_t) x16_n * sizeof(ggml_fp16_t) + 255) / 256 * 256;
         // Tiles of 64 entries when an expert has fewer than 192 on average (gemma-4-26B-A4B, 512 / 2048 tokens: 32 / 128), else 128.
-        const int64_t tile_w     = n_entries < 192 * as->ne[2] ? 64 : 128;
+        const bool    q8_ok      = ggml_hrx_src1_allows(node, GGML_PREC_Q8) && as->ne[0] <= 32768 &&
+                                   n_tokens * b->ne[1] * (as->ne[0] / 32) <= 67108863;
+        // Tiles of 8 entries and ggml_mul_mat_id_q8t alone for a batch with few entries for each expert.
+        const bool    all_q8     = q8_ok && n_entries <= GGML_HRX_ID_Q8_ONLY_MAX_AVG * as->ne[2];
+        const int64_t tile_w     = all_q8 ? 8 : n_entries < 192 * as->ne[2] ? 64 : 128;
         // A tile has at least one entry.
         const int64_t t_max      = std::min((n_entries + tile_w - 1) / tile_w + as->ne[2] + 1, n_entries);
         const int64_t list_n     = 1 + 3 * t_max + n_entries;
@@ -1024,20 +1088,21 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         // experts have few entries on average. The codes are after the list.
         const int64_t q8_groups  = k_size / 32;
         const int64_t q8_rec     = n_tokens * ne11 * q8_groups;
-        const bool    q8t        = n_entries < GGML_HRX_ID_Q8T_MAX_AVG * as->ne[2] && ggml_hrx_src1_allows(node, GGML_PREC_Q8) &&
-                                   k_size <= 32768 && q8_rec <= 67108863;
+        const bool    q8t        = q8_ok && (all_q8 || n_entries < GGML_HRX_ID_Q8T_MAX_AVG * as->ne[2]);
         const size_t  q8_bytes   = q8t ? (size_t) q8_rec * 40 : 0;
         // The copy has one batch for each token (b has 3 dims).
         const int64_t xs_copy[GGML_MAX_DIMS] = { xs[0], xs[1], xs[2], 0 };
-        hrx_buffer_t  scratch    = ggml_hrx_mul_mat_x16(ctx, b, ne11, n_tokens, n_tokens, xs_copy, x16_bytes + list_bytes + q8_bytes);
+        hrx_buffer_t  scratch    = all_q8 ? ggml_hrx_scratch(ctx, q8_bytes) :
+                                            ggml_hrx_mul_mat_x16(ctx, b, ne11, n_tokens, n_tokens, xs_copy, x16_bytes + q8_bytes);
+        hrx_buffer_t  list_buf   = ggml_hrx_id_list_buffer(ctx, list_bytes);
         hrx_buffer_ref_t w_ref, i_ref, s_ref, d_ref;
-        if (scratch == nullptr || !ggml_hrx_tensor_ref(as, &w_ref) ||
+        if (scratch == nullptr || list_buf == nullptr || !ggml_hrx_tensor_ref(as, &w_ref) ||
             !ggml_hrx_tensor_ref(ids, &i_ref) || !ggml_hrx_tensor_ref(sc != nullptr ? sc : as, &s_ref) ||
             !ggml_hrx_tensor_ref(node, &d_ref)) {
             return false;
         }
         const hrx_buffer_ref_t x16_ref  = { scratch, ctx->x16_offset, (size_t) x16_n * sizeof(ggml_fp16_t) };
-        const hrx_buffer_ref_t list_ref = { scratch, ctx->x16_offset + x16_bytes, list_bytes };
+        const hrx_buffer_ref_t list_ref = { list_buf, 0, list_bytes };
 
         ggml_hrx_kernel_desc gdesc;
         gdesc.file   = "matmul/mul_mat_id_wmma.loom";
@@ -1049,14 +1114,23 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
             { "ggml.mul_mat.id_small", q8t ? "8" : "0" },
         };
         gdesc.symbol = "ggml_mul_mat_id_list";
-        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), { 1 },
-                { as->ne[2], n_slots, n_tokens, is[0], is[1], (int64_t) (ggml_nbytes(ids) / sizeof(int32_t)), t_max, list_n,
-                  tile_w },
-                { i_ref, list_ref })) {
-            return false;
+        // The list of the ids: the gate, up and down products of a layer have the same ids.
+        const ggml_tensor * ids_root   = ids->view_src != nullptr ? ids->view_src : ids;
+        const int64_t       list_key[8] = { (int64_t) (intptr_t) ids->data, is[0], is[1], n_slots, n_tokens, as->ne[2], tile_w, t_max };
+        if (ctx->id_list_begin == nullptr || memcmp(ctx->id_list_key, list_key, sizeof(list_key)) != 0) {
+            ctx->id_list_begin = nullptr;
+            if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), { 1 },
+                    { as->ne[2], n_slots, n_tokens, is[0], is[1], (int64_t) (ggml_nbytes(ids) / sizeof(int32_t)), t_max, list_n,
+                      tile_w },
+                    { i_ref, list_ref })) {
+                return false;
+            }
+            memcpy(ctx->id_list_key, list_key, sizeof(list_key));
+            ctx->id_list_begin = (const char *) ids_root->data;
+            ctx->id_list_end   = ctx->id_list_begin + ggml_nbytes(ids_root);
         }
         gdesc.symbol = tile_w == 64 ? "ggml_mul_mat_id_wmma64" : "ggml_mul_mat_id_wmma";
-        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), { as->ne[1], t_max, 1 },
+        if (!all_q8 && !ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, gdesc), { as->ne[1], t_max, 1 },
                 {
                     k_size, as->ne[1], as->ne[2], ws[1], ws[2], (int64_t) (ggml_nbytes(as) / 2),
                     x16_stride, x16_n, ne11, n_slots, ds[1], ds[2], (int64_t) (ggml_nbytes(node) / sizeof(float)),
@@ -1072,7 +1146,7 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         if (!ggml_hrx_tensor_ref(b, &x_ref)) {
             return false;
         }
-        const hrx_buffer_ref_t q_ref = { scratch, ctx->x16_offset + x16_bytes + list_bytes, q8_bytes };
+        const hrx_buffer_ref_t q_ref = { scratch, all_q8 ? 0 : ctx->x16_offset + x16_bytes, q8_bytes };
         ggml_hrx_kernel_desc qdesc;
         qdesc.file   = "matmul/mul_mat_vec_q8x.loom";
         qdesc.symbol = "ggml_mul_mat_x_q8";

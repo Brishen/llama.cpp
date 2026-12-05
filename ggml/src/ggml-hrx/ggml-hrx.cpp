@@ -522,6 +522,9 @@ static void ggml_backend_hrx_free(ggml_backend_t backend) {
     GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream));
     hrx_stream_release(ctx->stream);
     ggml_hrx_readback_release(ctx);
+    if (ctx->id_list != nullptr) {
+        hrx_buffer_release(ctx->id_list);
+    }
     if (ctx->scratch != nullptr) {
         hrx_buffer_release(ctx->scratch);
     }
@@ -876,7 +879,8 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
         return GGML_STATUS_FAILED;
     }
     // Tensors of an earlier graph can have the same address.
-    ctx->x16_src = nullptr;
+    ctx->x16_src       = nullptr;
+    ctx->id_list_begin = nullptr;
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
@@ -889,6 +893,13 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
             const ggml_tensor * src_root = src->view_src != nullptr ? src->view_src : src;
             if (node->data == src->data || node->view_src == src_root || node == src_root) {
                 ctx->x16_src = nullptr;
+            }
+        }
+        // A node that writes the memory of the ids makes their entry list stale.
+        if (ctx->id_list_begin != nullptr && node->data != nullptr) {
+            const char * begin = (const char *) node->data;
+            if (begin < ctx->id_list_end && begin + ggml_nbytes(node) > ctx->id_list_begin) {
+                ctx->id_list_begin = nullptr;
             }
         }
         static const ggml_op rope_norm_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
