@@ -183,7 +183,8 @@ static hrx_buffer_t ggml_hrx_mul_mat_x16(ggml_backend_hrx_context * ctx, const g
     const int64_t k_size     = x->ne[0];
     const int64_t x16_stride = ggml_hrx_mul_mat_x16_stride(k_size);
     const int64_t x16_n      = n_batch * n_cols * x16_stride;
-    if (ctx->x16_src == x && ctx->x16_stride == x16_stride && ctx->x16_bf16 == bf16 && scratch_bytes <= ctx->scratch_size) {
+    if (ctx->x16_src == x && !ctx->x16_q8 && ctx->x16_stride == x16_stride && ctx->x16_bf16 == bf16 &&
+        scratch_bytes <= ctx->scratch_size) {
         return ctx->scratch;
     }
     hrx_buffer_t     scratch = ggml_hrx_scratch(ctx, scratch_bytes);
@@ -204,6 +205,7 @@ static hrx_buffer_t ggml_hrx_mul_mat_x16(ggml_backend_hrx_context * ctx, const g
     ctx->x16_src    = x;
     ctx->x16_stride = x16_stride;
     ctx->x16_bf16   = bf16;
+    ctx->x16_q8     = false;
     return scratch;
 }
 
@@ -221,6 +223,7 @@ bool ggml_hrx_mul_mat_x16_claim(ggml_backend_hrx_context * ctx, const ggml_tenso
     ctx->x16_src    = x;
     ctx->x16_stride = x16_stride;
     ctx->x16_bf16   = false;
+    ctx->x16_q8     = false;
     *ref    = { scratch, 0, bytes };
     *stride = x16_stride;
     return true;
@@ -474,7 +477,10 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
             np.ne[1]  = xp.ne[1];
             np.data   = (char *) node->data + c0 * node->nb[1];
             np.src[1] = &xp;
-            if (!ggml_hrx_op_mul_mat(ctx, &np)) {
+            const bool ok = ggml_hrx_op_mul_mat(ctx, &np);
+            // xp does not live after this call.
+            ctx->x16_src = nullptr;
+            if (!ok) {
                 return false;
             }
         }
@@ -596,11 +602,13 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     }
     if (q8x) {
         // The input is quantized once (ggml_mul_mat_x_q8) into the scratch buffer; ggml_mul_mat_vec_q8r reads the
-        // codes (see mul_mat_vec_q8x.loom).
+        // codes (see mul_mat_vec_q8x.loom). The matmuls that follow with the same input reuse the codes (attn_q,
+        // attn_k and attn_v; ffn_gate and ffn_up).
         const int64_t n_groups = w->ne[0] / 32;
         const int64_t n_rec    = n_batch * x->ne[1] * n_groups;
         const size_t  bytes    = (size_t) n_rec * 40;
-        hrx_buffer_t  scratch  = ggml_hrx_scratch(ctx, bytes);
+        const bool    reuse    = ctx->x16_src == x && ctx->x16_q8 && bytes <= ctx->scratch_size;
+        hrx_buffer_t  scratch  = reuse ? ctx->scratch : ggml_hrx_scratch(ctx, bytes);
         hrx_buffer_ref_t w_ref, x_ref, d_ref;
         if (scratch == nullptr || !ggml_hrx_tensor_ref(w, &w_ref) || !ggml_hrx_tensor_ref(x, &x_ref) ||
             !ggml_hrx_tensor_ref(node, &d_ref)) {
@@ -609,11 +617,15 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
         const hrx_buffer_ref_t q_ref = { scratch, 0, bytes };
         ggml_hrx_kernel_desc qdesc = desc;
         qdesc.symbol = "ggml_mul_mat_x_q8";
-        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { n_groups, x->ne[1], n_batch },
-                { w->ne[0], x->ne[1], x->ne[2], xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(float)), n_rec,
-                  (int64_t) bytes },
-                { x_ref, q_ref })) {
-            return false;
+        if (!reuse) {
+            if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { n_groups, x->ne[1], n_batch },
+                    { w->ne[0], x->ne[1], x->ne[2], xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(float)), n_rec,
+                      (int64_t) bytes },
+                    { x_ref, q_ref })) {
+                return false;
+            }
+            ctx->x16_src = x;
+            ctx->x16_q8  = true;
         }
         return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc), { w->ne[1], w->ne[0], n_batch },
             {
@@ -913,6 +925,65 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
                 t_max, list_n, scale_mode, sc != nullptr ? sc->ne[0] : 1,
             },
             { w_ref, x16_ref, list_ref, s_ref, d_ref });
+    }
+
+    // 3 to 15 tokens (parallel streams, speculative verify, short turns): ggml_mul_mat_id_q8r reads the rows of an
+    // expert once for the tokens of a chunk that have it, with 8-bit input codes. ggml_mul_mat_id_vec1 reads them for
+    // each token. Tokens / s, ggml_mul_mat_id_vec1 / this:
+    // - gemma-4-26B-A4B Q4_K_M, llama-server -np 4 -kvu with 4 requests: 117 / 147.
+    // - gemma-4-26B-A4B, llama-batched-bench -kvu (random tokens), 3 / 4 / 8 sequences: 116 / 122, 134 / 152, 157 / 198.
+    // - one sequence in batches of 4 / 8 / 12 tokens: gemma-4-26B-A4B 139 / 156, 179 / 227, 193 / 238; Qwen4-35B-A3B
+    //   117 / 123, 169 / 205, 176 / 215.
+    // 2 tokens are slower with it (gemma-4-26B-A4B, 2 sequences: 84 / 81 with 4 columns for each workgroup).
+    const int64_t n_groups = as->ne[0] / 32;
+    const int64_t n_rec    = n_tokens * b->ne[1] * n_groups;
+    if (n_tokens >= 3 && n_tokens < grouped_min_tokens && ggml_hrx_src1_allows(node, GGML_PREC_Q8) &&
+        as->ne[0] <= 32768 && n_entries <= ctx->device->arch->max_workgroups_yz && n_rec <= 67108863) {
+        const int64_t slots   = n_tokens <= 4 ? 4 : 8;
+        const size_t  bytes   = (size_t) n_rec * 40;
+        // The column map (ggml_mul_mat_id_q8r_map) is after the codes: 8 values for each slot and token.
+        const size_t  m_offset = GGML_PAD(bytes, 256);
+        const int64_t map_n    = n_entries * 8;
+        hrx_buffer_t  scratch  = ggml_hrx_scratch(ctx, m_offset + (size_t) map_n * sizeof(int32_t));
+        hrx_buffer_ref_t w_ref, x_ref, i_ref, s_ref, d_ref;
+        if (scratch == nullptr || !ggml_hrx_tensor_ref(as, &w_ref) || !ggml_hrx_tensor_ref(b, &x_ref) ||
+            !ggml_hrx_tensor_ref(ids, &i_ref) || !ggml_hrx_tensor_ref(sc != nullptr ? sc : as, &s_ref) ||
+            !ggml_hrx_tensor_ref(node, &d_ref)) {
+            return false;
+        }
+        const hrx_buffer_ref_t q_ref = { scratch, 0, bytes };
+        const hrx_buffer_ref_t m_ref = { scratch, m_offset, (size_t) map_n * sizeof(int32_t) };
+        ggml_hrx_kernel_desc qdesc;
+        qdesc.file   = "matmul/mul_mat_vec_q8x.loom";
+        qdesc.symbol = "ggml_mul_mat_x_q8";
+        qdesc.libs   = desc.libs;
+        qdesc.config = {
+            { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(as->type)) },
+            { "ggml.mul_mat.q8x_cols", std::to_string(slots) },
+            { "ggml.mul_mat.q8r_slots", std::to_string(slots) },
+        };
+        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { n_groups, b->ne[1], n_tokens },
+                { as->ne[0], b->ne[1], n_tokens, xs[1], xs[2], 0, (int64_t) (ggml_nbytes(b) / sizeof(float)), n_rec,
+                  (int64_t) bytes },
+                { x_ref, q_ref })) {
+            return false;
+        }
+        qdesc.symbol = "ggml_mul_mat_id_q8r_map";
+        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { n_entries },
+                { as->ne[2], n_slots, n_tokens, is[0], is[1], (int64_t) (ggml_nbytes(ids) / sizeof(int32_t)), map_n },
+                { i_ref, m_ref })) {
+            return false;
+        }
+        qdesc.symbol = "ggml_mul_mat_id_q8r";
+        return ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { as->ne[1], as->ne[0], n_entries },
+            {
+                as->ne[0], as->ne[1], as->ne[2], b->ne[1], n_slots, n_tokens,
+                is[0], is[1], (int64_t) (ggml_nbytes(ids) / sizeof(int32_t)),
+                ws[1], ws[2], (int64_t) (ggml_nbytes(as) / 2),
+                n_rec, ds[1], ds[2], (int64_t) (ggml_nbytes(node) / sizeof(float)),
+                scale_mode, sc != nullptr ? sc->ne[0] : 1, map_n,
+            },
+            { w_ref, q_ref, i_ref, m_ref, s_ref, d_ref });
     }
 
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { as->ne[1], ids->ne[0], ids->ne[1] },

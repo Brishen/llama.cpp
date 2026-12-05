@@ -27,7 +27,9 @@ config.decl @ggml.fa.has_mask : %value: index where [range(%value, 0, 1)]
 // 1: key j of query row r is the K and V row list[r * m1 + j] (i32), and the mask row of r holds one value for each
 // key of its list: the live keys of a mask that keeps few keys (attention/fa_live.loom). All lanes of a subgroup
 // have the same query row (not with ggml.fa.lanes 16).
-config.decl @ggml.fa.list : %value: index where [range(%value, 0, 1)]
+// 2: the same, and the list of a row has list[n_q * m1 + r] keys (any count up to n_kv). The splits of a row divide
+// its keys, so a row with few live keys (a sequence among others in one KV cache) does not walk the other keys.
+config.decl @ggml.fa.list : %value: index where [range(%value, 0, 2)]
 
 config.decl @ggml.fa.softcap : %value: index where [range(%value, 0, 1)]
 
@@ -338,9 +340,29 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_gqa") @ggml_flash_attn_g
   %n_q1 = index.sub %n_q, %c1 : index
   %iq_m = index.min %iq, %n_q1 : index
   %m_row = index.mul %iq_m, %m1 : index
-  %lo = index.mul %chunk, %kv_chunk : index
-  %hi0 = index.add %lo, %kv_chunk : index
-  %hi = index.min %hi0, %n_kv : index
+  %c2_list = index.constant 2 : index
+  %list_counts = index.cmp eq, %list_i, %c2_list : index
+  %n_keys, %key_chunk = scf.if %list_counts -> (index, index) {
+    %ci0 = index.mul %n_q, %m1 : index
+    %ci = index.add %ci0, %iq_m : index
+    %cb = index.scale %ci, %b4 : index, offset -> offset
+    %c_view = buffer.view %list[%cb] : buffer -> view<1xi32>
+    %cnt_i = view.load %c_view[%c0] : view<1xi32> -> i32
+    %one_i = scalar.constant 1 : i32
+    %cnt_lo = scalar.maxsi %cnt_i, %one_i : i32
+    %cnt_x = index.cast %cnt_lo : i32 to index
+    %cnt = index.min %cnt_x, %n_kv : index
+    %cn0 = index.add %cnt, %n_chunks : index
+    %cn1 = index.sub %cn0, %c1 : index
+    %kc = index.div %cn1, %n_chunks : index
+    scf.yield %cnt, %kc : index, index
+  } else {
+    scf.yield %n_kv, %kv_chunk : index, index
+  }
+  %lo0 = index.mul %chunk, %key_chunk : index
+  %lo = index.min %lo0, %n_keys : index
+  %hi0 = index.add %lo, %key_chunk : index
+  %hi = index.min %hi0, %n_keys : index
   %hi_1 = index.sub %hi, %c1 : index
   %cu1 = index.constant 1 : index
   %cu2 = index.constant 2 : index

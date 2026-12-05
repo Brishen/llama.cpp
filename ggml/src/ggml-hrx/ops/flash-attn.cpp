@@ -193,8 +193,17 @@ static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * 
                                    k->ne[1] >= GGML_HRX_FA_GATHER_MIN * live_max;
         const int64_t n_kv       = gather ? live_max : k->ne[1];
         const bool    shared     = d == 512 && gqa_waves == 8 && n_kv >= 16384;
+        // 2 to 7 query rows with a mask: the same list with all live keys of each row and their count. With some
+        // sequences in one KV cache (llama-server -np 4 -kvu) a row sees only the keys of its sequence, and the kernel
+        // walks only those. 4 sequences, decode tokens / s: gemma-4-12B with 2048 tokens each 73.3 -> 83.9, with 8192
+        // 67.7 -> 77.5; gemma-4-E2B 246 -> 264 and 218 -> 233; gemma-4-31B with 2048 each 33.1 -> 38.0. With 48
+        // tokens each they are equal.
+        const bool    counted    = !gather && !shared && mask != nullptr && q->ne[1] >= 2 && d != 128 && q->ne[3] == 1;
+        const bool    listed     = gather || counted;
         const int64_t max_chunks = k->ne[2] == 1 || (shared && k->ne[2] < 4 && k->type == GGML_TYPE_Q8_0) ? 32 : 16;
-        const int64_t few        = std::max<int64_t>(1, std::min<int64_t>(max_chunks, (n_kv + 31) / 32));
+        // With the counts the few splits are for a row that sees its share of the keys (one sequence for each row).
+        const int64_t n_row      = counted ? std::max<int64_t>(1, n_kv / q->ne[1]) : n_kv;
+        const int64_t few        = std::max<int64_t>(1, std::min<int64_t>(max_chunks, (n_row + 31) / 32));
         const int64_t n_chunks   = k->ne[2] >= 4 ? std::max<int64_t>(few, (n_kv + 511) / 512) : few;
         const int64_t kv_chunk   = (n_kv + n_chunks - 1) / n_chunks;
         const bool    split      = n_chunks > 1 && n_chunks * q->ne[3] <= ctx->device->arch->max_workgroups_yz;
@@ -209,7 +218,7 @@ static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * 
             { "ggml.fa.lanes", d == 128 ? "16" : "32" },
             { "ggml.fa.waves", std::to_string(gqa_waves) },
             { "ggml.fa.has_mask", mask != nullptr ? "1" : "0" },
-            { "ggml.fa.list", gather ? "1" : "0" },
+            { "ggml.fa.list", gather ? "1" : counted ? "2" : "0" },
             { "ggml.fa.softcap", softcap != 0.0f ? "1" : "0" },
             { "ggml.fa.k_type", std::to_string(ggml_hrx_fa_kv_type(k->type)) },
             { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
@@ -227,13 +236,14 @@ static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * 
                 { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
             };
         }
-        // Scratch: the split records, then the list of the live keys and their mask values.
+        // Scratch: the split records, then the list of the live keys with the count of each row, and their mask values.
         const size_t  rec_size  = ((size_t) rec_n * sizeof(float) + 255) / 256 * 256;
         const int64_t list_n    = n_kv * q->ne[1];
-        const size_t  list_size = ((size_t) list_n * sizeof(int32_t) + 255) / 256 * 256;
+        const int64_t list_all  = list_n + q->ne[1];
+        const size_t  list_size = ((size_t) list_all * sizeof(int32_t) + 255) / 256 * 256;
         hrx_buffer_t  scratch   = nullptr;
-        if (split || gather) {
-            scratch = ggml_hrx_scratch(ctx, rec_size + (gather ? list_size + (size_t) list_n * sizeof(ggml_fp16_t) : 0));
+        if (split || listed) {
+            scratch = ggml_hrx_scratch(ctx, rec_size + (listed ? list_size + (size_t) list_n * sizeof(ggml_fp16_t) : 0));
             if (scratch == nullptr) {
                 return false;
             }
@@ -244,14 +254,14 @@ static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * 
             return false;
         }
         hrx_buffer_ref_t list_ref = m_ref;
-        if (gather) {
-            list_ref = { scratch, rec_size, (size_t) list_n * sizeof(int32_t) };
+        if (listed) {
+            list_ref = { scratch, rec_size, (size_t) list_all * sizeof(int32_t) };
             const hrx_buffer_ref_t lm_ref = { scratch, rec_size + list_size, (size_t) list_n * sizeof(ggml_fp16_t) };
             ggml_hrx_kernel_desc ldesc;
             ldesc.file   = "attention/fa_live.loom";
             ldesc.symbol = "ggml_fa_live";
             if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, ldesc), { q->ne[1] },
-                    { k->ne[1], n_kv, ms[1], ggml_hrx_fa_span(mask), list_n }, { m_ref, list_ref, lm_ref })) {
+                    { k->ne[1], n_kv, ms[1], ggml_hrx_fa_span(mask), list_n, list_n, list_all }, { m_ref, list_ref, lm_ref })) {
                 return false;
             }
             m_ref = lm_ref;
