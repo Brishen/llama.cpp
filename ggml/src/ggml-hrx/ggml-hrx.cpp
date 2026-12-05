@@ -61,7 +61,7 @@ static constexpr size_t GGML_HRX_UPDATE_CHUNK = 64 * 1024;
 // Hold buffer_mutex when you call this function.
 static bool ggml_hrx_sync_buffer_stream(ggml_hrx_device_context * dev) {
     dev->upload_pending = false;
-    return GGML_HRX_CHECK(hrx_stream_synchronize(dev->buffer_stream));
+    return GGML_HRX_CHECK(hrx_stream_synchronize(dev->buffer_stream, HRX_WAIT_FLAG_NONE));
 }
 
 static bool ggml_hrx_finish_uploads(ggml_hrx_device_context * dev) {
@@ -87,7 +87,7 @@ struct ggml_hrx_fill_args {
 
 static bool ggml_hrx_fill(ggml_hrx_device_context * dev, const ggml_hrx_fill_args & args) {
     std::lock_guard<std::mutex> lock(dev->buffer_mutex);
-    if (!GGML_HRX_CHECK(hrx_stream_fill_buffer(dev->buffer_stream, args.buffer, args.offset, args.size, &args.value, sizeof(args.value)))) {
+    if (!GGML_HRX_CHECK(hrx_stream_fill_buffer_linear(dev->buffer_stream, args.buffer, args.offset, args.size, &args.value, sizeof(args.value)))) {
         return false;
     }
     return ggml_hrx_sync_buffer_stream(dev);
@@ -114,14 +114,14 @@ static void ggml_backend_hrx_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
         // The stream copies the data now. The caller can reuse it.
         for (size_t i = 0; i < size; i += GGML_HRX_UPDATE_CHUNK) {
             const size_t n = std::min(GGML_HRX_UPDATE_CHUNK, size - i);
-            if (!GGML_HRX_CHECK(hrx_stream_update_buffer(dev->buffer_stream, (const uint8_t *) data + i, n, ctx->buffer, dst + i))) {
+            if (!GGML_HRX_CHECK(hrx_stream_update_buffer_linear(dev->buffer_stream, (const uint8_t *) data + i, n, ctx->buffer, dst + i))) {
                 GGML_ABORT("%s: HRX upload failed", __func__);
             }
         }
         dev->upload_pending = true;
         return;
     }
-    if (!ggml_hrx_finish_uploads(dev) || !GGML_HRX_CHECK(hrx_synchronous_h2d(dev->transfer_queue, data, ctx->buffer, dst, size))) {
+    if (!ggml_hrx_finish_uploads(dev) || !GGML_HRX_CHECK(hrx_synchronous_h2d_linear(dev->transfer_queue, data, ctx->buffer, dst, size))) {
         GGML_ABORT("%s: HRX upload failed", __func__);
     }
 }
@@ -132,7 +132,7 @@ static void ggml_backend_hrx_buffer_get_tensor(ggml_backend_buffer_t buffer, con
     const size_t src = ggml_hrx_tensor_offset(tensor) + offset;
     GGML_ASSERT(src <= buffer->size && size <= buffer->size - src);
     if (!ggml_hrx_finish_uploads(ctx->dev) ||
-        !GGML_HRX_CHECK(hrx_synchronous_d2h(ctx->dev->transfer_queue, ctx->buffer, src, data, size))) {
+        !GGML_HRX_CHECK(hrx_synchronous_d2h_linear(ctx->dev->transfer_queue, ctx->buffer, src, data, size))) {
         GGML_ABORT("%s: HRX download failed", __func__);
     }
 }
@@ -152,7 +152,7 @@ static bool ggml_backend_hrx_buffer_cpy_tensor(ggml_backend_buffer_t buffer, con
     }
     ggml_hrx_device_context * dev = dst_ctx->dev;
     std::lock_guard<std::mutex> lock(dev->buffer_mutex);
-    if (!GGML_HRX_CHECK(hrx_stream_copy_buffer(dev->buffer_stream, src_ctx->buffer, ggml_hrx_tensor_offset(src),
+    if (!GGML_HRX_CHECK(hrx_stream_copy_buffer_linear(dev->buffer_stream, src_ctx->buffer, ggml_hrx_tensor_offset(src),
                                                dst_ctx->buffer, ggml_hrx_tensor_offset(dst), size))) {
         return false;
     }
@@ -361,7 +361,7 @@ hrx_buffer_t ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size) {
     }
     // Dispatches in flight can still use the old buffer.
     if (ctx->scratch != nullptr) {
-        if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream))) {
+        if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream, HRX_WAIT_FLAG_NONE))) {
             return nullptr;
         }
         hrx_buffer_release(ctx->scratch);
@@ -390,7 +390,7 @@ bool ggml_hrx_stage(ggml_backend_hrx_context * ctx, const std::vector<ggml_tenso
     if (ctx->stage == nullptr || ggml_backend_buffer_get_size(ctx->stage) < size) {
         // Dispatches in flight can still use the old buffer.
         if (ctx->stage != nullptr) {
-            if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream))) {
+            if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream, HRX_WAIT_FLAG_NONE))) {
                 return false;
             }
             ggml_backend_buffer_free(ctx->stage);
@@ -507,7 +507,7 @@ static bool ggml_hrx_readback_reserve(ggml_backend_hrx_context * ctx, size_t siz
 }
 
 static void ggml_hrx_stream_finish(ggml_backend_hrx_context * ctx) {
-    if (!GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream))) {
+    if (!GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream, HRX_WAIT_FLAG_NONE))) {
         GGML_ABORT("%s: HRX synchronize failed", __func__);
     }
     for (const auto & c : ctx->readback_copies) {
@@ -519,7 +519,7 @@ static void ggml_hrx_stream_finish(ggml_backend_hrx_context * ctx) {
 
 static void ggml_backend_hrx_free(ggml_backend_t backend) {
     auto * ctx = (ggml_backend_hrx_context *) backend->context;
-    GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream));
+    GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream, HRX_WAIT_FLAG_NONE));
     hrx_stream_release(ctx->stream);
     ggml_hrx_readback_release(ctx);
     if (ctx->id_list != nullptr) {
@@ -570,8 +570,8 @@ static void ggml_backend_hrx_set_tensor_async(ggml_backend_t backend, ggml_tenso
     const size_t dst  = ggml_hrx_tensor_offset(tensor) + offset;
     const bool   ok   = ggml_hrx_wait_uploads(ctx) &&
                     (size <= GGML_HRX_UPDATE_CHUNK ?
-                         GGML_HRX_CHECK(hrx_stream_update_buffer(ctx->stream, data, size, bctx->buffer, dst)) :
-                         GGML_HRX_CHECK(hrx_stream_copy_h2d(ctx->stream, data, bctx->buffer, dst, size)));
+                         GGML_HRX_CHECK(hrx_stream_update_buffer_linear(ctx->stream, data, size, bctx->buffer, dst)) :
+                         GGML_HRX_CHECK(hrx_stream_copy_h2d_linear(ctx->stream, data, bctx->buffer, dst, size)));
     if (!ok) {
         GGML_ABORT("%s: HRX upload failed", __func__);
     }
@@ -591,14 +591,14 @@ static void ggml_backend_hrx_get_tensor_async(ggml_backend_t backend, const ggml
     }
     if (ctx->device->tune->mapped_readback && ggml_hrx_readback_reserve(ctx, size)) {
         const size_t dst = ctx->readback_used;
-        if (!GGML_HRX_CHECK(hrx_stream_copy_buffer(ctx->stream, bctx->buffer, src, ctx->readback, dst, size))) {
+        if (!GGML_HRX_CHECK(hrx_stream_copy_buffer_linear(ctx->stream, bctx->buffer, src, ctx->readback, dst, size))) {
             GGML_ABORT("%s: HRX download failed", __func__);
         }
         ctx->readback_copies.push_back({ data, dst, size });
         ctx->readback_used = dst + GGML_PAD(size, GGML_HRX_ALIGNMENT);
         return;
     }
-    if (!GGML_HRX_CHECK(hrx_stream_copy_d2h(ctx->stream, bctx->buffer, src, data, size))) {
+    if (!GGML_HRX_CHECK(hrx_stream_copy_d2h_linear(ctx->stream, bctx->buffer, src, data, size))) {
         GGML_ABORT("%s: HRX download failed", __func__);
     }
 }
@@ -606,7 +606,7 @@ static void ggml_backend_hrx_get_tensor_async(ggml_backend_t backend, const ggml
 bool ggml_hrx_read_tensor(ggml_backend_hrx_context * ctx, const ggml_tensor * t, void * data) {
     hrx_buffer_ref_t ref;
     return ggml_hrx_tensor_ref(t, &ref) && ggml_hrx_wait_uploads(ctx) &&
-           GGML_HRX_CHECK(hrx_stream_copy_d2h(ctx->stream, ref.buffer, ref.offset, data, ref.length));
+           GGML_HRX_CHECK(hrx_stream_copy_d2h_linear(ctx->stream, ref.buffer, ref.offset, data, ref.length));
 }
 
 bool ggml_hrx_read_wait(ggml_backend_hrx_context * ctx) {
@@ -625,7 +625,7 @@ bool ggml_hrx_write_tensor(ggml_backend_hrx_context * ctx, const ggml_tensor * t
     // The stream copies the data now. The caller can reuse it.
     for (size_t i = 0; i < size; i += GGML_HRX_UPDATE_CHUNK) {
         const size_t n = std::min(GGML_HRX_UPDATE_CHUNK, size - i);
-        if (!GGML_HRX_CHECK(hrx_stream_update_buffer(ctx->stream, (const uint8_t *) data + i, n, ref.buffer, ref.offset + offset + i))) {
+        if (!GGML_HRX_CHECK(hrx_stream_update_buffer_linear(ctx->stream, (const uint8_t *) data + i, n, ref.buffer, ref.offset + offset + i))) {
             return false;
         }
     }
@@ -688,7 +688,7 @@ static bool ggml_hrx_op_fill(ggml_backend_hrx_context * ctx, const ggml_tensor *
     }
     auto * bctx = (ggml_hrx_buffer_context *) ggml_hrx_tensor_buffer(node)->context;
     return GGML_HRX_CHECK(
-        hrx_stream_fill_buffer(ctx->stream, bctx->buffer, ggml_hrx_tensor_offset(node), size, &pattern, pattern_size));
+        hrx_stream_fill_buffer_linear(ctx->stream, bctx->buffer, ggml_hrx_tensor_offset(node), size, &pattern, pattern_size));
 }
 
 static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
@@ -1144,7 +1144,7 @@ static void ggml_backend_hrx_device_event_free(ggml_backend_dev_t dev, ggml_back
 
 static void ggml_backend_hrx_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
-    if (!GGML_HRX_CHECK(hrx_event_synchronize((hrx_event_t) event->context))) {
+    if (!GGML_HRX_CHECK(hrx_event_synchronize((hrx_event_t) event->context, HRX_WAIT_FLAG_NONE))) {
         GGML_ABORT("%s: HRX event synchronize failed", __func__);
     }
 }

@@ -93,7 +93,7 @@ func.def inline @ggml_hrx_mm_wmma_input8_f32(%input: buffer, %x_span: index, %co
     %k_in = index.cmp ult, %k, %k_size : index
     %k_values = scf.if %k_in -> (vector<8xf32>) {
       %index0 = index.add %col_base, %k : index
-      %index = index.assume %index0 [range(%index0, 0, 2147483646)] : index
+      %index = index.assume %index0 [range(%index0, 0, 2147483639)] : index
       %last0 = index.add %index, %c7 : index
       %last = index.assume %last0 [range(%last0, 0, 2147483646)] : index
       %in_span = index.cmp ult, %last, %x_span : index
@@ -143,7 +143,7 @@ template.def<@ggml.mm.input8> device @ggml_hrx_mm_input8_f16(%xf16: index, %inpu
   %input_view = buffer.view %input[%c0_offset] : buffer -> view<[%x_span]xf16>
   %values = scf.if %col_valid -> (vector<8xf16>) {
     %index0 = index.add %col_base, %k : index
-    %index = index.assume %index0 [range(%index0, 0, 2147483646)] : index
+    %index = index.assume %index0 [range(%index0, 0, 2147483639)] : index
     %c7 = index.constant 7 : index
     %last0 = index.add %index, %c7 : index
     %last = index.assume %last0 [range(%last0, 0, 2147483646)] : index

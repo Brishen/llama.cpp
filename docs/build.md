@@ -441,11 +441,11 @@ On Linux it is possible to use unified memory architecture (UMA) to share main m
 
 This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1200, gfx1201) through the HRX runtime. The backend is experimental. Kernels are written in Loom and compiled for the GPU at first use, so ROCm is not required.
 
-Build and install the HRX SDK v0.2.0 from the [hrx-system release](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) source:
+Build and install the HRX SDK v0.3.0 from the [hrx-system release](https://github.com/ROCm/hrx-system/releases/tag/v0.3.0) source:
 
 ```bash
-curl -L https://github.com/ROCm/hrx-system/archive/refs/tags/v0.2.0.tar.gz | tar xz
-cd hrx-system-0.2.0
+curl -L https://github.com/ROCm/hrx-system/archive/refs/tags/v0.3.0.tar.gz | tar xz
+cd hrx-system-0.3.0
 python3 dev.py cmake setup
 source .venv/bin/activate
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_SHARED_LIBS=OFF -DIREE_ENABLE_WERROR_FLAG=OFF \

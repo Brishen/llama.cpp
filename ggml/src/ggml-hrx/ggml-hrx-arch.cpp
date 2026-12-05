@@ -43,7 +43,7 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna4 = ggml_hrx_tune_rdna3_5;
 static constexpr ggml_hrx_tune ggml_hrx_tune_gfx1201 = [] {
     ggml_hrx_tune t = ggml_hrx_tune_rdna4;
     t.nodes_per_submit = 256;
-    // hrx_stream_copy_d2h over the host link is slow. A device copy to mapped host memory is faster.
+    // hrx_stream_copy_d2h_linear over the host link is slow. A device copy to mapped host memory is faster.
     t.mapped_readback  = true;
     for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
         t.mul_mat_vec[i].xs_wg_per_cu = 2;

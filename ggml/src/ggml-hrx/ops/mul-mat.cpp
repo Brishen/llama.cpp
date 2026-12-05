@@ -1021,7 +1021,7 @@ static hrx_buffer_t ggml_hrx_id_list_buffer(ggml_backend_hrx_context * ctx, size
     ctx->id_list_begin = nullptr;
     // Dispatches in flight can still use the old buffer.
     if (ctx->id_list != nullptr) {
-        if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream))) {
+        if (!GGML_HRX_CHECK(hrx_stream_flush(ctx->stream)) || !GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream, HRX_WAIT_FLAG_NONE))) {
             return nullptr;
         }
         hrx_buffer_release(ctx->id_list);
