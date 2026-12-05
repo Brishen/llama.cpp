@@ -15481,6 +15481,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_fill(0.0f, GGML_TYPE_F32, { 303, 7, 1, 1 }, 1));
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_F32, { 96, 4, 1, 1 }, 37));
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_F16, { 303, 7, 1, 1 }, 3));
+    // large fills in place of a view (the recurrent state of a layer), with an offset that is not a multiple of 4 bytes
+    test_cases.emplace_back(new test_fill(1.5f, GGML_TYPE_F32, { 65536, 4, 1, 1 }, 5));
+    test_cases.emplace_back(new test_fill(-0.25f, GGML_TYPE_F16, { 65536, 8, 1, 1 }, 3));
 
     test_cases.emplace_back(new test_internal_saxpy());
     test_cases.emplace_back(new test_internal_saxpy({ 1000, 3, 1, 1 }, -0.5f));
