@@ -1776,7 +1776,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_q8r") @ggml_mul_mat_id_q
 // ggml_mul_mat_id_q8r, without the staged f16 weight tile of the matrix-op kernel. The list is the one of
 // ggml_mul_mat_id_list: workgroup y is the tile, and a tile with more than 8 entries (or past the number of tiles)
 // does nothing here (ggml_mul_mat_id_wmma with ggml.mul_mat.id_small 8 takes it).
-// A workgroup takes 32 rows in 8 blocks of 4 rows: the codes of the 8 columns are loaded once for the 32 rows, and
+// A workgroup takes 8 rows in 2 blocks of 4 rows: the codes of the 8 columns are loaded once for the 8 rows, and
 // the subgroup sums of a block go to workgroup memory (block * lanes of the workgroup + lane group).
 // ggml.mul_mat.q8t_waves is the number of subgroups of a workgroup: K / 32 lane groups, rounded up to 32.
 // An entry with an id outside 0 .. n_as - 1 (bucket n_as) gives zeros.
@@ -1804,8 +1804,10 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_q8t") @ggml_mul_mat_id_q
   %one = index.constant 1 : index
   %c31 = index.constant 31 : index
   %c32 = index.constant 32 : index
-  %rows_round = index.add %n_rows, %c31 : index
-  %n_wg = index.div %rows_round, %c32 : index
+  %rows_wg_l = index.constant 8 : index
+  %rows_less_l = index.constant 7 : index
+  %rows_round = index.add %n_rows, %rows_less_l : index
+  %n_wg = index.div %rows_round, %rows_wg_l : index
   %groups = index.div %k_size, %c32 : index
   %groups_round = index.add %groups, %c31 : index
   %waves = index.div %groups_round, %c32 : index
@@ -1900,9 +1902,14 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_q8t") @ggml_mul_mat_id_q
   %e_base0 = index.mul %t_max, %c3 : index
   %e_base1 = index.add %e_base0, %c1 : index
   %e_base = index.add %e_base1, %start : index
-  %wrow0 = index.mul %wg, %c32 : index
-  // 8 blocks of sums for each lane group: 1024 bytes for each subgroup of the workgroup (a large allocation would
-  // limit the workgroups that run at a time).
+  %rows_wg = index.constant 8 : index
+  %n_blk = index.constant 2 : index
+  %wrow0 = index.mul %wg, %rows_wg : index
+  // Up to 8 blocks of sums for each lane group: 1024 bytes for each subgroup of the workgroup (with 32768 bytes
+  // few workgroups ran at a time: 30 to 40 ms more for a batch of Qwen4-35B-A3B).
+  // Rows for each workgroup, Qwen4-35B-A3B, ms for a batch of 16 / 32 / 64 / 128 tokens: 4 rows 62.1 / 91.0 /
+  // 115.0 / 152.2, 8 rows 60.1 / 86.8 / 109.0 / 145.7, 16 rows 60.4 / 86.6 / 109.3 / 148.8, 32 rows 62.9 / - /
+  // 113.9 / -: the kernel is bound by the weight rows in flight, not by its arithmetic.
   %q8t_waves = config.get @ggml.mul_mat.q8t_waves : index
   %b1024 = index.constant 1024 : offset
   %parts_bytes = index.scale %q8t_waves, %b1024 : index, offset -> offset
@@ -2027,7 +2034,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_q8t") @ggml_mul_mat_id_q
     %ue7 = scf.select %act7, %e_ok, %false : i1
     %ux7 = scf.select %g_ok, %ue7, %false : i1
     %xq7, %xd7, %xs7 = func.call @ggml_hrx_q8r_x(%ux7, %codes_noalias, %n_rec, %rec7) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
-    scf.for %blk = [%c0 to %c8 step %c1] {
+    scf.for %blk = [%c0 to %n_blk step %c1] {
       %brow = index.mul %blk, %c4 : index
       %row0 = index.add %wrow0, %brow : index
       %acc = scf.for %r = [%c0 to %c4 step %c1](%a = %zero32 : vector<32xf32>) -> (vector<32xf32>) unroll {
@@ -2113,7 +2120,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_q8t") @ggml_mul_mat_id_q
     %d_col = index.add %d_slot, %d_tok : index
     %lr = index.div %lane, %slots : index
     %lrow0 = index.add %wrow0, %lr : index
-    scf.for %blk2 = [%c0 to %slots step %c1] {
+    scf.for %blk2 = [%c0 to %n_blk step %c1] {
       %pb2 = index.mul %blk2, %lanes : index
       %pl = index.add %pb2, %lane : index
       %total = scf.for %wv = [%c0 to %n_waves step %c1](%t = %zero : f32) -> (f32) {

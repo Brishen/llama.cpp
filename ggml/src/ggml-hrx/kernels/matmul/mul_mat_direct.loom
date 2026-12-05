@@ -1,0 +1,201 @@
+// Matrix times a batch of columns with the gfx11 wave32 matrix op and no staged tiles: a subgroup takes 16 weight
+// rows and 64 input columns and loads its fragments from the buffers (the weights through @ggml.weight.wmma16, the
+// f32 input rounded to f16 on load). For a product with few rows the staged tile kernels have few workgroups, an
+// input copy before and a cost that does not depend on the columns; here a workgroup is 8 subgroups (128 rows),
+// workgroup y is a group of 64 columns and workgroup z is a segment of K (seg_len values, a multiple of 64).
+// With more than one segment the caller gives the buffer of the partial sums as dst (segment s at s * part, the
+// values in the order of dst) and matmul/ksum.loom adds them.
+// A fragment has the 16 K values of a 16-value step as (a, b interleaved) for the two 8-value halves a and b, the
+// same for the weights and the input.
+// The caller makes sure that K is a multiple of 64, the input columns are contiguous f32 and there is one batch.
+// Weights and activations are rounded to f16; the sums are in f32. Weight strides and spans are in halves.
+
+// 2: Q4_0, 3: Q8_0, 4: Q6_K, 5: Q4_K, 6: Q5_K, 7: F16, 8: F32, 9: Q5_0, 10: BF16 (through f16).
+config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 2, 10)]
+
+target.decl @ggml_wave32
+
+template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
+
+func.decl @ggml_hrx_mm_wmma_store(%dst: buffer, %d_span: index, %d_base: index, %d_s1: index, %col0: index, %n_cols: index, %row0: index, %n_rows: index, %acc: vector<8xf32>)
+
+// The lhs fragment of the input column at col_base for K values k .. k + 15 (zeros if the column is not valid or the
+// values are not in the buffer).
+func.def inline @ggml_hrx_mmd_x(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index) -> (vector<16xf16>) {
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %b0 = index.constant 0 : offset
+  %zero = vector.splatf 0.0 : vector<16xf16>
+  %i_raw = index.add %col_base, %k : index
+  %i = index.assume %i_raw [range(%i_raw, 0, 2147483600)] : index
+  %last = index.add %i, %c15 : index
+  %in = index.cmp ult, %last, %x_span : index
+  %ok = scalar.andi %col_valid, %in : i1
+  %h = scf.if %ok -> (vector<16xf16>) {
+    %view = buffer.view %input[%b0] : buffer -> view<[%x_span]xf32>
+    %f = vector.load %view[%i] : view<[%x_span]xf32> -> vector<16xf32>
+    %t = vector.fptrunc %f : vector<16xf32> to vector<16xf16>
+    scf.yield %t : vector<16xf16>
+  } else {
+    scf.yield %zero : vector<16xf16>
+  }
+  %a = vector.slice %h[0] : vector<16xf16> -> vector<8xf16>
+  %b = vector.slice %h[8] : vector<16xf16> -> vector<8xf16>
+  %ab = vector.interleave<0> %a, %b : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+  %frag = vector.fragment<lhs> %ab shape [%c16, %c16] : vector<16xf16>
+  func.return %frag : vector<16xf16>
+}
+
+// The rhs fragment of two 8-value halves of a weight row.
+func.def inline @ggml_hrx_mmd_w(%a: vector<8xf16>, %b: vector<8xf16>) -> (vector<16xf16>) {
+  %c16 = index.constant 16 : index
+  %ab = vector.interleave<0> %a, %b : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+  %frag = vector.fragment<rhs> %ab shape [%c16, %c16] : vector<16xf16>
+  func.return %frag : vector<16xf16>
+}
+
+// acc + the products of one column block with the 4 weight fragments of K values k .. k + 63.
+func.def inline @ggml_hrx_mmd_cols(%input: buffer, %x_span: index, %col_base: index, %col_valid: i1, %k: index, %w0: vector<16xf16>, %w1: vector<16xf16>, %w2: vector<16xf16>, %w3: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %k1 = index.add %k, %c16 : index
+  %k2 = index.add %k, %c32 : index
+  %k3 = index.add %k, %c48 : index
+  %x0 = func.call @ggml_hrx_mmd_x(%input, %x_span, %col_base, %col_valid, %k) : (buffer, index, index, i1, index) -> (vector<16xf16>)
+  %x1 = func.call @ggml_hrx_mmd_x(%input, %x_span, %col_base, %col_valid, %k1) : (buffer, index, index, i1, index) -> (vector<16xf16>)
+  %x2 = func.call @ggml_hrx_mmd_x(%input, %x_span, %col_base, %col_valid, %k2) : (buffer, index, index, i1, index) -> (vector<16xf16>)
+  %x3 = func.call @ggml_hrx_mmd_x(%input, %x_span, %col_base, %col_valid, %k3) : (buffer, index, index, i1, index) -> (vector<16xf16>)
+  %a0 = vector.mma %x0, %w0, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  %a1 = vector.mma %x1, %w1, %a0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  %a2 = vector.mma %x2, %w2, %a1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  %a3 = vector.mma %x3, %w3, %a2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  func.return %a3 : vector<8xf32>
+}
+
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_direct") @ggml_mul_mat_direct(%n_rows: index, %n_cols: index, %segs: index) {
+  %one = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %wg_size = index.constant 256 : index
+  %rows_round = index.add %n_rows, %c127 : index
+  %row_groups = index.div %rows_round, %c128 : index
+  %cols_round = index.add %n_cols, %c63 : index
+  %col_groups = index.div %cols_round, %c64 : index
+  kernel.launch.config workgroups(%row_groups, %col_groups, %segs) workgroup_size(%wg_size, %one, %one) : index
+} launch(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %w_s1_in: index, %w_span_in: index, %x_s1_in: index, %x_span_in: index, %d_s1_in: index, %d_span_in: index, %seg_len_in: index, %part_in: index, %weight: buffer, %input: buffer, %dst: buffer) {
+  %k_size = index.assume %k_size_in [range(%k_size_in, 64, 2147483584), multiple_of(%k_size_in, 64)] : index
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 16, 2147483647)] : index
+  %d_s1 = index.assume %d_s1_in [range(%d_s1_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %seg_len = index.assume %seg_len_in [range(%seg_len_in, 64, 2147483584), multiple_of(%seg_len_in, 64)] : index
+  %part = index.assume %part_in [range(%part_in, 0, 2147483647)] : index
+  %wtype = config.get @ggml.mul_mat.weight_type : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %c64 = index.constant 64 : index
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %sg = index.div %t, %c32 : index
+  %lane = index.rem %t, %c32 : index
+  %n = index.rem %lane, %c16 : index
+  %gx = kernel.workgroup.id<x> : index
+  %gy = kernel.workgroup.id<y> : index
+  %seg = kernel.workgroup.id<z> : index
+  %weight_noalias, %input_noalias, %dst_noalias = buffer.assume.noalias %weight, %input, %dst : buffer, buffer, buffer
+
+  // The weight row of the lane (rhs) and its 4 input columns (lhs), one for each column block.
+  %rb0 = index.mul %gx, %c8 : index
+  %rb = index.add %rb0, %sg : index
+  %row0 = index.mul %rb, %c16 : index
+  %row = index.add %row0, %n : index
+  %row_valid = index.cmp ult, %row, %n_rows : index
+  %w_base = index.mul %row, %w_s1 : index
+  %col0 = index.mul %gy, %c64 : index
+  %colb1 = index.add %col0, %c16 : index
+  %colb2 = index.add %col0, %c32 : index
+  %colb3 = index.add %col0, %c48 : index
+  %xc0 = index.add %col0, %n : index
+  %xc1 = index.add %colb1, %n : index
+  %xc2 = index.add %colb2, %n : index
+  %xc3 = index.add %colb3, %n : index
+  %xv0 = index.cmp ult, %xc0, %n_cols : index
+  %xv1 = index.cmp ult, %xc1, %n_cols : index
+  %xv2 = index.cmp ult, %xc2, %n_cols : index
+  %xv3 = index.cmp ult, %xc3, %n_cols : index
+  %xb0 = index.mul %xc0, %x_s1 : index
+  %xb1 = index.mul %xc1, %x_s1 : index
+  %xb2 = index.mul %xc2, %x_s1 : index
+  %xb3 = index.mul %xc3, %x_s1 : index
+  // A column block past n_cols has no work for the whole subgroup.
+  %blk1 = index.cmp ult, %colb1, %n_cols : index
+  %blk2 = index.cmp ult, %colb2, %n_cols : index
+  %blk3 = index.cmp ult, %colb3, %n_cols : index
+  %sub_valid = index.cmp ult, %row0, %n_rows : index
+
+  %k_first = index.mul %seg, %seg_len : index
+  %k_last0 = index.add %k_first, %seg_len : index
+  %k_last1 = index.min %k_last0, %k_size : index
+  %k_last = scf.select %sub_valid, %k_last1, %c0 : index
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %r0, %r1, %r2, %r3 = scf.for %k = [%k_first to %k_last step %c64](%a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    %l0, %h0 = template.apply<@ggml.weight.wmma16>(%wtype, %weight_noalias, %w_span, %w_base, %row_valid, %k, %k_size, %c0) : (index, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+    %l1, %h1 = template.apply<@ggml.weight.wmma16>(%wtype, %weight_noalias, %w_span, %w_base, %row_valid, %k, %k_size, %c1) : (index, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+    %l2, %h2 = template.apply<@ggml.weight.wmma16>(%wtype, %weight_noalias, %w_span, %w_base, %row_valid, %k, %k_size, %c2) : (index, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+    %l3, %h3 = template.apply<@ggml.weight.wmma16>(%wtype, %weight_noalias, %w_span, %w_base, %row_valid, %k, %k_size, %c3) : (index, buffer, index, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+    %w0 = func.call @ggml_hrx_mmd_w(%l0, %l1) : (vector<8xf16>, vector<8xf16>) -> (vector<16xf16>)
+    %w1 = func.call @ggml_hrx_mmd_w(%l2, %l3) : (vector<8xf16>, vector<8xf16>) -> (vector<16xf16>)
+    %w2 = func.call @ggml_hrx_mmd_w(%h0, %h1) : (vector<8xf16>, vector<8xf16>) -> (vector<16xf16>)
+    %w3 = func.call @ggml_hrx_mmd_w(%h2, %h3) : (vector<8xf16>, vector<8xf16>) -> (vector<16xf16>)
+    %n0 = func.call @ggml_hrx_mmd_cols(%input_noalias, %x_span, %xb0, %xv0, %k, %w0, %w1, %w2, %w3, %a0) : (buffer, index, index, i1, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+    %n1 = scf.if %blk1 -> (vector<8xf32>) {
+      %m1 = func.call @ggml_hrx_mmd_cols(%input_noalias, %x_span, %xb1, %xv1, %k, %w0, %w1, %w2, %w3, %a1) : (buffer, index, index, i1, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %m1 : vector<8xf32>
+    } else {
+      scf.yield %a1 : vector<8xf32>
+    }
+    %n2 = scf.if %blk2 -> (vector<8xf32>) {
+      %m2 = func.call @ggml_hrx_mmd_cols(%input_noalias, %x_span, %xb2, %xv2, %k, %w0, %w1, %w2, %w3, %a2) : (buffer, index, index, i1, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %m2 : vector<8xf32>
+    } else {
+      scf.yield %a2 : vector<8xf32>
+    }
+    %n3 = scf.if %blk3 -> (vector<8xf32>) {
+      %m3 = func.call @ggml_hrx_mmd_cols(%input_noalias, %x_span, %xb3, %xv3, %k, %w0, %w1, %w2, %w3, %a3) : (buffer, index, index, i1, index, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<16xf16>, vector<8xf32>) -> (vector<8xf32>)
+      scf.yield %m3 : vector<8xf32>
+    } else {
+      scf.yield %a3 : vector<8xf32>
+    }
+    scf.yield %n0, %n1, %n2, %n3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  }
+
+  // The result layout: element e of lane l is column block start + l / 16 + 2 e and row row0 + l % 16.
+  %d_base = index.mul %seg, %part : index
+  scf.if %sub_valid {
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %d_base, %d_s1, %col0, %n_cols, %row0, %n_rows, %r0) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    scf.if %blk1 {
+      func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %d_base, %d_s1, %colb1, %n_cols, %row0, %n_rows, %r1) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    }
+    scf.if %blk2 {
+      func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %d_base, %d_s1, %colb2, %n_cols, %row0, %n_rows, %r2) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    }
+    scf.if %blk3 {
+      func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %d_base, %d_s1, %colb3, %n_cols, %row0, %n_rows, %r3) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    }
+  }
+  kernel.return
+}
