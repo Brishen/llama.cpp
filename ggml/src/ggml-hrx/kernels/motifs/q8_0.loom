@@ -75,13 +75,14 @@ template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index
 
 // Values k + 8 part .. + 7 (block k / 32) and k + 32 + 8 part .. + 7 (the next block). Values past K are zeros.
 // The 8 f16 values of part (halves 4 part + 1 ..) of a Q8_0 block from its quant halves q and scale bits d_bits.
+// A code times the scale is exact in f32, so the f16 product is the f32 product rounded to f16, with a third of the
+// operations (no conversion to f32 and back for each value).
 func.def inline @ggml_q8_0_decode8(%q: vector<4xi16>, %d_bits: i16) -> (vector<8xf16>) {
   %bytes = vector.bitcast %q : vector<4xi16> to vector<8xi8>
-  %q_f32 = vector.sitofp %bytes : vector<8xi8> to vector<8xf32>
-  %d = template.apply<@ggml.f16.bits_f32>(%d_bits) : (i16) -> (f32)
-  %d_splat = vector.splat %d : vector<8xf32>
-  %values = vector.mulf %q_f32, %d_splat : vector<8xf32>
-  %values_f16 = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
+  %q_f16 = vector.sitofp %bytes : vector<8xi8> to vector<8xf16>
+  %d = scalar.bitcast %d_bits : i16 to f16
+  %d_splat = vector.splat %d : vector<8xf16>
+  %values_f16 = vector.mulf %q_f16, %d_splat : vector<8xf16>
   func.return %values_f16 : vector<8xf16>
 }
 

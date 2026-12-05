@@ -463,6 +463,12 @@ static bool ggml_hrx_mul_mat_q8x_runs(const ggml_tensor * node, const int64_t xs
 // 2048 -> 512 43 / 34, 256 -> 8192 52 / 42, f32 2048 -> 256 58 / 51.
 // ms for a batch without / with: 12 tokens 60.3 / 54.3, 16 tokens 70.0 / 57.1, 24 tokens 89.9 / 65.6, 32 tokens
 // 94.4 / 71.6, 48 tokens 106.3 / 85.9, 64 tokens 119.3 / 99.3, 96 tokens 129.5 / 123.3, 128 tokens 151.0 / 137.4.
+// Q8_0 weights have their own fragment code in the kernel (16 codes to f16, times the f16 scale): 2048 -> 12288
+// 278 -> 224 us, 4096 -> 2048 117 -> 97, 8192 -> 260 54 -> 49; a batch of 64 tokens 99.7 -> 93.2 ms with it and the
+// same change in motifs/q8_0.loom. Fragment code of that kind for f32, f16 and bf16 weights gave nothing (those
+// products are few and small).
+// The same kernel for 9 to 16 columns of the other products was slower than the 8-bit kernels (12 tokens
+// 56.5 -> 57.2 ms, 15 tokens 59.3 -> 62.1).
 // With more rows and 65 to 128 columns the tile kernels are faster (96 tokens 123.3 / 125.9 ms, 128 tokens
 // 137.4 / 145.5): a subgroup reads the input columns again for each 16 rows.
 #define GGML_HRX_DIRECT_SUBGROUPS 512
@@ -1063,9 +1069,18 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     const int64_t n_tokens  = ids->ne[1];
     const int64_t n_entries = n_slots * n_tokens;
     static constexpr int64_t grouped_min_tokens = 16;
+    // 8-bit input codes for the grouped kernels, and tiles of 8 entries with ggml_mul_mat_id_q8t alone for a batch
+    // with few entries for each expert (see GGML_HRX_ID_Q8_ONLY_MAX_AVG). That mode is used from 3 tokens, also below
+    // grouped_min_tokens: against ggml_mul_mat_id_q8r (chunks of tokens, the rows of an expert read for each chunk),
+    // ms for a batch of 3 / 4 / 8 / 12 / 15 tokens: Qwen4-35B-A3B 33.5 -> 31.7, 36.0 -> 34.4, 41.7 -> 39.4,
+    // 56.5 -> 49.3, 59.3 -> 52.9; gemma-4-26B-A4B 22.1 -> 21.4, 24.0 -> 23.1, 31.9 -> 28.8, 45.1 -> 37.1 (12 tokens).
+    // 2 tokens are the same with both (30.3 / 30.5 ms) and stay on ggml_mul_mat_id_vec1.
+    const bool    q8_ok     = ggml_hrx_src1_allows(node, GGML_PREC_Q8) && as->ne[0] <= 32768 &&
+                              n_tokens * b->ne[1] * (as->ne[0] / 32) <= 67108863;
+    const bool    all_q8    = q8_ok && n_tokens >= 3 && n_entries <= GGML_HRX_ID_Q8_ONLY_MAX_AVG * as->ne[2];
     // The list kernel counts with workgroup-memory atomics (any number of entries); the tiles are workgroups in y.
     const int64_t t_max_64 = (n_entries + 63) / 64 + as->ne[2] + 1;
-    if (n_tokens >= grouped_min_tokens && n_tokens <= 65535 && n_slots <= 65535 && as->ne[2] <= 1023 &&
+    if ((n_tokens >= grouped_min_tokens || all_q8) && n_tokens <= 65535 && n_slots <= 65535 && as->ne[2] <= 1023 &&
         t_max_64 <= ctx->device->arch->max_workgroups_yz &&
         ggml_hrx_src1_allows(node, GGML_PREC_F16) &&
         ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && ctx->device->arch->wave32) {
@@ -1075,10 +1090,6 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         const int64_t x16_n      = n_tokens * ne11 * x16_stride;
         const size_t  x16_bytes  = ((size_t) x16_n * sizeof(ggml_fp16_t) + 255) / 256 * 256;
         // Tiles of 64 entries when an expert has fewer than 192 on average (gemma-4-26B-A4B, 512 / 2048 tokens: 32 / 128), else 128.
-        const bool    q8_ok      = ggml_hrx_src1_allows(node, GGML_PREC_Q8) && as->ne[0] <= 32768 &&
-                                   n_tokens * b->ne[1] * (as->ne[0] / 32) <= 67108863;
-        // Tiles of 8 entries and ggml_mul_mat_id_q8t alone for a batch with few entries for each expert.
-        const bool    all_q8     = q8_ok && n_entries <= GGML_HRX_ID_Q8_ONLY_MAX_AVG * as->ne[2];
         const int64_t tile_w     = all_q8 ? 8 : n_entries < 192 * as->ne[2] ? 64 : 128;
         // A tile has at least one entry.
         const int64_t t_max      = std::min((n_entries + tile_w - 1) / tile_w + as->ne[2] + 1, n_entries);
@@ -1183,7 +1194,7 @@ bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     // 2 tokens are slower with it (gemma-4-26B-A4B, 2 sequences: 84 / 81 with 4 columns for each workgroup).
     const int64_t n_groups = as->ne[0] / 32;
     const int64_t n_rec    = n_tokens * b->ne[1] * n_groups;
-    if (n_tokens >= 3 && n_tokens < grouped_min_tokens && ggml_hrx_src1_allows(node, GGML_PREC_Q8) &&
+    if (n_tokens >= 3 && n_tokens < grouped_min_tokens && !all_q8 && ggml_hrx_src1_allows(node, GGML_PREC_Q8) &&
         as->ne[0] <= 32768 && n_entries <= ctx->device->arch->max_workgroups_yz && n_rec <= 67108863) {
         const int64_t slots   = n_tokens <= 4 ? 4 : 8;
         const size_t  bytes   = (size_t) n_rec * 40;
