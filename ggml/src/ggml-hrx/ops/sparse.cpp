@@ -199,7 +199,7 @@ bool ggml_hrx_op_top_k_mask(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     if (f16) {
         pattern = ggml_fp32_to_fp16(ninf);
     }
-    if (!GGML_HRX_CHECK(hrx_stream_fill_buffer(ctx->stream, ref.buffer, ref.offset, ggml_nbytes(node), &pattern,
+    if (!GGML_HRX_CHECK(hrx_stream_fill_buffer_linear(ctx->stream, ref.buffer, ref.offset, ggml_nbytes(node), &pattern,
                                                f16 ? sizeof(ggml_fp16_t) : sizeof(float)))) {
         return false;
     }

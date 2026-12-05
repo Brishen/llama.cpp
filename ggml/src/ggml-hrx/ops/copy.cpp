@@ -457,7 +457,7 @@ bool ggml_hrx_op_pad(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
         return false;
     }
     const uint32_t zero = 0;
-    if (!GGML_HRX_CHECK(hrx_stream_fill_buffer(ctx->stream, ref.buffer, ref.offset, ggml_nbytes(node), &zero,
+    if (!GGML_HRX_CHECK(hrx_stream_fill_buffer_linear(ctx->stream, ref.buffer, ref.offset, ggml_nbytes(node), &zero,
                                                ggml_type_size(node->type)))) {
         return false;
     }

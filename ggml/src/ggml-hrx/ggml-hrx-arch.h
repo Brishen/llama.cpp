@@ -22,7 +22,7 @@ struct ggml_hrx_mul_mat_vec_tune {
 struct ggml_hrx_tune {
     int nodes_per_submit;   // Nodes between stream flushes.
     int nodes_first_submit; // The interval starts here and doubles up to nodes_per_submit.
-    // get_tensor_async copies through mapped host memory instead of hrx_stream_copy_d2h.
+    // get_tensor_async copies through mapped host memory instead of hrx_stream_copy_d2h_linear.
     bool mapped_readback;
 
     // Index: the weight tensor type (src0).

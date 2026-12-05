@@ -54,7 +54,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_x_f16") @ggml_mul_mat_x_f16
     %input_view = buffer.view %input[%b0] : buffer -> view<[%x_span]xf32>
     %values = scf.if %in_k -> (vector<8xf32>) {
       %src0 = index.add %x_base, %k : index
-      %src = index.assume %src0 [range(%src0, 0, 2147483646)] : index
+      %src = index.assume %src0 [range(%src0, 0, 2147483639)] : index
       %src_last0 = index.add %src, %c7 : index
       %src_last = index.assume %src_last0 [range(%src_last0, 0, 2147483646)] : index
       %src_in = index.cmp ult, %src_last, %x_span : index
@@ -72,7 +72,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_x_f16") @ggml_mul_mat_x_f16
     %row = index.add %row0, %col : index
     %dst_row = index.mul %row, %x16_stride : index
     %dst0 = index.add %dst_row, %k : index
-    %dst = index.assume %dst0 [range(%dst0, 0, 2147483646)] : index
+    %dst = index.assume %dst0 [range(%dst0, 0, 2147483639)] : index
     %dst_last0 = index.add %dst, %c7 : index
     %dst_last = index.assume %dst_last0 [range(%dst_last0, 0, 2147483646)] : index
     %dst_in = index.cmp ult, %dst_last, %o_span : index
