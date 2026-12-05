@@ -296,7 +296,6 @@ static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * 
     }
 
     if (wmma || decode) {
-        // The kernel reads a scaled f16 copy of Q (attention/fa_q_f16.loom): rows of D halves.
         const int64_t d     = pad ? 128 : q->ne[0];
         const int64_t q16_n = d * q->ne[1] * q->ne[2] * q->ne[3];
         // Live-tile flags of the mask (attention/fa_mask_tiles.loom) after the Q copy: 16 rows x 16 keys per flag.
@@ -338,10 +337,15 @@ static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         const hrx_buffer_ref_t q16_ref = { scratch, 0, (size_t) q16_n * sizeof(ggml_fp16_t) };
         const hrx_buffer_ref_t f_ref   = { scratch, q16_size, (size_t) f_n * sizeof(int32_t) };
         const hrx_buffer_ref_t r_ref   = { scratch, q16_size + f_size, (size_t) std::max<int64_t>(rec_n, 1) * sizeof(float) };
+        // Many rows: a workgroup loads its rows of Q one time, so the kernel reads the f32 query and scales it. The
+        // other modes read the scaled f16 copy of Q (attention/fa_q_f16.loom): rows of D halves.
+        // 2048 tokens, tokens / s with the copy / without: gemma-4-E2B 12400 / 12715, gemma-4-12B 1168 / 1187,
+        // gemma-4-26B-A4B 2253 / 2313.
+        const bool q_f32 = !decode && !pad;
         ggml_hrx_kernel_desc qdesc;
         qdesc.file   = "attention/fa_q_f16.loom";
         qdesc.symbol = "ggml_fa_q_f16";
-        if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { q->ne[1], q->ne[2], q->ne[3] },
+        if (!q_f32 && !ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { q->ne[1], q->ne[2], q->ne[3] },
                 { q->ne[0], q->ne[1], q->ne[2], qs[1], qs[2], qs[3], ggml_hrx_fa_span(q), q16_n, ggml_hrx_fa_bits(kernel_scale), d },
                 { q_ref, q16_ref })) {
             return false;
@@ -412,20 +416,22 @@ static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * 
             { "ggml.fa.v_type", std::to_string(ggml_hrx_fa_kv_type(v->type)) },
             { "ggml.fa.has_flags", flags ? "1" : "0" },
             { "ggml.fa.decode", decode ? "1" : "0" },
+            { "ggml.fa.q_f32", q_f32 ? "1" : "0" },
         };
         const bool split = n_chunks > 1;
         if (!ggml_hrx_dispatch_refs(ctx, ggml_hrx_get_kernel(ctx->device, desc),
             { n_rows, decode ? k->ne[2] : k->ne[2] * (gqa / heads), q->ne[3] * n_chunks },
             {
-                d, k->ne[1], decode ? 1 : gqa, n_rows, decode ? k->ne[2] : q->ne[2], q16_n,
+                d, k->ne[1], decode ? 1 : gqa, n_rows, decode ? k->ne[2] : q->ne[2], q_f32 ? ggml_hrx_fa_span(q) : q16_n,
                 ks[1], ks[2], ks[3], k_span,
                 vs[1], vs[2], vs[3], v_span,
                 ms[1], mask != nullptr ? ggml_hrx_fa_span(mask) : 1,
                 kos[1], kos[2], kos[3], split ? rec_n : o_span,
                 ggml_hrx_fa_bits(softcap != 0.0f ? softcap : 1.0f), flags ? n_kt : 1, flags ? f_n : 1,
                 n_chunks, ckt, decode ? q->ne[1] : 1, decode ? gqa : 1,
+                qs[1], qs[2], qs[3], ggml_hrx_fa_bits(kernel_scale),
             },
-            { q16_ref, k_ref, v_ref, m_ref, flags ? f_ref : q16_ref, split ? r_ref : pad ? op_ref : o_ref })) {
+            { q_f32 ? q_ref : q16_ref, k_ref, v_ref, m_ref, flags ? f_ref : q16_ref, split ? r_ref : pad ? op_ref : o_ref })) {
             return false;
         }
         if (pad) {

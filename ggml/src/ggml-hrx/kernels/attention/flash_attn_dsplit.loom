@@ -44,6 +44,11 @@ config.decl @ggml.fa.has_flags : %value: index where [range(%value, 0, 1)]
 // (attention/flash_attn_combine.loom).
 config.decl @ggml.fa.decode : %value: index where [range(%value, 0, 1)]
 
+// 1: q is the f32 query with strides q1, q2 and q3, and the kernel scales it. 0: q is the scaled f16 copy of
+// attention/fa_q_f16.loom. A workgroup of the many-row mode loads its rows of Q one time, so the copy is only a
+// pass more there.
+config.decl @ggml.fa.q_f32 : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
 
 // motifs/kv.loom
@@ -52,7 +57,7 @@ func.decl @ggml_hrx_kv_load8(%kv_type: index, %use: i1, %buf: buffer, %span: ind
 func.decl @ggml_hrx_kv_load8_raw(%kv_type: index, %buf: buffer, %row: index, %d: index) -> (vector<8xf32>)
 
 // Q^T for head dims dim .. dim + 15 of the lane's row (zeros if the row is past n_q).
-func.def inline @ggml_hrx_fad_q16(%q: buffer, %q_span: index, %q_row: index, %row_ok: i1, %dim: index) -> (vector<16xf16>) {
+func.def inline @ggml_hrx_fad_q16(%q: buffer, %q_span: index, %q_row: index, %row_ok: i1, %dim: index, %f32: i1, %scale: f32) -> (vector<16xf16>) {
   %c15 = index.constant 15 : index
   %b0 = index.constant 0 : offset
   %zero = vector.splatf 0.0 : vector<16xf16>
@@ -62,8 +67,18 @@ func.def inline @ggml_hrx_fad_q16(%q: buffer, %q_span: index, %q_row: index, %ro
   %q_in = index.cmp ult, %qe, %q_span : index
   %q_ok = scf.select %row_ok, %q_in, %row_ok : i1
   %qh = scf.if %q_ok -> (vector<16xf16>) {
-    %q_view = buffer.view %q[%b0] : buffer -> view<[%q_span]xf16>
-    %ql = vector.load %q_view[%qi] : view<[%q_span]xf16> -> vector<16xf16>
+    %ql = scf.if %f32 -> (vector<16xf16>) {
+      %f_view = buffer.view %q[%b0] : buffer -> view<[%q_span]xf32>
+      %fl = vector.load %f_view[%qi] : view<[%q_span]xf32> -> vector<16xf32>
+      %s16 = vector.splat %scale : vector<16xf32>
+      %fs = vector.mulf %fl, %s16 : vector<16xf32>
+      %fh = vector.fptrunc %fs : vector<16xf32> to vector<16xf16>
+      scf.yield %fh : vector<16xf16>
+    } else {
+      %q_view = buffer.view %q[%b0] : buffer -> view<[%q_span]xf16>
+      %hl = vector.load %q_view[%qi] : view<[%q_span]xf16> -> vector<16xf16>
+      scf.yield %hl : vector<16xf16>
+    }
     scf.yield %ql : vector<16xf16>
   } else {
     scf.yield %zero : vector<16xf16>
@@ -265,7 +280,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %waves = index.mul %w0, %parts : index
   %lanes = index.mul %waves, %c32 : index
   kernel.launch.config workgroups(%row_groups, %n_groups, %ne3) workgroup_size(%lanes, %one, %one) : index
-} launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %n_q_in: index, %n_head_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %softcap_bits: index, %f_kt_in: index, %f_span_in: index, %n_chunks_in: index, %ckt_in: index, %dec_nq_in: index, %dec_g_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %flags: buffer, %dst: buffer) {
+} launch(%d_size_in: index, %n_kv_in: index, %gqa_in: index, %n_q_in: index, %n_head_in: index, %q_span_in: index, %k1_in: index, %k2_in: index, %k3_in: index, %k_span_in: index, %v1_in: index, %v2_in: index, %v3_in: index, %v_span_in: index, %m1_in: index, %m_span_in: index, %o1_in: index, %o2_in: index, %o3_in: index, %o_span_in: index, %softcap_bits: index, %f_kt_in: index, %f_span_in: index, %n_chunks_in: index, %ckt_in: index, %dec_nq_in: index, %dec_g_in: index, %q1_in: index, %q2_in: index, %q3_in: index, %scale_bits: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %flags: buffer, %dst: buffer) {
   %f_kt = index.assume %f_kt_in [range(%f_kt_in, 1, 2147483647)] : index
   %f_span = index.assume %f_span_in [range(%f_span_in, 1, 2147483647)] : index
   %has_flags_i = config.get @ggml.fa.has_flags : index
@@ -429,15 +444,29 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_dsplit") @ggml_flash_att
   %qr1 = index.add %qr0, %h : index
   %qr2 = index.mul %qr1, %n_q : index
   %qr3 = index.add %qr2, %row : index
-  %q_row = index.mul %qr3, %d_size : index
-  %q0 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim0) : (buffer, index, index, i1, index) -> (vector<16xf16>)
-  %q1 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim1) : (buffer, index, index, i1, index) -> (vector<16xf16>)
-  %q2 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim2) : (buffer, index, index, i1, index) -> (vector<16xf16>)
-  %q3 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim3) : (buffer, index, index, i1, index) -> (vector<16xf16>)
-  %q4 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim4) : (buffer, index, index, i1, index) -> (vector<16xf16>)
-  %q5 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim5) : (buffer, index, index, i1, index) -> (vector<16xf16>)
-  %q6 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim6) : (buffer, index, index, i1, index) -> (vector<16xf16>)
-  %q7 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim7) : (buffer, index, index, i1, index) -> (vector<16xf16>)
+  %q_row16 = index.mul %qr3, %d_size : index
+  %q_f32_i = config.get @ggml.fa.q_f32 : index
+  %q_c0 = index.constant 0 : index
+  %q_f32 = index.cmp ne, %q_f32_i, %q_c0 : index
+  %qs1 = index.assume %q1_in [range(%q1_in, 0, 2147483647)] : index
+  %qs2 = index.assume %q2_in [range(%q2_in, 0, 2147483647)] : index
+  %qs3 = index.assume %q3_in [range(%q3_in, 0, 2147483647)] : index
+  %qf1 = index.mul %row, %qs1 : index
+  %qf2 = index.mul %h, %qs2 : index
+  %qf3 = index.mul %i3, %qs3 : index
+  %qf12 = index.add %qf1, %qf2 : index
+  %q_row32 = index.add %qf12, %qf3 : index
+  %q_row = scf.select %q_f32, %q_row32, %q_row16 : index
+  %q_sb = index.cast %scale_bits : index to i32
+  %q_scale = scalar.bitcast %q_sb : i32 to f32
+  %q0 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim0, %q_f32, %q_scale) : (buffer, index, index, i1, index, i1, f32) -> (vector<16xf16>)
+  %q1 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim1, %q_f32, %q_scale) : (buffer, index, index, i1, index, i1, f32) -> (vector<16xf16>)
+  %q2 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim2, %q_f32, %q_scale) : (buffer, index, index, i1, index, i1, f32) -> (vector<16xf16>)
+  %q3 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim3, %q_f32, %q_scale) : (buffer, index, index, i1, index, i1, f32) -> (vector<16xf16>)
+  %q4 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim4, %q_f32, %q_scale) : (buffer, index, index, i1, index, i1, f32) -> (vector<16xf16>)
+  %q5 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim5, %q_f32, %q_scale) : (buffer, index, index, i1, index, i1, f32) -> (vector<16xf16>)
+  %q6 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim6, %q_f32, %q_scale) : (buffer, index, index, i1, index, i1, f32) -> (vector<16xf16>)
+  %q7 = func.call @ggml_hrx_fad_q16(%q_noalias, %q_span, %q_row, %row_ok, %dim7, %q_f32, %q_scale) : (buffer, index, index, i1, index, i1, f32) -> (vector<16xf16>)
 
   %ko2 = index.mul %h_kv, %k2 : index
   %ko3 = index.mul %i3, %k3 : index
