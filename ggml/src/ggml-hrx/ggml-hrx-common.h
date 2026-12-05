@@ -103,6 +103,8 @@ struct ggml_backend_hrx_context {
     int64_t             x16_stride = 0;
     bool                x16_bf16   = false;
     bool                x16_q8     = false;
+    // The copy starts at this byte of scratch (the result copy of the GEGLU tile kernel is after its input copy).
+    size_t              x16_offset = 0;
 };
 
 // Logs a failed status and returns false. It frees the status.

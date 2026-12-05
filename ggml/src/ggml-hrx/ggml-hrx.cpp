@@ -935,7 +935,8 @@ static enum ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, g
             }
             i = moe_last;
         } else if (node->op == GGML_OP_MUL_MAT && ggml_hrx_fused_mul_mat_geglu(ctx->device, cgraph, i)) {
-            if (!ggml_hrx_op_mul_mat_geglu(ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+            if (!ggml_hrx_op_mul_mat_geglu(ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+                                           ggml_hrx_x16_wanted(ctx->device, cgraph, i + 3, cgraph->nodes[i + 2]))) {
                 GGML_LOG_ERROR("%s: failed to run node %d (%s, %s)\n", __func__, i, ggml_op_desc(node), node->name);
                 return GGML_STATUS_FAILED;
             }
