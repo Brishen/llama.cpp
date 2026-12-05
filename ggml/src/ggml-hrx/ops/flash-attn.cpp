@@ -404,7 +404,6 @@ static bool ggml_hrx_fa_run(ggml_backend_hrx_context * ctx, const ggml_tensor * 
         ggml_hrx_kernel_desc desc;
         desc.file   = "attention/flash_attn_dsplit.loom";
         desc.symbol = "ggml_flash_attn_dsplit";
-        desc.libs   = { "motifs/kv.loom" };
         desc.config = {
             { "ggml.fa.parts", std::to_string(parts) },
             { "ggml.fa.dsteps", std::to_string(pad ? (q->ne[0] + 15) / 16 : 8) },
