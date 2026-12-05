@@ -17,6 +17,9 @@ config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 2, 9)
 // 1: the input is the f16 copy of matmul/x_f16.loom (lib/mm_wmma.loom @ggml.mm.input8).
 config.decl @ggml.mul_mat.x_f16 : %value: index where [range(%value, 0, 1)]
 
+// Tiles with at most this many entries are left to ggml_mul_mat_id_q8t (matmul/mul_mat_vec_q8x.loom). 0: none.
+config.decl @ggml.mul_mat.id_small : %value: index where [range(%value, 0, 8)]
+
 target.decl @ggml_wave32
 
 func.decl @ggml_hrx_mm_wmma_stage_weights64(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %w_stage: buffer)
@@ -117,7 +120,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_list") @ggml_mul_mat_id_
   %wg = index.constant 256 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%wg, %one, %one) : index
 } launch(%n_as_in: index, %n_slots_in: index, %n_tokens_in: index, %ids_s0_in: index, %ids_s1_in: index, %ids_span_in: index, %t_max_in: index, %list_span_in: index, %tile_w_in: index, %ids: buffer, %list: buffer) {
-  %tile_w = index.assume %tile_w_in [range(%tile_w_in, 16, 128)] : index
+  %tile_w = index.assume %tile_w_in [range(%tile_w_in, 8, 128)] : index
   %n_as = index.assume %n_as_in [range(%n_as_in, 1, 1023)] : index
   %n_slots = index.assume %n_slots_in [range(%n_slots_in, 1, 65535)] : index
   %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 65535)] : index
@@ -279,7 +282,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma") @ggml_mul_mat_id_
 
   // The tile of this workgroup: bucket (expert), first position and count. A tile past n_tiles has no entries.
   %n_tiles = func.call @ggml_hrx_mmid_load_i32(%list, %list_span, %c0) : (buffer, index, index) -> (index)
-  %active = index.cmp ult, %tile, %n_tiles : index
+  %active0 = index.cmp ult, %tile, %n_tiles : index
   %ti0 = index.mul %tile, %c3 : index
   %ti = index.add %ti0, %c1 : index
   %ti1 = index.add %ti, %c1 : index
@@ -287,6 +290,9 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma") @ggml_mul_mat_id_
   %bucket = func.call @ggml_hrx_mmid_load_i32(%list, %list_span, %ti) : (buffer, index, index) -> (index)
   %start = func.call @ggml_hrx_mmid_load_i32(%list, %list_span, %ti1) : (buffer, index, index) -> (index)
   %count0 = func.call @ggml_hrx_mmid_load_i32(%list, %list_span, %ti2) : (buffer, index, index) -> (index)
+  %id_small = config.get @ggml.mul_mat.id_small : index
+  %not_small = index.cmp ugt, %count0, %id_small : index
+  %active = scf.select %active0, %not_small, %active0 : i1
   %count = scf.select %active, %count0, %c0 : index
   %is_expert = index.cmp ult, %bucket, %n_as : index
   %compute = scf.select %active, %is_expert, %false : i1
@@ -517,7 +523,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma64") @ggml_mul_mat_i
   %x_stage = buffer.alloca<workgroup> align(16) %x_stage_bytes : buffer
 
   %n_tiles = func.call @ggml_hrx_mmid_load_i32(%list, %list_span, %c0) : (buffer, index, index) -> (index)
-  %active = index.cmp ult, %tile, %n_tiles : index
+  %active0 = index.cmp ult, %tile, %n_tiles : index
   %ti0 = index.mul %tile, %c3 : index
   %ti = index.add %ti0, %c1 : index
   %ti1 = index.add %ti, %c1 : index
@@ -525,6 +531,9 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma64") @ggml_mul_mat_i
   %bucket = func.call @ggml_hrx_mmid_load_i32(%list, %list_span, %ti) : (buffer, index, index) -> (index)
   %start = func.call @ggml_hrx_mmid_load_i32(%list, %list_span, %ti1) : (buffer, index, index) -> (index)
   %count0 = func.call @ggml_hrx_mmid_load_i32(%list, %list_span, %ti2) : (buffer, index, index) -> (index)
+  %id_small = config.get @ggml.mul_mat.id_small : index
+  %not_small = index.cmp ugt, %count0, %id_small : index
+  %active = scf.select %active0, %not_small, %active0 : i1
   %count = scf.select %active, %count0, %c0 : index
   %is_expert = index.cmp ult, %bucket, %n_as : index
   %compute = scf.select %active, %is_expert, %false : i1

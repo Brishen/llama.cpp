@@ -1,0 +1,234 @@
+// LIGHTNING_INDEXER (see sparse/indexer.loom) for n_embd = 128 and 4 heads with the gfx11 wave32 matrix op: the
+// scores are the product of the 4 n_tokens query rows and the keys, both rounded to f16, summed in f32.
+// A subgroup takes 4 tokens and chunk blocks of 16 keys. The 16 rows of the lhs are the 4 heads of the 4 tokens in
+// the order that puts 2 tokens into each lane of the result: lhs row m is head (m / 2) % 4 of token
+// 2 (m / 8) + m % 2. Lane l of the result (element e is lhs row l / 16 + 2 e, key l % 16) then has the 4 heads of
+// token l / 16 in elements 0 .. 3 and the 4 heads of token 2 + l / 16 in elements 4 .. 7.
+// The 8 lhs fragments of the queries stay in registers; a key block is 8 loads of 16 values for each lane.
+// Workgroup (x, y, z) is (group of 8 subgroups of key blocks, group of 4 tokens, stream). Strides and spans are in
+// elements; the weights of a token are 4 values in a row.
+
+target.decl @ggml_wave32
+
+// 16 values at index as f16, or zeros if they are not in the buffer or use is false.
+func.def inline @ggml_hrx_ixw_load16(%use: i1, %buf: buffer, %span: index, %index: index) -> (vector<16xf16>) {
+  %c15 = index.constant 15 : index
+  %b0 = index.constant 0 : offset
+  %zero = vector.splatf 0.0 : vector<16xf16>
+  %i = index.assume %index [range(%index, 0, 2147483600)] : index
+  %last = index.add %i, %c15 : index
+  %in = index.cmp ult, %last, %span : index
+  %ok = scalar.andi %use, %in : i1
+  %v = scf.if %ok -> (vector<16xf16>) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = vector.load %view[%i] : view<[%span]xf32> -> vector<16xf32>
+    %h = vector.fptrunc %x : vector<16xf32> to vector<16xf16>
+    scf.yield %h : vector<16xf16>
+  } else {
+    scf.yield %zero : vector<16xf16>
+  }
+  func.return %v : vector<16xf16>
+}
+
+// 4 values at index, or zeros if they are not in the buffer or use is false.
+func.def inline @ggml_hrx_ixw_load4(%use: i1, %buf: buffer, %span: index, %index: index) -> (vector<4xf32>) {
+  %c3 = index.constant 3 : index
+  %b0 = index.constant 0 : offset
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %i = index.assume %index [range(%index, 0, 2147483640)] : index
+  %last = index.add %i, %c3 : index
+  %in = index.cmp ult, %last, %span : index
+  %ok = scalar.andi %use, %in : i1
+  %v = scf.if %ok -> (vector<4xf32>) {
+    %view = buffer.view %buf[%b0] : buffer -> view<[%span]xf32>
+    %x = vector.load %view[%i] : view<[%span]xf32> -> vector<4xf32>
+    scf.yield %x : vector<4xf32>
+  } else {
+    scf.yield %zero4 : vector<4xf32>
+  }
+  func.return %v : vector<4xf32>
+}
+
+// The lhs fragment of the lane's query row for dims dim .. dim + 15.
+func.def inline @ggml_hrx_ixw_q(%use: i1, %q: buffer, %q_span: index, %q_row: index, %dim: index) -> (vector<16xf16>) {
+  %c16 = index.constant 16 : index
+  %qi = index.add %q_row, %dim : index
+  %qh = func.call @ggml_hrx_ixw_load16(%use, %q, %q_span, %qi) : (i1, buffer, index, index) -> (vector<16xf16>)
+  %qf = vector.fragment<lhs> %qh shape [%c16, %c16] : vector<16xf16>
+  func.return %qf : vector<16xf16>
+}
+
+// acc + Q[rows][dim .. dim + 15] K^T[dim .. dim + 15][keys].
+func.def inline @ggml_hrx_ixw_step(%qf: vector<16xf16>, %use: i1, %k: buffer, %k_span: index, %k_row: index, %dim: index, %acc: vector<8xf32>) -> (vector<8xf32>) {
+  %c16 = index.constant 16 : index
+  %ki = index.add %k_row, %dim : index
+  %kh = func.call @ggml_hrx_ixw_load16(%use, %k, %k_span, %ki) : (i1, buffer, index, index) -> (vector<16xf16>)
+  %kf = vector.fragment<rhs> %kh shape [%c16, %c16] : vector<16xf16>
+  %r = vector.mma %qf, %kf, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  func.return %r : vector<8xf32>
+}
+
+// sum(max(dot, 0) * w) of one token + mask, stored if the token and the key exist.
+func.def inline @ggml_hrx_ixw_store(%use: i1, %relu4: vector<4xf32>, %w4: vector<4xf32>, %mask: buffer, %m_span: index, %m_index: index, %dst: buffer, %d_span: index, %d_index: index) {
+  %b0 = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  scf.if %use {
+    %p = vector.mulf %relu4, %w4 : vector<4xf32>
+    %score = vector.reduce<addf> %p, %zero : vector<4xf32>, f32
+    %mi = index.assume %m_index [range(%m_index, 0, 2147483646)] : index
+    %m_ok = index.cmp ult, %mi, %m_span : index
+    %mv = scf.if %m_ok -> (f32) {
+      %m_view = buffer.view %mask[%b0] : buffer -> view<[%m_span]xf16>
+      %mh = view.load %m_view[%mi] : view<[%m_span]xf16> -> f16
+      %mf = scalar.extf %mh : f16 to f32
+      scf.yield %mf : f32
+    } else {
+      scf.yield %zero : f32
+    }
+    %res = scalar.addf %score, %mv : f32
+    %di = index.assume %d_index [range(%d_index, 0, 2147483646)] : index
+    %d_ok = index.cmp ult, %di, %d_span : index
+    scf.if %d_ok {
+      %d_view = buffer.view %dst[%b0] : buffer -> view<[%d_span]xf32>
+      view.store %res, %d_view[%di] : f32, view<[%d_span]xf32>
+    }
+  }
+  func.return
+}
+
+kernel.def target(@ggml_wave32) export("ggml_lightning_indexer_wmma") @ggml_lightning_indexer_wmma(%n_groups: index, %n_tok_groups: index, %n_stream: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  kernel.launch.config workgroups(%n_groups, %n_tok_groups, %n_stream) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_tokens_in: index, %n_kv_in: index,
+         %q1_in: index, %q2_in: index, %q3_in: index, %q_span_in: index,
+         %k2_in: index, %k3_in: index, %k_span_in: index,
+         %w1_in: index, %w3_in: index, %w_span_in: index,
+         %m1_in: index, %m3_in: index, %m_ne3_in: index, %m_span_in: index, %d_span_in: index, %chunk_in: index,
+         %q: buffer, %k: buffer, %w: buffer, %mask: buffer, %dst: buffer) {
+  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 2147483646)] : index
+  %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483646)] : index
+  %q1 = index.assume %q1_in [range(%q1_in, 0, 2147483646)] : index
+  %q2 = index.assume %q2_in [range(%q2_in, 0, 2147483646)] : index
+  %q3 = index.assume %q3_in [range(%q3_in, 0, 2147483646)] : index
+  %q_span = index.assume %q_span_in [range(%q_span_in, 16, 2147483644)] : index
+  %k2 = index.assume %k2_in [range(%k2_in, 0, 2147483646)] : index
+  %k3 = index.assume %k3_in [range(%k3_in, 0, 2147483646)] : index
+  %k_span = index.assume %k_span_in [range(%k_span_in, 16, 2147483644)] : index
+  %w1 = index.assume %w1_in [range(%w1_in, 0, 2147483646)] : index
+  %w3 = index.assume %w3_in [range(%w3_in, 0, 2147483646)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 4, 2147483646)] : index
+  %m1 = index.assume %m1_in [range(%m1_in, 0, 2147483646)] : index
+  %m3 = index.assume %m3_in [range(%m3_in, 0, 2147483646)] : index
+  %m_ne3 = index.assume %m_ne3_in [range(%m_ne3_in, 1, 2147483646)] : index
+  %m_span = index.assume %m_span_in [range(%m_span_in, 1, 2147483646)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483646)] : index
+  %chunk = index.assume %chunk_in [range(%chunk_in, 1, 65536)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %c64 = index.constant 64 : index
+  %c80 = index.constant 80 : index
+  %c96 = index.constant 96 : index
+  %c112 = index.constant 112 : index
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %sg = index.div %t, %c32 : index
+  %lane = index.rem %t, %c32 : index
+  %col = index.rem %lane, %c16 : index
+  %half = index.div %lane, %c16 : index
+  %gx = kernel.workgroup.id<x> : index
+  %tg = kernel.workgroup.id<y> : index
+  %s = kernel.workgroup.id<z> : index
+  %tok0 = index.mul %tg, %c4 : index
+
+  // The lhs row of the lane: head (col / 2) % 4 of token 2 (col / 8) + col % 2.
+  %lp = index.rem %col, %c2 : index
+  %le = index.div %col, %c2 : index
+  %lh = index.rem %le, %c4 : index
+  %lt2 = index.div %col, %c8 : index
+  %lt1 = index.mul %lt2, %c2 : index
+  %lt0 = index.add %lt1, %lp : index
+  %l_tok = index.add %tok0, %lt0 : index
+  %l_ok = index.cmp ult, %l_tok, %n_tokens : index
+  %qo1 = index.mul %lh, %q1 : index
+  %qo2 = index.mul %l_tok, %q2 : index
+  %qo3 = index.mul %s, %q3 : index
+  %qo12 = index.add %qo1, %qo2 : index
+  %q_row = index.add %qo12, %qo3 : index
+  %qf0 = func.call @ggml_hrx_ixw_q(%l_ok, %q, %q_span, %q_row, %c0) : (i1, buffer, index, index, index) -> (vector<16xf16>)
+  %qf1 = func.call @ggml_hrx_ixw_q(%l_ok, %q, %q_span, %q_row, %c16) : (i1, buffer, index, index, index) -> (vector<16xf16>)
+  %qf2 = func.call @ggml_hrx_ixw_q(%l_ok, %q, %q_span, %q_row, %c32) : (i1, buffer, index, index, index) -> (vector<16xf16>)
+  %qf3 = func.call @ggml_hrx_ixw_q(%l_ok, %q, %q_span, %q_row, %c48) : (i1, buffer, index, index, index) -> (vector<16xf16>)
+  %qf4 = func.call @ggml_hrx_ixw_q(%l_ok, %q, %q_span, %q_row, %c64) : (i1, buffer, index, index, index) -> (vector<16xf16>)
+  %qf5 = func.call @ggml_hrx_ixw_q(%l_ok, %q, %q_span, %q_row, %c80) : (i1, buffer, index, index, index) -> (vector<16xf16>)
+  %qf6 = func.call @ggml_hrx_ixw_q(%l_ok, %q, %q_span, %q_row, %c96) : (i1, buffer, index, index, index) -> (vector<16xf16>)
+  %qf7 = func.call @ggml_hrx_ixw_q(%l_ok, %q, %q_span, %q_row, %c112) : (i1, buffer, index, index, index) -> (vector<16xf16>)
+
+  // The 2 tokens of the lane's results, their weights, mask rows and dst rows.
+  %ta = index.add %tok0, %half : index
+  %tb = index.add %ta, %c2 : index
+  %a_ok = index.cmp ult, %ta, %n_tokens : index
+  %b_ok = index.cmp ult, %tb, %n_tokens : index
+  %wo3 = index.mul %s, %w3 : index
+  %wa1 = index.mul %ta, %w1 : index
+  %wb1 = index.mul %tb, %w1 : index
+  %wa = index.add %wa1, %wo3 : index
+  %wb = index.add %wb1, %wo3 : index
+  %w4a = func.call @ggml_hrx_ixw_load4(%a_ok, %w, %w_span, %wa) : (i1, buffer, index, index) -> (vector<4xf32>)
+  %w4b = func.call @ggml_hrx_ixw_load4(%b_ok, %w, %w_span, %wb) : (i1, buffer, index, index) -> (vector<4xf32>)
+  %sm = index.rem %s, %m_ne3 : index
+  %mo3 = index.mul %sm, %m3 : index
+  %ma1 = index.mul %ta, %m1 : index
+  %mb1 = index.mul %tb, %m1 : index
+  %m_row_a = index.add %ma1, %mo3 : index
+  %m_row_b = index.add %mb1, %mo3 : index
+  %do0 = index.mul %s, %n_tokens : index
+  %da1 = index.add %do0, %ta : index
+  %db1 = index.add %do0, %tb : index
+  %d_row_a = index.mul %da1, %n_kv : index
+  %d_row_b = index.mul %db1, %n_kv : index
+
+  %sub0 = index.mul %gx, %c8 : index
+  %sub = index.add %sub0, %sg : index
+  %block0 = index.mul %sub, %chunk : index
+  %ko3 = index.mul %s, %k3 : index
+  scf.for %j = [%c0 to %chunk step %c1] {
+    %block = index.add %block0, %j : index
+    %key0 = index.mul %block, %c16 : index
+    %block_in = index.cmp ult, %key0, %n_kv : index
+    scf.if %block_in {
+      %ik = index.add %key0, %col : index
+      %k_ok = index.cmp ult, %ik, %n_kv : index
+      %ko2 = index.mul %ik, %k2 : index
+      %k_row = index.add %ko2, %ko3 : index
+      %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+      %a0 = func.call @ggml_hrx_ixw_step(%qf0, %k_ok, %k, %k_span, %k_row, %c0, %init) : (vector<16xf16>, i1, buffer, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+      %a1 = func.call @ggml_hrx_ixw_step(%qf1, %k_ok, %k, %k_span, %k_row, %c16, %a0) : (vector<16xf16>, i1, buffer, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+      %a2 = func.call @ggml_hrx_ixw_step(%qf2, %k_ok, %k, %k_span, %k_row, %c32, %a1) : (vector<16xf16>, i1, buffer, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+      %a3 = func.call @ggml_hrx_ixw_step(%qf3, %k_ok, %k, %k_span, %k_row, %c48, %a2) : (vector<16xf16>, i1, buffer, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+      %a4 = func.call @ggml_hrx_ixw_step(%qf4, %k_ok, %k, %k_span, %k_row, %c64, %a3) : (vector<16xf16>, i1, buffer, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+      %a5 = func.call @ggml_hrx_ixw_step(%qf5, %k_ok, %k, %k_span, %k_row, %c80, %a4) : (vector<16xf16>, i1, buffer, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+      %a6 = func.call @ggml_hrx_ixw_step(%qf6, %k_ok, %k, %k_span, %k_row, %c96, %a5) : (vector<16xf16>, i1, buffer, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+      %a7 = func.call @ggml_hrx_ixw_step(%qf7, %k_ok, %k, %k_span, %k_row, %c112, %a6) : (vector<16xf16>, i1, buffer, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+      %relu = vector.maxnumf %a7, %zero8 : vector<8xf32>
+      %ra = vector.slice %relu[0] : vector<8xf32> -> vector<4xf32>
+      %rb = vector.slice %relu[4] : vector<8xf32> -> vector<4xf32>
+      %use_a = scalar.andi %a_ok, %k_ok : i1
+      %use_b = scalar.andi %b_ok, %k_ok : i1
+      %mi_a = index.add %m_row_a, %ik : index
+      %mi_b = index.add %m_row_b, %ik : index
+      %di_a = index.add %d_row_a, %ik : index
+      %di_b = index.add %d_row_b, %ik : index
+      func.call @ggml_hrx_ixw_store(%use_a, %ra, %w4a, %mask, %m_span, %mi_a, %dst, %d_span, %di_a) : (i1, vector<4xf32>, vector<4xf32>, buffer, index, index, buffer, index, index) -> ()
+      func.call @ggml_hrx_ixw_store(%use_b, %rb, %w4b, %mask, %m_span, %mi_b, %dst, %d_span, %di_b) : (i1, vector<4xf32>, vector<4xf32>, buffer, index, index, buffer, index, index) -> ()
+    }
+  }
+  kernel.return
+}

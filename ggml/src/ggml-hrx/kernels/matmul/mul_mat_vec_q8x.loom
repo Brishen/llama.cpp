@@ -1770,3 +1770,453 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_q8r") @ggml_mul_mat_id_q
   }
   kernel.return
 }
+
+// MUL_MAT_ID for the small tiles of matmul/mul_mat_id_wmma.loom: a tile of at most 8 entries (token, slot) of one
+// expert is computed from the 8-bit codes of ggml_mul_mat_x_q8 (columns ne11, batches n_tokens), as
+// ggml_mul_mat_id_q8r, without the staged f16 weight tile of the matrix-op kernel. The list is the one of
+// ggml_mul_mat_id_list: workgroup y is the tile, and a tile with more than 8 entries (or past the number of tiles)
+// does nothing here (ggml_mul_mat_id_wmma with ggml.mul_mat.id_small 8 takes it).
+// A workgroup takes 8 rows in 2 blocks of 4 rows: the codes of the 8 columns are loaded once for the 8 rows, and
+// the subgroup sums of a block go to workgroup memory (block * lanes of the workgroup + lane group).
+// ggml.mul_mat.q8t_waves is the number of subgroups of a workgroup: K / 32 lane groups, rounded up to 32.
+// An entry with an id outside 0 .. n_as - 1 (bucket n_as) gives zeros.
+config.decl @ggml.mul_mat.q8t_waves : %value: index where [range(%value, 1, 32)]
+
+func.def inline @ggml_hrx_q8t_load_i32(%list: buffer, %list_span: index, %i: index) -> (index) {
+  %b0 = index.constant 0 : offset
+  %zero_i = scalar.constant 0 : i32
+  %ii = index.assume %i [range(%i, 0, 2147483646)] : index
+  %ok = index.cmp ult, %ii, %list_span : index
+  %v = scf.if %ok -> (i32) {
+    %view = buffer.view %list[%b0] : buffer -> view<[%list_span]xi32>
+    %x = view.load %view[%ii] : view<[%list_span]xi32> -> i32
+    scf.yield %x : i32
+  } else {
+    scf.yield %zero_i : i32
+  }
+  %neg = scalar.cmpi slt, %v, %zero_i : i32
+  %pos = scf.select %neg, %zero_i, %v : i32
+  %r = index.cast %pos : i32 to index
+  func.return %r : index
+}
+
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_q8t") @ggml_mul_mat_id_q8t(%n_rows: index, %k_size: index, %t_max: index) {
+  %one = index.constant 1 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %rows_wg_l = index.constant 8 : index
+  %rows_less_l = index.constant 7 : index
+  %rows_round = index.add %n_rows, %rows_less_l : index
+  %n_wg = index.div %rows_round, %rows_wg_l : index
+  %groups = index.div %k_size, %c32 : index
+  %groups_round = index.add %groups, %c31 : index
+  %waves = index.div %groups_round, %c32 : index
+  %wg_size = index.mul %waves, %c32 : index
+  kernel.launch.config workgroups(%n_wg, %t_max, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%k_size_in: index, %n_rows_in: index, %n_as_in: index, %ne11_in: index, %n_slots_in: index, %w_s1_in: index, %w_s2_in: index, %w_span_in: index, %n_rec_in: index, %d_s1_in: index, %d_s2_in: index, %d_span_in: index, %scale_mode_in: index, %scale_span_in: index, %t_max_in: index, %list_span_in: index, %weight: buffer, %codes: buffer, %list: buffer, %scale: buffer, %dst: buffer) {
+  %k_size = index.assume %k_size_in [range(%k_size_in, 32, 32768)] : index
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %n_as = index.assume %n_as_in [range(%n_as_in, 1, 65535)] : index
+  %ne11 = index.assume %ne11_in [range(%ne11_in, 1, 65535)] : index
+  %n_slots = index.assume %n_slots_in [range(%n_slots_in, 1, 65535)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_s2 = index.assume %w_s2_in [range(%w_s2_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %n_rec = index.assume %n_rec_in [range(%n_rec_in, 1, 67108863)] : index
+  %d_s1 = index.assume %d_s1_in [range(%d_s1_in, 0, 2147483647)] : index
+  %d_s2 = index.assume %d_s2_in [range(%d_s2_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  // 0: no scale, 1: one scale, 2: one scale for each expert.
+  %scale_mode = index.assume %scale_mode_in [range(%scale_mode_in, 0, 2)] : index
+  %scale_span = index.assume %scale_span_in [range(%scale_span_in, 1, 2147483647)] : index
+  %t_max = index.assume %t_max_in [range(%t_max_in, 1, 16777215)] : index
+  %list_span = index.assume %list_span_in [range(%list_span_in, 1, 2147483647)] : index
+  %wtype = config.get @ggml.mul_mat.weight_type : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
+  %c16 = index.constant 16 : index
+  %c17 = index.constant 17 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c105 = index.constant 105 : index
+  %c72_q4 = index.constant 72 : index
+  %b0 = index.constant 0 : offset
+  %b2 = index.constant 2 : offset
+  %zero = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %zero32 = vector.splatf 0.0 : vector<32xf32>
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %is_q8 = index.cmp eq, %wtype, %c3 : index
+  %is_q6k = index.cmp eq, %wtype, %c4 : index
+  %is_q4k_only = index.cmp eq, %wtype, %c5 : index
+  %is_q5k = index.cmp eq, %wtype, %c6 : index
+  %is_q4k = scalar.ori %is_q4k_only, %is_q5k : i1
+  %c88_q5 = index.constant 88 : index
+  %c72 = scf.select %is_q5k, %c88_q5, %c72_q4 : index
+  %c11_q50 = index.constant 11 : index
+  %is_q50 = index.cmp eq, %wtype, %c9 : index
+  %blk_units_48 = scf.select %is_q8, %c17, %c9 : index
+  %blk_units = scf.select %is_q50, %c11_q50, %blk_units_48 : index
+  %sb_units = scf.select %is_q6k, %c105, %c72 : index
+  %is_k = scf.select %is_q6k, %is_q6k, %is_q4k : i1
+  %no_bm = scalar.ori %is_q8, %is_q6k : i1
+  %has_bm = scf.select %no_bm, %false, %true : i1
+  %t0 = kernel.workitem.id<x> : index
+  %g = index.assume %t0 [range(%t0, 0, 1023)] : index
+  %l0 = index.rem %g, %c32 : index
+  %lane = index.assume %l0 [range(%l0, 0, 31)] : index
+  %wg = kernel.workgroup.id<x> : index
+  %tile = kernel.workgroup.id<y> : index
+  %weight_noalias, %codes_noalias, %dst_noalias = buffer.assume.noalias %weight, %codes, %dst : buffer, buffer, buffer
+  %n_groups = index.div %k_size, %c32 : index
+  %g_ok = index.cmp ult, %g, %n_groups : index
+  %n_waves0 = index.add %n_groups, %c31 : index
+  %n_waves = index.div %n_waves0, %c32 : index
+
+  // The tile of this workgroup: bucket (expert), first position and count.
+  %n_tiles = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %c0) : (buffer, index, index) -> (index)
+  %active = index.cmp ult, %tile, %n_tiles : index
+  %ti0 = index.mul %tile, %c3 : index
+  %ti = index.add %ti0, %c1 : index
+  %ti1 = index.add %ti, %c1 : index
+  %ti2 = index.add %ti, %c2 : index
+  %bucket = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %ti) : (buffer, index, index) -> (index)
+  %start = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %ti1) : (buffer, index, index) -> (index)
+  %count0 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %ti2) : (buffer, index, index) -> (index)
+  %count = scf.select %active, %count0, %c0 : index
+  %some = index.cmp ugt, %count, %c0 : index
+  %few = index.cmp ule, %count, %c8 : index
+  %run = scf.select %some, %few, %false : i1
+  %e_ok = index.cmp ult, %bucket, %n_as : index
+  %n_as_m1 = index.sub %n_as, %c1 : index
+  %expert = index.min %bucket, %n_as_m1 : index
+  %e_base0 = index.mul %t_max, %c3 : index
+  %e_base1 = index.add %e_base0, %c1 : index
+  %e_base = index.add %e_base1, %start : index
+  %rows_wg = index.constant 8 : index
+  %n_blk = index.constant 2 : index
+  %wrow0 = index.mul %wg, %rows_wg : index
+  // Up to 8 blocks of sums for each lane group: 1024 bytes for each subgroup of the workgroup (with 32768 bytes
+  // few workgroups ran at a time: 30 to 40 ms more for a batch of Qwen4-35B-A3B).
+  // Rows for each workgroup, Qwen4-35B-A3B, ms for a batch of 16 / 32 / 64 / 128 tokens: 4 rows 62.1 / 91.0 /
+  // 115.0 / 152.2, 8 rows 60.1 / 86.8 / 109.0 / 145.7, 16 rows 60.4 / 86.6 / 109.3 / 148.8, 32 rows 62.9 / - /
+  // 113.9 / -: the kernel is bound by the weight rows in flight, not by its arithmetic.
+  %q8t_waves = config.get @ggml.mul_mat.q8t_waves : index
+  %b1024 = index.constant 1024 : offset
+  %parts_bytes = index.scale %q8t_waves, %b1024 : index, offset -> offset
+  %parts = buffer.alloca<workgroup> align(16) %parts_bytes : buffer
+  %c256 = index.constant 256 : index
+  %pn = index.mul %q8t_waves, %c256 : index
+  %lanes = index.mul %q8t_waves, %c32 : index
+  %pv = buffer.view %parts[%b0] : buffer -> view<[%pn]xf32>
+  // 8 slots for a row and 4 rows for each reduce-scatter. (Blocks of 16 rows with 2 slots for the tiles of 1 or 2
+  // entries were slower: Qwen4-35B-A3B, 16 tokens, 73 ms for a batch against 68 ms.)
+  %slots = index.constant 8 : index
+  %rows_blk = index.constant 4 : index
+  // The offset of this lane's group in a weight row.
+  %w_batch = index.mul %expert, %w_s2 : index
+  %g_sb = index.div %g, %c8 : index
+  %g_sb_units = index.mul %g_sb, %sb_units : index
+  %g_b_units = index.mul %g, %blk_units : index
+  %g_units = scf.select %is_k, %g_sb_units, %g_b_units : index
+  %g_len = scf.select %is_k, %sb_units, %blk_units : index
+  scf.if %run {
+    // A tile mostly has 1 or 2 entries: the loop for them has 2 columns and no tests for the other 6 (Qwen4,
+    // 64 tokens: 49.5 -> 47.4 ms of a batch in this kernel).
+    %few2 = index.cmp ule, %count, %c2 : index
+    scf.if %few2 {
+      %act0_n2 = index.cmp ugt, %count, %c0 : index
+      %li0_n2 = index.add %e_base, %c0 : index
+      %en0_n2 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li0_n2) : (buffer, index, index) -> (index)
+      %so0_n2 = index.rem %en0_n2, %n_slots : index
+      %tok0_n2 = index.div %en0_n2, %n_slots : index
+      %xc0_n2 = index.rem %so0_n2, %ne11 : index
+      %rt0_n2 = index.mul %tok0_n2, %ne11 : index
+      %rc0_n2 = index.add %rt0_n2, %xc0_n2 : index
+      %rg0_n2 = index.mul %rc0_n2, %n_groups : index
+      %rec0_n2 = index.add %rg0_n2, %g : index
+      %ue0_n2 = scf.select %act0_n2, %e_ok, %false : i1
+      %ux0_n2 = scf.select %g_ok, %ue0_n2, %false : i1
+      %xq0_n2, %xd0_n2, %xs0_n2 = func.call @ggml_hrx_q8r_x(%ux0_n2, %codes_noalias, %n_rec, %rec0_n2) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      %act1_n2 = index.cmp ugt, %count, %c1 : index
+      %li1_n2 = index.add %e_base, %c1 : index
+      %en1_n2 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li1_n2) : (buffer, index, index) -> (index)
+      %so1_n2 = index.rem %en1_n2, %n_slots : index
+      %tok1_n2 = index.div %en1_n2, %n_slots : index
+      %xc1_n2 = index.rem %so1_n2, %ne11 : index
+      %rt1_n2 = index.mul %tok1_n2, %ne11 : index
+      %rc1_n2 = index.add %rt1_n2, %xc1_n2 : index
+      %rg1_n2 = index.mul %rc1_n2, %n_groups : index
+      %rec1_n2 = index.add %rg1_n2, %g : index
+      %ue1_n2 = scf.select %act1_n2, %e_ok, %false : i1
+      %ux1_n2 = scf.select %g_ok, %ue1_n2, %false : i1
+      %xq1_n2, %xd1_n2, %xs1_n2 = func.call @ggml_hrx_q8r_x(%ux1_n2, %codes_noalias, %n_rec, %rec1_n2) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      scf.for %blk_n2 = [%c0 to %n_blk step %c1] {
+        %brow_n2 = index.mul %blk_n2, %c4 : index
+        %row0_n2 = index.add %wrow0, %brow_n2 : index
+        %acc_n2 = scf.for %r_n2 = [%c0 to %c4 step %c1](%a_n2 = %zero32 : vector<32xf32>) -> (vector<32xf32>) unroll {
+          %row_n2 = index.add %row0_n2, %r_n2 : index
+          %row_in_n2 = index.cmp ult, %row_n2, %n_rows : index
+          %wr_n2 = index.mul %row_n2, %w_s1 : index
+          %w_row_n2 = index.add %w_batch, %wr_n2 : index
+          %w_blk_n2 = index.add %w_row_n2, %g_units : index
+          %w_end_n2 = index.add %w_blk_n2, %g_len : index
+          %w_in_n2 = index.cmp ule, %w_end_n2, %w_span : index
+          %rw_n2 = scf.select %row_in_n2, %w_in_n2, %false : i1
+          %rwg_n2 = scf.select %rw_n2, %g_ok, %false : i1
+          %wu_n2 = scf.select %rwg_n2, %e_ok, %false : i1
+          %w_row_byte_n2 = index.scale %w_row_n2, %b2 : index, offset -> offset
+          %wql_n2, %wqh_n2, %wal_n2, %wah_n2, %wbm_n2 = func.call @ggml_hrx_q8x_wcodes(%wu_n2, %wtype, %weight_noalias, %w_row_byte_n2, %g) : (i1, index, buffer, offset, index) -> (vector<16xi8>, vector<16xi8>, f32, f32, f32)
+          %sl0_n2 = index.mul %r_n2, %c8 : index
+          %sl1_n2 = index.add %sl0_n2, %c1 : index
+          %p0_n2 = scf.select %wu_n2, %ux0_n2, %false : i1
+          %p1_n2 = scf.select %wu_n2, %ux1_n2, %false : i1
+          %a0_n2 = func.call @ggml_hrx_q8r_part(%a_n2, %sl0_n2, %p0_n2, %is_q6k, %has_bm, %wql_n2, %wqh_n2, %wal_n2, %wah_n2, %wbm_n2, %xq0_n2, %xd0_n2, %xs0_n2) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          %a1_n2 = func.call @ggml_hrx_q8r_part(%a0_n2, %sl1_n2, %p1_n2, %is_q6k, %has_bm, %wql_n2, %wqh_n2, %wal_n2, %wah_n2, %wbm_n2, %xq1_n2, %xd1_n2, %xs1_n2) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          scf.yield %a1_n2 : vector<32xf32>
+        }
+        // Reduce-scatter: lane l gets the subgroup sum of slot l (row l / 8 of the block, column l % 8).
+        %r16_n2 = func.call @ggml_hrx_q8r_rs16(%acc_n2, %lane) : (vector<32xf32>, index) -> (vector<16xf32>)
+        %r8_n2 = func.call @ggml_hrx_q8r_rs8(%r16_n2, %lane, %c8) : (vector<16xf32>, index, index) -> (vector<8xf32>)
+        %r4_n2 = func.call @ggml_hrx_q8r_rs4(%r8_n2, %lane, %c4) : (vector<8xf32>, index, index) -> (vector<4xf32>)
+        %r2s_n2 = func.call @ggml_hrx_q8r_rs2(%r4_n2, %lane, %c2) : (vector<4xf32>, index, index) -> (vector<2xf32>)
+        %sum_w_n2 = func.call @ggml_hrx_q8r_rs1(%r2s_n2, %lane, %c1) : (vector<2xf32>, index, index) -> (f32)
+        %pb_n2 = index.mul %blk_n2, %lanes : index
+        %pi_raw_n2 = index.add %pb_n2, %g : index
+        %pi_n2 = index.assume %pi_raw_n2 [range(%pi_raw_n2, 0, 8191)] : index
+        %pi_ok_n2 = index.cmp ult, %pi_n2, %pn : index
+        scf.if %pi_ok_n2 {
+          view.store %sum_w_n2, %pv[%pi_n2] : f32, view<[%pn]xf32>
+        }
+      }
+    } else {
+      %act0 = index.cmp ugt, %count, %c0 : index
+      %li0 = index.add %e_base, %c0 : index
+      %en0 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li0) : (buffer, index, index) -> (index)
+      %so0 = index.rem %en0, %n_slots : index
+      %tok0 = index.div %en0, %n_slots : index
+      %xc0 = index.rem %so0, %ne11 : index
+      %rt0 = index.mul %tok0, %ne11 : index
+      %rc0 = index.add %rt0, %xc0 : index
+      %rg0 = index.mul %rc0, %n_groups : index
+      %rec0 = index.add %rg0, %g : index
+      %ue0 = scf.select %act0, %e_ok, %false : i1
+      %ux0 = scf.select %g_ok, %ue0, %false : i1
+      %xq0, %xd0, %xs0 = func.call @ggml_hrx_q8r_x(%ux0, %codes_noalias, %n_rec, %rec0) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      %act1 = index.cmp ugt, %count, %c1 : index
+      %li1 = index.add %e_base, %c1 : index
+      %en1 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li1) : (buffer, index, index) -> (index)
+      %so1 = index.rem %en1, %n_slots : index
+      %tok1 = index.div %en1, %n_slots : index
+      %xc1 = index.rem %so1, %ne11 : index
+      %rt1 = index.mul %tok1, %ne11 : index
+      %rc1 = index.add %rt1, %xc1 : index
+      %rg1 = index.mul %rc1, %n_groups : index
+      %rec1 = index.add %rg1, %g : index
+      %ue1 = scf.select %act1, %e_ok, %false : i1
+      %ux1 = scf.select %g_ok, %ue1, %false : i1
+      %xq1, %xd1, %xs1 = func.call @ggml_hrx_q8r_x(%ux1, %codes_noalias, %n_rec, %rec1) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      %act2 = index.cmp ugt, %count, %c2 : index
+      %li2 = index.add %e_base, %c2 : index
+      %en2 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li2) : (buffer, index, index) -> (index)
+      %so2 = index.rem %en2, %n_slots : index
+      %tok2 = index.div %en2, %n_slots : index
+      %xc2 = index.rem %so2, %ne11 : index
+      %rt2 = index.mul %tok2, %ne11 : index
+      %rc2 = index.add %rt2, %xc2 : index
+      %rg2 = index.mul %rc2, %n_groups : index
+      %rec2 = index.add %rg2, %g : index
+      %ue2 = scf.select %act2, %e_ok, %false : i1
+      %ux2 = scf.select %g_ok, %ue2, %false : i1
+      %xq2, %xd2, %xs2 = func.call @ggml_hrx_q8r_x(%ux2, %codes_noalias, %n_rec, %rec2) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      %act3 = index.cmp ugt, %count, %c3 : index
+      %li3 = index.add %e_base, %c3 : index
+      %en3 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li3) : (buffer, index, index) -> (index)
+      %so3 = index.rem %en3, %n_slots : index
+      %tok3 = index.div %en3, %n_slots : index
+      %xc3 = index.rem %so3, %ne11 : index
+      %rt3 = index.mul %tok3, %ne11 : index
+      %rc3 = index.add %rt3, %xc3 : index
+      %rg3 = index.mul %rc3, %n_groups : index
+      %rec3 = index.add %rg3, %g : index
+      %ue3 = scf.select %act3, %e_ok, %false : i1
+      %ux3 = scf.select %g_ok, %ue3, %false : i1
+      %xq3, %xd3, %xs3 = func.call @ggml_hrx_q8r_x(%ux3, %codes_noalias, %n_rec, %rec3) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      %act4 = index.cmp ugt, %count, %c4 : index
+      %li4 = index.add %e_base, %c4 : index
+      %en4 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li4) : (buffer, index, index) -> (index)
+      %so4 = index.rem %en4, %n_slots : index
+      %tok4 = index.div %en4, %n_slots : index
+      %xc4 = index.rem %so4, %ne11 : index
+      %rt4 = index.mul %tok4, %ne11 : index
+      %rc4 = index.add %rt4, %xc4 : index
+      %rg4 = index.mul %rc4, %n_groups : index
+      %rec4 = index.add %rg4, %g : index
+      %ue4 = scf.select %act4, %e_ok, %false : i1
+      %ux4 = scf.select %g_ok, %ue4, %false : i1
+      %xq4, %xd4, %xs4 = func.call @ggml_hrx_q8r_x(%ux4, %codes_noalias, %n_rec, %rec4) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      %act5 = index.cmp ugt, %count, %c5 : index
+      %li5 = index.add %e_base, %c5 : index
+      %en5 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li5) : (buffer, index, index) -> (index)
+      %so5 = index.rem %en5, %n_slots : index
+      %tok5 = index.div %en5, %n_slots : index
+      %xc5 = index.rem %so5, %ne11 : index
+      %rt5 = index.mul %tok5, %ne11 : index
+      %rc5 = index.add %rt5, %xc5 : index
+      %rg5 = index.mul %rc5, %n_groups : index
+      %rec5 = index.add %rg5, %g : index
+      %ue5 = scf.select %act5, %e_ok, %false : i1
+      %ux5 = scf.select %g_ok, %ue5, %false : i1
+      %xq5, %xd5, %xs5 = func.call @ggml_hrx_q8r_x(%ux5, %codes_noalias, %n_rec, %rec5) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      %act6 = index.cmp ugt, %count, %c6 : index
+      %li6 = index.add %e_base, %c6 : index
+      %en6 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li6) : (buffer, index, index) -> (index)
+      %so6 = index.rem %en6, %n_slots : index
+      %tok6 = index.div %en6, %n_slots : index
+      %xc6 = index.rem %so6, %ne11 : index
+      %rt6 = index.mul %tok6, %ne11 : index
+      %rc6 = index.add %rt6, %xc6 : index
+      %rg6 = index.mul %rc6, %n_groups : index
+      %rec6 = index.add %rg6, %g : index
+      %ue6 = scf.select %act6, %e_ok, %false : i1
+      %ux6 = scf.select %g_ok, %ue6, %false : i1
+      %xq6, %xd6, %xs6 = func.call @ggml_hrx_q8r_x(%ux6, %codes_noalias, %n_rec, %rec6) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      %act7 = index.cmp ugt, %count, %c7 : index
+      %li7 = index.add %e_base, %c7 : index
+      %en7 = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %li7) : (buffer, index, index) -> (index)
+      %so7 = index.rem %en7, %n_slots : index
+      %tok7 = index.div %en7, %n_slots : index
+      %xc7 = index.rem %so7, %ne11 : index
+      %rt7 = index.mul %tok7, %ne11 : index
+      %rc7 = index.add %rt7, %xc7 : index
+      %rg7 = index.mul %rc7, %n_groups : index
+      %rec7 = index.add %rg7, %g : index
+      %ue7 = scf.select %act7, %e_ok, %false : i1
+      %ux7 = scf.select %g_ok, %ue7, %false : i1
+      %xq7, %xd7, %xs7 = func.call @ggml_hrx_q8r_x(%ux7, %codes_noalias, %n_rec, %rec7) : (i1, buffer, index, index) -> (vector<32xi8>, f32, f32)
+      scf.for %blk = [%c0 to %n_blk step %c1] {
+        %brow = index.mul %blk, %c4 : index
+        %row0 = index.add %wrow0, %brow : index
+        %acc = scf.for %r = [%c0 to %c4 step %c1](%a = %zero32 : vector<32xf32>) -> (vector<32xf32>) unroll {
+          %row = index.add %row0, %r : index
+          %row_in = index.cmp ult, %row, %n_rows : index
+          %wr = index.mul %row, %w_s1 : index
+          %w_row = index.add %w_batch, %wr : index
+          %w_blk = index.add %w_row, %g_units : index
+          %w_end = index.add %w_blk, %g_len : index
+          %w_in = index.cmp ule, %w_end, %w_span : index
+          %rw = scf.select %row_in, %w_in, %false : i1
+          %rwg = scf.select %rw, %g_ok, %false : i1
+          %wu = scf.select %rwg, %e_ok, %false : i1
+          %w_row_byte = index.scale %w_row, %b2 : index, offset -> offset
+          %wql, %wqh, %wal, %wah, %wbm = func.call @ggml_hrx_q8x_wcodes(%wu, %wtype, %weight_noalias, %w_row_byte, %g) : (i1, index, buffer, offset, index) -> (vector<16xi8>, vector<16xi8>, f32, f32, f32)
+          %sl0 = index.mul %r, %c8 : index
+          %sl1 = index.add %sl0, %c1 : index
+          %sl2 = index.add %sl0, %c2 : index
+          %sl3 = index.add %sl0, %c3 : index
+          %sl4 = index.add %sl0, %c4 : index
+          %sl5 = index.add %sl0, %c5 : index
+          %sl6 = index.add %sl0, %c6 : index
+          %sl7 = index.add %sl0, %c7 : index
+          %p0 = scf.select %wu, %ux0, %false : i1
+          %p1 = scf.select %wu, %ux1, %false : i1
+          %p2 = scf.select %wu, %ux2, %false : i1
+          %p3 = scf.select %wu, %ux3, %false : i1
+          %p4 = scf.select %wu, %ux4, %false : i1
+          %p5 = scf.select %wu, %ux5, %false : i1
+          %p6 = scf.select %wu, %ux6, %false : i1
+          %p7 = scf.select %wu, %ux7, %false : i1
+          %a0 = func.call @ggml_hrx_q8r_part(%a, %sl0, %p0, %is_q6k, %has_bm, %wql, %wqh, %wal, %wah, %wbm, %xq0, %xd0, %xs0) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          %a1 = func.call @ggml_hrx_q8r_part(%a0, %sl1, %p1, %is_q6k, %has_bm, %wql, %wqh, %wal, %wah, %wbm, %xq1, %xd1, %xs1) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          %a2 = func.call @ggml_hrx_q8r_part(%a1, %sl2, %p2, %is_q6k, %has_bm, %wql, %wqh, %wal, %wah, %wbm, %xq2, %xd2, %xs2) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          %a3 = func.call @ggml_hrx_q8r_part(%a2, %sl3, %p3, %is_q6k, %has_bm, %wql, %wqh, %wal, %wah, %wbm, %xq3, %xd3, %xs3) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          %a4 = func.call @ggml_hrx_q8r_part(%a3, %sl4, %p4, %is_q6k, %has_bm, %wql, %wqh, %wal, %wah, %wbm, %xq4, %xd4, %xs4) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          %a5 = func.call @ggml_hrx_q8r_part(%a4, %sl5, %p5, %is_q6k, %has_bm, %wql, %wqh, %wal, %wah, %wbm, %xq5, %xd5, %xs5) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          %a6 = func.call @ggml_hrx_q8r_part(%a5, %sl6, %p6, %is_q6k, %has_bm, %wql, %wqh, %wal, %wah, %wbm, %xq6, %xd6, %xs6) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          %a7 = func.call @ggml_hrx_q8r_part(%a6, %sl7, %p7, %is_q6k, %has_bm, %wql, %wqh, %wal, %wah, %wbm, %xq7, %xd7, %xs7) : (vector<32xf32>, index, i1, i1, i1, vector<16xi8>, vector<16xi8>, f32, f32, f32, vector<32xi8>, f32, f32) -> (vector<32xf32>)
+          scf.yield %a7 : vector<32xf32>
+        }
+        // Reduce-scatter: lane l gets the subgroup sum of slot l (row l / 8 of the block, column l % 8).
+        %r16 = func.call @ggml_hrx_q8r_rs16(%acc, %lane) : (vector<32xf32>, index) -> (vector<16xf32>)
+        %r8 = func.call @ggml_hrx_q8r_rs8(%r16, %lane, %c8) : (vector<16xf32>, index, index) -> (vector<8xf32>)
+        %r4 = func.call @ggml_hrx_q8r_rs4(%r8, %lane, %c4) : (vector<8xf32>, index, index) -> (vector<4xf32>)
+        %r2s = func.call @ggml_hrx_q8r_rs2(%r4, %lane, %c2) : (vector<4xf32>, index, index) -> (vector<2xf32>)
+        %sum_w = func.call @ggml_hrx_q8r_rs1(%r2s, %lane, %c1) : (vector<2xf32>, index, index) -> (f32)
+        %pb = index.mul %blk, %lanes : index
+        %pi_raw = index.add %pb, %g : index
+        %pi = index.assume %pi_raw [range(%pi_raw, 0, 8191)] : index
+        %pi_ok = index.cmp ult, %pi, %pn : index
+        scf.if %pi_ok {
+          view.store %sum_w, %pv[%pi] : f32, view<[%pn]xf32>
+        }
+      }
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %lead_lane0 = index.cmp ult, %g, %c32 : index
+  %lcol = index.rem %lane, %slots : index
+  %lcol_in = index.cmp ult, %lcol, %count : index
+  %lead_lane1 = scf.select %lead_lane0, %lcol_in, %false : i1
+  %lead_lane = scf.select %lead_lane1, %run, %false : i1
+  scf.if %lead_lane {
+    // Output scale of the expert.
+    %has_scale = index.cmp ne, %scale_mode, %c0 : index
+    %per_expert = index.cmp eq, %scale_mode, %c2 : index
+    %si = scf.select %per_expert, %expert, %c0 : index
+    %s_ok0 = index.cmp ult, %si, %scale_span : index
+    %s_ok = scf.select %has_scale, %s_ok0, %false : i1
+    %sc = scf.if %s_ok -> (f32) {
+      %sv = buffer.view %scale[%b0] : buffer -> view<[%scale_span]xf32>
+      %x = view.load %sv[%si] : view<[%scale_span]xf32> -> f32
+      scf.yield %x : f32
+    } else {
+      scf.yield %one_f : f32
+    }
+    %lli = index.add %e_base, %lcol : index
+    %len = func.call @ggml_hrx_q8t_load_i32(%list, %list_span, %lli) : (buffer, index, index) -> (index)
+    %lso = index.rem %len, %n_slots : index
+    %ltok = index.div %len, %n_slots : index
+    %d_slot = index.mul %lso, %d_s1 : index
+    %d_tok = index.mul %ltok, %d_s2 : index
+    %d_col = index.add %d_slot, %d_tok : index
+    %lr = index.div %lane, %slots : index
+    %lrow0 = index.add %wrow0, %lr : index
+    scf.for %blk2 = [%c0 to %n_blk step %c1] {
+      %pb2 = index.mul %blk2, %lanes : index
+      %pl = index.add %pb2, %lane : index
+      %total = scf.for %wv = [%c0 to %n_waves step %c1](%t = %zero : f32) -> (f32) {
+        %wo = index.mul %wv, %c32 : index
+        %pj_raw = index.add %pl, %wo : index
+        %pj = index.assume %pj_raw [range(%pj_raw, 0, 8191)] : index
+        %pj_ok = index.cmp ult, %pj, %pn : index
+        %pval = scf.if %pj_ok -> (f32) {
+          %pl2 = view.load %pv[%pj] : view<[%pn]xf32> -> f32
+          scf.yield %pl2 : f32
+        } else {
+          scf.yield %zero : f32
+        }
+        %t2 = scalar.addf %t, %pval : f32
+        scf.yield %t2 : f32
+      }
+      %scaled = scalar.mulf %total, %sc : f32
+      %outv = scf.select %e_ok, %scaled, %zero : f32
+      %brow2 = index.mul %blk2, %rows_blk : index
+      %orow = index.add %lrow0, %brow2 : index
+      %orow_in = index.cmp ult, %orow, %n_rows : index
+      scf.if %orow_in {
+        %d_index = index.add %d_col, %orow : index
+        func.call @ggml_hrx_mm_store(%dst_noalias, %d_span, %d_index, %outv) : (buffer, index, index, f32)
+      }
+    }
+  }
+  kernel.return
+}

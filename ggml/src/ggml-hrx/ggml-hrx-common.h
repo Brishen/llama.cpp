@@ -105,6 +105,14 @@ struct ggml_backend_hrx_context {
     bool                x16_q8     = false;
     // The copy starts at this byte of scratch (the result copy of the GEGLU tile kernel is after its input copy).
     size_t              x16_offset = 0;
+    // The entry list of ggml_mul_mat_id_list (matmul/mul_mat_id_wmma.loom) for the ids in the memory id_list_begin ..
+    // id_list_end, with the parameters id_list_key. The MUL_MAT_ID nodes of a layer (gate, up, down) have the same
+    // ids and share the list. id_list_begin is nullptr when there is none.
+    hrx_buffer_t id_list        = nullptr;
+    size_t       id_list_size   = 0;
+    const char * id_list_begin  = nullptr;
+    const char * id_list_end    = nullptr;
+    int64_t      id_list_key[8] = {};
 };
 
 // Logs a failed status and returns false. It frees the status.
