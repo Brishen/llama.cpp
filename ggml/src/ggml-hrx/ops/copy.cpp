@@ -97,7 +97,20 @@ bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
         { src, dst });
 }
 
-// Q8_0 dst: rows are whole 34-byte blocks. dst strides are in halves. src dim 0 is contiguous.
+// Type code of rows/kv_rows.loom and rows/set_rows_kv.loom, -1 for the other types.
+static int ggml_hrx_kv_rows_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_BF16: return 0;
+        case GGML_TYPE_Q4_0: return 1;
+        case GGML_TYPE_Q4_1: return 2;
+        case GGML_TYPE_Q5_0: return 3;
+        case GGML_TYPE_Q5_1: return 4;
+        default:             return -1;
+    }
+}
+
+// Q8_0 dst, and the dst types of rows/set_rows_kv.loom: rows are whole blocks of 32 values. dst strides are in halves.
+// src dim 0 is contiguous.
 static bool ggml_hrx_set_rows_q8_0_strides(const ggml_tensor * op, int64_t ds[GGML_MAX_DIMS]) {
     if (op->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) != 0 || op->nb[0] != ggml_type_size(op->type) || op->view_offs % 2 != 0) {
         return false;
@@ -143,6 +156,11 @@ static bool ggml_hrx_op_set_rows_q8_0(ggml_backend_hrx_context * ctx, const ggml
     desc.file   = "rows/set_rows_q8_0.loom";
     desc.symbol = "ggml_set_rows_q8_0";
     desc.config = { ggml_hrx_elementwise_wg_config(ctx->device) };
+    if (node->type != GGML_TYPE_Q8_0) {
+        desc.file   = "rows/set_rows_kv.loom";
+        desc.symbol = "ggml_set_rows_kv";
+        desc.config.push_back({ "ggml.srk.dst_type", std::to_string(ggml_hrx_kv_rows_type(node->type)) });
+    }
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
         {
             n, nbr, src->ne[1], src->ne[2],
@@ -153,6 +171,65 @@ static bool ggml_hrx_op_set_rows_q8_0(ggml_backend_hrx_context * ctx, const ggml
         { src, ids, node });
 }
 
+// dst types without a kernel that ggml can quantize (the KV cache types F8_E4M3 and IQ4_NL, and rows that are not
+// whole blocks of 32 values): the host quantizes the rows with the reference code of ggml. The op waits for the stream.
+static bool ggml_hrx_supports_set_rows_host(const ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    const ggml_tensor * ids = op->src[1];
+    return src->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I64 && ggml_is_contiguous(src) && ggml_is_contiguous(ids) &&
+           ggml_get_type_traits(op->type)->from_float_ref != nullptr && op->ne[0] % ggml_blck_size(op->type) == 0 &&
+           op->nb[0] == ggml_type_size(op->type) && op->ne[0] == src->ne[0] && ids->ne[0] == src->ne[1] && ids->ne[3] == 1;
+}
+
+static bool ggml_hrx_op_set_rows_host(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * src = node->src[0];
+    const ggml_tensor * ids = node->src[1];
+    if (ggml_nelements(src) == 0) {
+        return true;
+    }
+    static bool warned = false;
+    if (!warned) {
+        warned = true;
+        GGML_LOG_WARN("%s: SET_ROWS to %s rows runs on the host\n", __func__, ggml_type_name(node->type));
+    }
+    std::vector<float>   x(ggml_nelements(src));
+    std::vector<int64_t> idx(ggml_nelements(ids));
+    if (!ggml_hrx_read_tensor(ctx, src, x.data()) || !ggml_hrx_read_tensor(ctx, ids, idx.data()) || !ggml_hrx_read_wait(ctx)) {
+        return false;
+    }
+    const ggml_from_float_t from_float = ggml_get_type_traits(node->type)->from_float_ref;
+    const size_t            row_size   = ggml_row_size(node->type, node->ne[0]);
+    // Rows that follow each other in dst go in one write.
+    std::vector<uint8_t> run;
+    size_t               run_offset = 0;
+    bool                 ok         = true;
+    const auto           flush      = [&]() {
+        if (!run.empty()) {
+            ok = ok && ggml_hrx_write_tensor(ctx, node, run_offset, run.data(), run.size());
+            run.clear();
+        }
+    };
+    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
+            for (int64_t i = 0; i < src->ne[1]; ++i) {
+                const int64_t row = idx[i + ids->ne[0] * ((i2 % ids->ne[1]) + ids->ne[1] * (i3 % ids->ne[2]))];
+                if (row < 0 || row >= node->ne[1]) {
+                    continue;
+                }
+                const size_t offset = (size_t) row * node->nb[1] + (size_t) i2 * node->nb[2] + (size_t) i3 * node->nb[3];
+                if (offset != run_offset + run.size()) {
+                    flush();
+                    run_offset = offset;
+                }
+                run.resize(run.size() + row_size);
+                from_float(&x[(size_t) src->ne[0] * (i + src->ne[1] * (i2 + src->ne[2] * i3))], run.data() + run.size() - row_size, src->ne[0]);
+            }
+        }
+    }
+    flush();
+    return ok;
+}
+
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
     const ggml_tensor * src = op->src[0];
@@ -160,7 +237,10 @@ bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_
     if (op->type == GGML_TYPE_Q8_0) {
         return ggml_hrx_supports_set_rows_q8_0(op);
     }
-    if (src->type != GGML_TYPE_F32 || ggml_hrx_cpy_dst_code(op->type) < 0 || ids->type != GGML_TYPE_I64) {
+    if (ggml_hrx_cpy_dst_code(op->type) < 0) {
+        return (ggml_hrx_kv_rows_type(op->type) >= 0 && ggml_hrx_supports_set_rows_q8_0(op)) || ggml_hrx_supports_set_rows_host(op);
+    }
+    if (src->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I64) {
         return false;
     }
     int64_t s[GGML_MAX_DIMS];
@@ -173,6 +253,12 @@ bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     if (node->type == GGML_TYPE_Q8_0) {
         return ggml_hrx_op_set_rows_q8_0(ctx, node);
+    }
+    if (ggml_hrx_cpy_dst_code(node->type) < 0) {
+        if (ggml_hrx_kv_rows_type(node->type) >= 0 && ggml_hrx_supports_set_rows_q8_0(node)) {
+            return ggml_hrx_op_set_rows_q8_0(ctx, node);
+        }
+        return ggml_hrx_op_set_rows_host(ctx, node);
     }
     const ggml_tensor * src = node->src[0];
     const ggml_tensor * ids = node->src[1];
@@ -209,6 +295,50 @@ bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
             node->ne[1], ds[0], ds[1], ds[2], ds[3], ggml_hrx_span(node),
         },
         { src, ids, node });
+}
+
+// rows/kv_rows.loom: rows of BF16, Q4_0, Q4_1, Q5_0 or Q5_1 as f16 or f32 rows.
+
+// Rows of whole blocks of 32 values. The kernel takes the strides in halves.
+bool ggml_hrx_kv_rows_fits(const ggml_tensor * src) {
+    if (ggml_hrx_kv_rows_type(src->type) < 0 || src->ne[0] % 32 != 0 || src->nb[0] != ggml_type_size(src->type) ||
+        src->view_offs % 2 != 0 || ggml_is_empty(src)) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (src->nb[i] % 2 != 0 || src->nb[i] / 2 >= INT_MAX) {
+            return false;
+        }
+    }
+    return ggml_nbytes(src) / 2 < INT_MAX && ggml_nelements(src) / 8 < INT_MAX;
+}
+
+// dst (f16 or f32, dim 0 contiguous): the rows of src that ids (i32) names, or all rows of src without ids.
+bool ggml_hrx_kv_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * src, const ggml_tensor * ids, const ggml_tensor * dst) {
+    const int64_t n = dst->ne[0] / 8 * dst->ne[1] * dst->ne[2] * dst->ne[3];
+    if (n == 0) {
+        return true;
+    }
+    int64_t is[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
+    int64_t ds[GGML_MAX_DIMS];
+    if ((ids != nullptr && !ggml_hrx_elem_strides(ids, is)) || !ggml_hrx_elem_strides(dst, ds)) {
+        return false;
+    }
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "rows/kv_rows.loom";
+    desc.symbol = "ggml_kv_rows";
+    desc.config = { { "ggml.kvr.src_type", std::to_string(ggml_hrx_kv_rows_type(src->type)) },
+                    { "ggml.kvr.dst_f16", dst->type == GGML_TYPE_F16 ? "1" : "0" },
+                    { "ggml.kvr.ids", ids != nullptr ? "1" : "0" },
+                    ggml_hrx_elementwise_wg_config(ctx->device) };
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n },
+        {
+            n, dst->ne[0] / 32, dst->ne[1], dst->ne[2], src->ne[1],
+            (int64_t) (src->nb[1] / 2), (int64_t) (src->nb[2] / 2), (int64_t) (src->nb[3] / 2), (int64_t) (ggml_nbytes(src) / 2),
+            is[0], is[1], is[2], ids != nullptr ? ggml_hrx_span(ids) : 1,
+            ds[1], ds[2], ds[3], ggml_hrx_span(dst),
+        },
+        { src, ids != nullptr ? ids : src, dst });
 }
 
 // REPEAT and CONCAT (copy/box.loom): values of 32 or 16 bits move without a change of the bits.
