@@ -334,6 +334,10 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma") @ggml_mul_mat_id_
   %sub_col1 = index.add %sub_col0, %c16 : index
   %sub_col2 = index.add %sub_col0, %c32 : index
   %sub_col3 = index.add %sub_col0, %c48 : index
+  %cols0 = index.cmp ult, %sub_col0, %count : index
+  %cols1 = index.cmp ult, %sub_col1, %count : index
+  %cols2 = index.cmp ult, %sub_col2, %count : index
+  %cols3 = index.cmp ult, %sub_col3, %count : index
 
   %w_layout = encoding.layout.strided [1, 72] : encoding<layout>
   %w_view = buffer.view %w_stage[%b0] : buffer -> view<64x128xf16, %w_layout>
@@ -390,20 +394,41 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma") @ggml_mul_mat_id_
     vector.store %xd, %x_view[%x_row_l, %xk3] : vector<8xf16>, view<128x72xf16>
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     %r00, %r01, %r10, %r11, %r20, %r21, %r30, %r31 = scf.for %kh = [%c0 to %c64 step %c16](%b00 = %i00 : vector<8xf32>, %b01 = %i01 : vector<8xf32>, %b10 = %i10 : vector<8xf32>, %b11 = %i11 : vector<8xf32>, %b20 = %i20 : vector<8xf32>, %b21 = %i21 : vector<8xf32>, %b30 = %i30 : vector<8xf32>, %b31 = %i31 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
-      %x0 = vector.fragment.load<lhs> %x_view[%sub_col0, %kh] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
-      %x1 = vector.fragment.load<lhs> %x_view[%sub_col1, %kh] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
-      %x2f = vector.fragment.load<lhs> %x_view[%sub_col2, %kh] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
-      %x3f = vector.fragment.load<lhs> %x_view[%sub_col3, %kh] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
       %w0 = vector.fragment.load<rhs> %w_view[%kh, %sub_row0] shape [%c16, %c16] : view<64x128xf16, %w_layout> -> vector<16xf16>
       %w1 = vector.fragment.load<rhs> %w_view[%kh, %sub_row1] shape [%c16, %c16] : view<64x128xf16, %w_layout> -> vector<16xf16>
-      %n00 = vector.mma %x0, %w0, %b00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n01 = vector.mma %x0, %w1, %b01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n10 = vector.mma %x1, %w0, %b10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n11 = vector.mma %x1, %w1, %b11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n20 = vector.mma %x2f, %w0, %b20 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n21 = vector.mma %x2f, %w1, %b21 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n30 = vector.mma %x3f, %w0, %b30 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n31 = vector.mma %x3f, %w1, %b31 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      // A group of 16 entries past the count of the tile has no products.
+      %n00, %n01 = scf.if %cols0 -> (vector<8xf32>, vector<8xf32>) {
+        %x0 = vector.fragment.load<lhs> %x_view[%sub_col0, %kh] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+        %m0 = vector.mma %x0, %w0, %b00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %m1 = vector.mma %x0, %w1, %b01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        scf.yield %m0, %m1 : vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %b00, %b01 : vector<8xf32>, vector<8xf32>
+      }
+      %n10, %n11 = scf.if %cols1 -> (vector<8xf32>, vector<8xf32>) {
+        %x1 = vector.fragment.load<lhs> %x_view[%sub_col1, %kh] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+        %m0 = vector.mma %x1, %w0, %b10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %m1 = vector.mma %x1, %w1, %b11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        scf.yield %m0, %m1 : vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %b10, %b11 : vector<8xf32>, vector<8xf32>
+      }
+      %n20, %n21 = scf.if %cols2 -> (vector<8xf32>, vector<8xf32>) {
+        %x2f = vector.fragment.load<lhs> %x_view[%sub_col2, %kh] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+        %m0 = vector.mma %x2f, %w0, %b20 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %m1 = vector.mma %x2f, %w1, %b21 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        scf.yield %m0, %m1 : vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %b20, %b21 : vector<8xf32>, vector<8xf32>
+      }
+      %n30, %n31 = scf.if %cols3 -> (vector<8xf32>, vector<8xf32>) {
+        %x3f = vector.fragment.load<lhs> %x_view[%sub_col3, %kh] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+        %m0 = vector.mma %x3f, %w0, %b30 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %m1 = vector.mma %x3f, %w1, %b31 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        scf.yield %m0, %m1 : vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %b30, %b31 : vector<8xf32>, vector<8xf32>
+      }
       scf.yield %n00, %n01, %n10, %n11, %n20, %n21, %n30, %n31 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
     // The next K step overwrites the stages.
@@ -542,6 +567,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma64") @ggml_mul_mat_i
   %sub_col0 = index.mul %sub_col_group, %c32 : index
   %sub_row1 = index.add %sub_row0, %c16 : index
   %sub_col1 = index.add %sub_col0, %c16 : index
+  %cols0 = index.cmp ult, %sub_col0, %count : index
+  %cols1 = index.cmp ult, %sub_col1, %count : index
 
   %w_layout = encoding.layout.strided [1, 72] : encoding<layout>
   %w_view = buffer.view %w_stage[%b0] : buffer -> view<64x128xf16, %w_layout>
@@ -585,14 +612,26 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma64") @ggml_mul_mat_i
     vector.store %xb, %x_view[%x_row_l, %xk1] : vector<8xf16>, view<64x72xf16>
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     %r00, %r01, %r10, %r11 = scf.for %kh = [%c0 to %c64 step %c16](%b00 = %i00 : vector<8xf32>, %b01 = %i01 : vector<8xf32>, %b10 = %i10 : vector<8xf32>, %b11 = %i11 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
-      %x0 = vector.fragment.load<lhs> %x_view[%sub_col0, %kh] shape [%c16, %c16] : view<64x72xf16> -> vector<16xf16>
-      %x1 = vector.fragment.load<lhs> %x_view[%sub_col1, %kh] shape [%c16, %c16] : view<64x72xf16> -> vector<16xf16>
-      %w0 = vector.fragment.load<rhs> %w_view[%kh, %sub_row0] shape [%c16, %c16] : view<64x128xf16, %w_layout> -> vector<16xf16>
-      %w1 = vector.fragment.load<rhs> %w_view[%kh, %sub_row1] shape [%c16, %c16] : view<64x128xf16, %w_layout> -> vector<16xf16>
-      %n00 = vector.mma %x0, %w0, %b00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n01 = vector.mma %x0, %w1, %b01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n10 = vector.mma %x1, %w0, %b10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-      %n11 = vector.mma %x1, %w1, %b11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      // A group of 16 entries past the count of the tile has no products (an expert has about 32 entries in a
+      // batch of 512 tokens: half of the groups of its tile).
+      %n00, %n01, %n10, %n11 = scf.if %cols0 -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+        %x0 = vector.fragment.load<lhs> %x_view[%sub_col0, %kh] shape [%c16, %c16] : view<64x72xf16> -> vector<16xf16>
+        %w0 = vector.fragment.load<rhs> %w_view[%kh, %sub_row0] shape [%c16, %c16] : view<64x128xf16, %w_layout> -> vector<16xf16>
+        %w1 = vector.fragment.load<rhs> %w_view[%kh, %sub_row1] shape [%c16, %c16] : view<64x128xf16, %w_layout> -> vector<16xf16>
+        %m00 = vector.mma %x0, %w0, %b00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %m01 = vector.mma %x0, %w1, %b01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %m10, %m11 = scf.if %cols1 -> (vector<8xf32>, vector<8xf32>) {
+          %x1 = vector.fragment.load<lhs> %x_view[%sub_col1, %kh] shape [%c16, %c16] : view<64x72xf16> -> vector<16xf16>
+          %p10 = vector.mma %x1, %w0, %b10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+          %p11 = vector.mma %x1, %w1, %b11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+          scf.yield %p10, %p11 : vector<8xf32>, vector<8xf32>
+        } else {
+          scf.yield %b10, %b11 : vector<8xf32>, vector<8xf32>
+        }
+        scf.yield %m00, %m01, %m10, %m11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %b00, %b01, %b10, %b11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      }
       scf.yield %n00, %n01, %n10, %n11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
     // The next K step overwrites the stages.
