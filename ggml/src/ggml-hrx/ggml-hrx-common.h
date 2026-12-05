@@ -98,9 +98,11 @@ struct ggml_backend_hrx_context {
     // The matmul input whose f16 or bf16 copy (matmul/x_f16.loom) is at the start of scratch, and the row stride of the copy.
     // nullptr when scratch has other content. The matmuls with the same input share the copy. A norm kernel can write
     // the copy of its result (ggml_hrx_mul_mat_x16_claim).
+    // x16_q8: the copy is the 8-bit codes of ggml_mul_mat_x_q8 (matmul/mul_mat_vec_q8x.loom) instead.
     const ggml_tensor * x16_src    = nullptr;
     int64_t             x16_stride = 0;
     bool                x16_bf16   = false;
+    bool                x16_q8     = false;
 };
 
 // Logs a failed status and returns false. It frees the status.
