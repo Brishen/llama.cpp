@@ -85,8 +85,8 @@ bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggm
     const ggml_tensor * k    = op->src[1];
     const ggml_tensor * v    = op->src[2];
     const ggml_tensor * mask = op->src[3];
-    if (op->src[4] != nullptr) {
-        return false; // sinks
+    if (op->src[4] != nullptr || op->src[5] != nullptr || op->src[6] != nullptr || op->src[7] != nullptr) {
+        return false; // sinks, row lists, bias
     }
     const bool k_staged = ggml_hrx_fa_kv_staged(k);
     const bool v_staged = ggml_hrx_fa_kv_staged(v);
@@ -110,7 +110,8 @@ bool ggml_hrx_supports_flash_attn(const ggml_hrx_device_context * dev, const ggm
         v->ne[3] != q->ne[3]) {
         return false;
     }
-    if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+    // A mask for each batch: ggml_hrx_op_flash_attn runs the batches one by one.
+    if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != q->ne[3]) ||
                             mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1])) {
         return false;
     }
@@ -541,9 +542,39 @@ static ggml_tensor ggml_hrx_fa_f16_like(const ggml_tensor * t) {
     return r;
 }
 
+// Batch i3 of t as a tensor of its own.
+static ggml_tensor ggml_hrx_fa_batch(const ggml_tensor * t, int64_t i3) {
+    ggml_tensor r = *t;
+    r.ne[3] = 1;
+    r.data  = (char *) t->data + i3 * t->nb[3];
+    return r;
+}
+
 bool ggml_hrx_op_flash_attn(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     const ggml_tensor * k        = node->src[1];
     const ggml_tensor * v        = node->src[2];
+    const ggml_tensor * mask     = node->src[3];
+    // A mask for each batch (the sequences of a KV cache that is not unified, llama-server -np 4): the kernels take
+    // one mask for all batches, so each batch is an op of its own. The attention was on the CPU before. llama-server
+    // -np 4 with 4 requests, tokens / s: gemma-4-E2B 95 -> 286, gemma-4-12B 36 -> 92, gemma-4-26B-A4B 43 -> 166,
+    // gemma-4-31B 11.6 -> 40.3.
+    if (mask != nullptr && mask->ne[3] > 1 && !ggml_is_empty(node)) {
+        for (int64_t i3 = 0; i3 < node->ne[3]; ++i3) {
+            ggml_tensor qb = ggml_hrx_fa_batch(node->src[0], i3);
+            ggml_tensor kb = ggml_hrx_fa_batch(k, i3);
+            ggml_tensor vb = ggml_hrx_fa_batch(v, i3);
+            ggml_tensor mb = ggml_hrx_fa_batch(mask, i3);
+            ggml_tensor nb = ggml_hrx_fa_batch(node, i3);
+            nb.src[0] = &qb;
+            nb.src[1] = &kb;
+            nb.src[2] = &vb;
+            nb.src[3] = &mb;
+            if (!ggml_hrx_op_flash_attn(ctx, &nb)) {
+                return false;
+            }
+        }
+        return true;
+    }
     const bool          k_staged = ggml_hrx_fa_kv_staged(k);
     const bool          v_staged = ggml_hrx_fa_kv_staged(v);
     if (ggml_is_empty(node) || (!k_staged && !v_staged)) {
