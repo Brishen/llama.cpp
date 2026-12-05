@@ -17,7 +17,10 @@ config.decl @ggml.mul_mat.x_f16 : %value: index where [range(%value, 0, 1)]
 // 1: dst[row, col] = gelu(weight[row] . x[col]) * (up[row] . x[col]) (GEGLU of the gate and up products of an FFN).
 // A workgroup takes 64 output rows: stage rows 0 to 63 hold the gate rows and 64 to 127 the up rows, and each
 // subgroup computes both products for 16 rows. up has the type, shape and strides of weight.
-config.decl @ggml.mul_mat.geglu : %value: index where [range(%value, 0, 1)]
+// 2: the same, and o16 gets the f16 copy of dst for the next matmul, as matmul/x_f16.loom writes it: row col has the
+// n_rows values of column col, then 64 zeros (rows of o16_stride halves). The caller makes sure that n_rows is a
+// multiple of 64. The ffn_down product then needs no pass over dst.
+config.decl @ggml.mul_mat.geglu : %value: index where [range(%value, 0, 2)]
 
 // 1: the K range is split over the workgroups of dim z (z = batch * segs + segment, seg_len values of K for each
 // segment). Each workgroup stores its partial sums in order at z * part in dst, which is a scratch range, and
@@ -50,6 +53,52 @@ func.def inline @ggml_hrx_mm_geglu8(%g: vector<8xf32>, %u: vector<8xf32>) -> (ve
   func.return %r : vector<8xf32>
 }
 
+// The f16 copy of a result fragment (the layout of @ggml_hrx_mm_wmma_store): o16[col * stride + row]. A value of the
+// last 64 rows also puts a zero 64 places on, so the 64 places after the rows of a column are zeros.
+func.def inline @ggml_hrx_mm_wmma_store16(%o16: buffer, %o_span: index, %stride: index, %col0: index, %n_cols: index, %row0: index, %n_rows: index, %acc: vector<8xf32>) {
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %b0 = index.constant 0 : offset
+  %false = scalar.constant false : i1
+  %zero_f = scalar.constant 0.0 : f32
+  %zero_h = scalar.fptrunc %zero_f : f32 to f16
+  %lane_col = index.div %lane, %c16 : index
+  %lane_row = index.rem %lane, %c16 : index
+  %row = index.add %row0, %lane_row : index
+  %row_in = index.cmp ult, %row, %n_rows : index
+  %row_64 = index.add %row, %c64 : index
+  %row_last = index.cmp uge, %row_64, %n_rows : index
+  %h = vector.fptrunc %acc : vector<8xf32> to vector<8xf16>
+  %col_l = index.add %col0, %lane_col : index
+  scf.for %e = [%c0 to %c8 step %c1] unroll {
+    %e2 = index.mul %e, %c2 : index
+    %col = index.add %col_l, %e2 : index
+    %col_in = index.cmp ult, %col, %n_cols : index
+    %cs = index.mul %col, %stride : index
+    %i_raw = index.add %cs, %row : index
+    %i = index.assume %i_raw [range(%i_raw, 0, 2147483500)] : index
+    %i_pad = index.add %i, %c64 : index
+    %i_in = index.cmp ult, %i_pad, %o_span : index
+    %rc = scf.select %row_in, %col_in, %false : i1
+    %ok = scf.select %rc, %i_in, %false : i1
+    scf.if %ok {
+      %view = buffer.view %o16[%b0] : buffer -> view<[%o_span]xf16>
+      %v = vector.extract %h[%e] : vector<8xf16> -> f16
+      view.store %v, %view[%i] : f16, view<[%o_span]xf16>
+      scf.if %row_last {
+        view.store %zero_h, %view[%i_pad] : f16, view<[%o_span]xf16>
+      }
+    }
+  }
+  func.return
+}
+
 kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmma256(%n_rows: index, %n_cols: index, %n_batch: index) {
   %one = index.constant 1 : index
   %wg_size = index.constant 512 : index
@@ -69,7 +118,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmm
   %cols_round = index.add %n_cols, %c255 : index
   %col_tiles = index.div %cols_round, %c256 : index
   kernel.launch.config workgroups(%row_tiles, %col_tiles, %n_batch) workgroup_size(%wg_size, %one, %one) : index
-} launch(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s0_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %segs_in: index, %seg_len_in: index, %part_in: index, %weight: buffer, %up: buffer, %input: buffer, %dst: buffer) {
+} launch(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s0_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %segs_in: index, %seg_len_in: index, %part_in: index, %o16_stride_in: index, %o16_span_in: index, %weight: buffer, %up: buffer, %input: buffer, %dst: buffer, %o16: buffer) {
   %k_size = index.assume %k_size_in [range(%k_size_in, 1, 2147483647)] : index
   %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
   %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
@@ -115,6 +164,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmm
   %segs = index.assume %segs_in [range(%segs_in, 1, 65535)] : index
   %seg_len = index.assume %seg_len_in [range(%seg_len_in, 64, 2147483584), multiple_of(%seg_len_in, 64)] : index
   %part = index.assume %part_in [range(%part_in, 0, 2147483647)] : index
+  %o16_stride = index.assume %o16_stride_in [range(%o16_stride_in, 1, 2147483647)] : index
+  %o16_span = index.assume %o16_span_in [range(%o16_span_in, 1, 2147483647)] : index
   %ksplit_cfg = config.get @ggml.mul_mat.ksplit : index
   %ks_c0 = index.constant 0 : index
   %ksplit = index.cmp ne, %ksplit_cfg, %ks_c0 : index
@@ -310,6 +361,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmm
   %out_col1 = index.add %tile_col0, %sub_col1 : index
   %out_col2 = index.add %tile_col0, %sub_col2 : index
   %out_col3 = index.add %tile_col0, %sub_col3 : index
+  %c2_geglu = index.constant 2 : index
+  %o16_on = index.cmp eq, %geglu, %c2_geglu : index
   scf.if %fused {
     // Element e of a gate accumulator and of its up accumulator are the same row and column.
     %g0 = func.call @ggml_hrx_mm_geglu8(%a00, %a01) : (vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
@@ -320,6 +373,12 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma256") @ggml_mul_mat_wmm
     func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %d_batch, %d_s1, %out_col1, %n_cols, %out_row0, %n_rows, %g1) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
     func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %d_batch, %d_s1, %out_col2, %n_cols, %out_row0, %n_rows, %g2) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
     func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %d_batch, %d_s1, %out_col3, %n_cols, %out_row0, %n_rows, %g3) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    scf.if %o16_on {
+      func.call @ggml_hrx_mm_wmma_store16(%o16, %o16_span, %o16_stride, %out_col0, %n_cols, %out_row0, %n_rows, %g0) : (buffer, index, index, index, index, index, index, vector<8xf32>)
+      func.call @ggml_hrx_mm_wmma_store16(%o16, %o16_span, %o16_stride, %out_col1, %n_cols, %out_row0, %n_rows, %g1) : (buffer, index, index, index, index, index, index, vector<8xf32>)
+      func.call @ggml_hrx_mm_wmma_store16(%o16, %o16_span, %o16_stride, %out_col2, %n_cols, %out_row0, %n_rows, %g2) : (buffer, index, index, index, index, index, index, vector<8xf32>)
+      func.call @ggml_hrx_mm_wmma_store16(%o16, %o16_span, %o16_stride, %out_col3, %n_cols, %out_row0, %n_rows, %g3) : (buffer, index, index, index, index, index, index, vector<8xf32>)
+    }
   } else {
     %out_row1 = index.add %out_row0, %c16 : index
     func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %d_batch, %d_s1, %out_col0, %n_cols, %out_row0, %n_rows, %a00) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)

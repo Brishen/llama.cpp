@@ -9820,6 +9820,27 @@ struct test_mul_mat_fusion_w4a8 : public test_mul_mat_fusion {
     }
 };
 
+// gate, up and GLU, then the down product of an FFN on the result
+struct test_mul_mat_fusion_down : public test_mul_mat_fusion {
+    using test_mul_mat_fusion::test_mul_mat_fusion;
+    using test_mul_mat_fusion::build_graph;
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        // the GLU node is the first source of the bias add
+        ggml_tensor * act  = test_mul_mat_fusion::build_graph(ctx, ctx_weights)->src[0];
+        ggml_tensor * down = ggml_new_tensor_2d(ctx, type, n, n);
+        ggml_set_name(down, "down");
+        ggml_tensor * out = ggml_mul_mat(ctx, down, act);
+        ggml_set_name(out, "out_down");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_FUSION_DOWN";
+    }
+};
+
 // FP4 W4A4 path requested by the graph (GGML_PREC_Q4 on src1), also where the default src1 is 8-bit (CUDA few-row MMQ)
 struct test_mul_mat_fusion_w4a4_req : public test_mul_mat_fusion {
     using test_mul_mat_fusion::test_mul_mat_fusion;
@@ -15958,6 +15979,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // Fused gate/up + GLU on the MMQ path, only used if its tiling is efficient: ~1280 tiles per case, one case per type and GLU op.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17, 81920, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_K,   GGML_GLU_OP_GEGLU,        150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+    // GEGLU of two products, then the down product on the result (many and few input columns)
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        for (int m : { 3, 200 }) {
+            test_cases.emplace_back(new test_mul_mat_fusion_down(type, GGML_GLU_OP_GEGLU, m, 4160, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
+    }
     // GEGLU of two products with 200 src1 rows over 4160 src0 rows
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_GEGLU, 200, 4160, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
