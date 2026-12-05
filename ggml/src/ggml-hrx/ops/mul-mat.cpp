@@ -156,7 +156,12 @@ static bool ggml_hrx_op_mul_mat_f32(ggml_backend_hrx_context * ctx, const ggml_t
     for (int i = 1; i < GGML_MAX_DIMS; ++i) {
         vec8 = vec8 && ws[i] % 8 == 0 && xs[i] % 8 == 0;
     }
-    desc.symbol = vec8 ? "ggml_mul_mat_f32_row8" : x->ne[1] <= 8 ? "ggml_mul_mat_f32_row" : "ggml_mul_mat_f32";
+    // 64 rows or more: one subgroup for each row (ggml_mul_mat_f32_rows8). ggml_mul_mat_f32_row8 has a workgroup of
+    // 256 work items for each row, and with K = 256 only 32 of them have values. gemma-4-E2B has 2 such products in
+    // each layer (256 -> 1536 and 1536 -> 256, f32): decode 94.7 -> 100.3 tokens / s. gemma-4-26B-A4B (the router,
+    // 128 rows of 2816 values) does not change.
+    const bool rows8 = vec8 && w->ne[1] >= 64;
+    desc.symbol = rows8 ? "ggml_mul_mat_f32_rows8" : vec8 ? "ggml_mul_mat_f32_row8" : x->ne[1] <= 8 ? "ggml_mul_mat_f32_row" : "ggml_mul_mat_f32";
     desc.libs   = { "matmul/lib/mm_core.loom" };
     desc.config = { { "ggml.mul_mat.f32_w16", w->type == GGML_TYPE_F16 ? "1" : w->type == GGML_TYPE_BF16 ? "2" : "0" } };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { w->ne[1], x->ne[1], x->ne[2] * x->ne[3] },
