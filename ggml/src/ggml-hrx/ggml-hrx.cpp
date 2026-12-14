@@ -11,6 +11,8 @@
 
 static constexpr size_t GGML_HRX_ALIGNMENT = 256;
 
+static bool ggml_hrx_device_open(ggml_hrx_device_context * dev);
+
 // Device memory has no host address. Tensor data pointers are offsets from this fake base. The Vulkan backend uses the same method.
 static uint8_t * const GGML_HRX_BASE = (uint8_t *) (uintptr_t) 0x1000;
 
@@ -192,6 +194,9 @@ static const char * ggml_backend_hrx_buffer_type_get_name(ggml_backend_buffer_ty
 
 static ggml_backend_buffer_t ggml_backend_hrx_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     auto * dev = (ggml_hrx_device_context *) buft->context;
+    if (!ggml_hrx_device_open(dev)) {
+        return nullptr;
+    }
 
     hrx_buffer_t allocation = nullptr;
     if (size > 0) {
@@ -1055,6 +1060,9 @@ static void ggml_backend_hrx_device_get_props(ggml_backend_dev_t dev, ggml_backe
 static ggml_backend_t ggml_backend_hrx_device_init_backend(ggml_backend_dev_t dev, const char * params) {
     GGML_UNUSED(params);
     ggml_hrx_device_context * dev_ctx = ggml_hrx_dev_ctx(dev);
+    if (!ggml_hrx_device_open(dev_ctx)) {
+        return nullptr;
+    }
 
     hrx_stream_t stream = nullptr;
     if (!GGML_HRX_CHECK(hrx_stream_create(dev_ctx->stream_queue, 0, &stream))) {
@@ -1129,6 +1137,9 @@ static bool ggml_backend_hrx_device_supports_buft(ggml_backend_dev_t dev, ggml_b
 }
 
 static ggml_backend_event_t ggml_backend_hrx_device_event_new(ggml_backend_dev_t dev) {
+    if (!ggml_hrx_device_open(ggml_hrx_dev_ctx(dev))) {
+        return nullptr;
+    }
     hrx_event_t event = nullptr;
     if (!GGML_HRX_CHECK(hrx_event_create(ggml_hrx_dev_ctx(dev)->device, HRX_EVENT_FLAG_DISABLE_TIMING, &event))) {
         return nullptr;
@@ -1168,8 +1179,7 @@ static const ggml_backend_device_i ggml_backend_hrx_device_interface = {
 };
 
 struct ggml_hrx_reg_context {
-    hrx_runtime_t                   runtime = nullptr;
-    std::vector<hrx_device_group_t> groups;
+    hrx_runtime_t runtime = nullptr;
 
     std::vector<std::unique_ptr<ggml_hrx_device_context>> contexts;
     std::vector<ggml_backend_device>                      devices;
@@ -1181,10 +1191,12 @@ struct ggml_hrx_reg_context {
             if (dev->buffer_stream != nullptr) {
                 hrx_stream_release(dev->buffer_stream);
             }
-            hrx_device_release(dev->device);
-        }
-        for (hrx_device_group_t group : groups) {
-            hrx_device_group_release(group);
+            if (dev->device != nullptr) {
+                hrx_device_release(dev->device);
+            }
+            if (dev->group != nullptr) {
+                hrx_device_group_release(dev->group);
+            }
         }
         if (runtime != nullptr) {
             hrx_runtime_release(runtime);
@@ -1227,8 +1239,17 @@ static bool ggml_hrx_find_queue(hrx_device_t device, hrx_queue_role_flags_t role
     return false;
 }
 
-// Returns nullptr if the device is not usable. In that case, it releases all that it took.
-static std::unique_ptr<ggml_hrx_device_context> ggml_hrx_init_device(hrx_device_t device, int index) {
+// Finds the transfer queue and the stream queue of a device. Synchronous transfers use a second queue if there is one.
+// Then they do not wait for queued graphs.
+static bool ggml_hrx_find_queues(hrx_device_t device, hrx_queue_t * transfer_queue, hrx_queue_t * stream_queue) {
+    return (ggml_hrx_find_queue(device, HRX_QUEUE_ROLE_TRANSFER, 1, transfer_queue) ||
+            ggml_hrx_find_queue(device, HRX_QUEUE_ROLE_TRANSFER, 0, transfer_queue)) &&
+           ggml_hrx_find_queue(device, HRX_QUEUE_ROLE_DISPATCH | HRX_QUEUE_ROLE_TRANSFER, 0, stream_queue);
+}
+
+// Reads what the registration reports about a device. The caller releases the device afterwards.
+// Returns nullptr if the device is not usable.
+static std::unique_ptr<ggml_hrx_device_context> ggml_hrx_probe_device(hrx_device_t device, int index) {
     const std::optional<std::string> name = ggml_hrx_device_string(device, HRX_DEVICE_PROPERTY_NAME);
     const std::optional<std::string> arch = ggml_hrx_device_string(device, HRX_DEVICE_PROPERTY_ARCHITECTURE);
     if (!name || !arch) {
@@ -1241,7 +1262,6 @@ static std::unique_ptr<ggml_hrx_device_context> ggml_hrx_init_device(hrx_device_
     }
 
     auto ctx    = std::make_unique<ggml_hrx_device_context>();
-    ctx->device = device;
     ctx->arch   = info;
     ctx->tune   = info->tune;
     ctx->name   = GGML_HRX_NAME + std::to_string(index);
@@ -1255,17 +1275,44 @@ static std::unique_ptr<ggml_hrx_device_context> ggml_hrx_init_device(hrx_device_
     }
     ctx->memory_total = (size_t) memory;
 
-    // Synchronous transfers use a second queue if there is one. Then they do not wait for queued graphs.
-    if ((!ggml_hrx_find_queue(device, HRX_QUEUE_ROLE_TRANSFER, 1, &ctx->transfer_queue) &&
-         !ggml_hrx_find_queue(device, HRX_QUEUE_ROLE_TRANSFER, 0, &ctx->transfer_queue)) ||
-        !ggml_hrx_find_queue(device, HRX_QUEUE_ROLE_DISPATCH | HRX_QUEUE_ROLE_TRANSFER, 0, &ctx->stream_queue)) {
+    hrx_queue_t transfer_queue = nullptr;
+    hrx_queue_t stream_queue   = nullptr;
+    if (!ggml_hrx_find_queues(device, &transfer_queue, &stream_queue)) {
         GGML_LOG_ERROR("ggml_hrx: %s has no usable queues\n", name->c_str());
         return nullptr;
     }
-    if (!GGML_HRX_CHECK(hrx_stream_create(ctx->stream_queue, 0, &ctx->buffer_stream))) {
-        return nullptr;
-    }
     return ctx;
+}
+
+// Creates the device, its queues and buffer_stream on first use. Later calls return the result of the first.
+static bool ggml_hrx_device_open(ggml_hrx_device_context * dev) {
+    std::call_once(dev->open_once, [dev] {
+        const hrx_device_create_params_t params = { dev->uri.c_str(), HRX_WAIT_FLAG_NONE };
+        hrx_device_group_t group = nullptr;
+        if (!GGML_HRX_CHECK(hrx_device_group_create(dev->runtime, 1, &params, &group))) {
+            return;
+        }
+        hrx_device_t device = hrx_device_group_get_device(group, 0);
+        hrx_queue_t  transfer_queue = nullptr;
+        hrx_queue_t  stream_queue   = nullptr;
+        hrx_stream_t buffer_stream  = nullptr;
+        if (device == nullptr || !ggml_hrx_find_queues(device, &transfer_queue, &stream_queue) ||
+            !GGML_HRX_CHECK(hrx_stream_create(stream_queue, 0, &buffer_stream))) {
+            hrx_device_group_release(group);
+            return;
+        }
+        hrx_device_retain(device);
+        dev->group          = group;
+        dev->device         = device;
+        dev->transfer_queue = transfer_queue;
+        dev->stream_queue   = stream_queue;
+        dev->buffer_stream  = buffer_stream;
+        dev->open_ok        = true;
+    });
+    if (!dev->open_ok) {
+        GGML_LOG_ERROR("ggml_hrx: failed to open %s (%s)\n", dev->name.c_str(), dev->description.c_str());
+    }
+    return dev->open_ok;
 }
 
 static void ggml_hrx_discover(ggml_hrx_reg_context * reg) {
@@ -1280,7 +1327,7 @@ static void ggml_hrx_discover(ggml_hrx_reg_context * reg) {
     if (!GGML_HRX_CHECK(hrx_runtime_query_available_devices(reg->runtime, "amdgpu", allocator, &count, &infos))) {
         return;
     }
-    // One group per device.
+    // Probe each device, then release it with its queues. ggml_hrx_device_open creates it again on first use.
     for (size_t i = 0; i < count; ++i) {
         const hrx_device_create_params_t params = { infos[i].uri, HRX_WAIT_FLAG_NONE };
         hrx_device_group_t group = nullptr;
@@ -1288,18 +1335,13 @@ static void ggml_hrx_discover(ggml_hrx_reg_context * reg) {
             continue;
         }
         hrx_device_t device = hrx_device_group_get_device(group, 0);
-        if (device == nullptr) {
-            hrx_device_group_release(group);
-            continue;
-        }
-        hrx_device_retain(device);
-        auto ctx = ggml_hrx_init_device(device, (int) reg->contexts.size());
+        auto ctx = device != nullptr ? ggml_hrx_probe_device(device, (int) reg->contexts.size()) : nullptr;
+        hrx_device_group_release(group);
         if (!ctx) {
-            hrx_device_release(device);
-            hrx_device_group_release(group);
             continue;
         }
-        reg->groups.push_back(group);
+        ctx->uri     = infos[i].uri;
+        ctx->runtime = reg->runtime;
         reg->contexts.push_back(std::move(ctx));
     }
     hrx_host_allocator_free(allocator, infos);

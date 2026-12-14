@@ -54,6 +54,15 @@ struct ggml_hrx_device_context {
     const ggml_hrx_arch * arch = nullptr;
     const ggml_hrx_tune * tune = nullptr;
 
+    // The HRX device, its queues and buffer_stream exist only after ggml_hrx_device_open. Registration only probes the
+    // device: a process that holds HRX queues keeps the GPU busy at full clock while another process also holds them
+    // (the llama-server router and its model instances), so a process that never uses the device must not hold them.
+    std::string        uri;
+    hrx_runtime_t      runtime = nullptr; // Borrowed from the registration.
+    hrx_device_group_t group   = nullptr;
+    std::once_flag     open_once;
+    bool               open_ok = false;
+
     hrx_device_t device         = nullptr;
     hrx_queue_t  transfer_queue = nullptr;
     hrx_queue_t  stream_queue   = nullptr;
